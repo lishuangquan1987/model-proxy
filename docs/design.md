@@ -15,6 +15,7 @@
 - 只写一次协议层，所有 provider 共享 OpenAI / Anthropic 两种对外协议；
 - 新增本地 Agent 时，只增加一个 provider 实现（以及注册一行），不改路由、协议转换和 UI；
 - 对 Agent 免 API Key，登录凭据不出本机；
+- 自动发现本机已安装的模型来源（WorkBuddy、coder、codex 等），发现与启用分离；
 - 单二进制、纯 Go、无 cgo，用户无需额外安装运行时。
 
 ### 非目标（v1）
@@ -119,7 +120,8 @@ Gin 路由（薄）
 | wire | 某上游方言的编解码（如 OpenAI 形状 JSON / SSE） | 路由、业务策略 |
 | gateway/service | provider 查找、模型别名与白名单、鉴权、日志指标、错误映射 | 登录态细节、上游协议细节 |
 | provider | 凭据读取与刷新、模型目录、调用上游、上游错误映射 | 对外协议格式、模型别名 |
-| providers 注册表 | 按配置构造 provider、生命周期与依赖注入 | 协议与业务策略 |
+| discovery | 并行只读探测本机已安装应用，产出候选 | 启动 Electron、解密、联网、是否启用 |
+| providers 注册表 | 按配置构造 provider、登记 Detector、生命周期与依赖注入 | 协议与业务策略 |
 
 ## 6. 请求生命周期
 
@@ -207,6 +209,7 @@ UI 只依赖 gateway 的管理服务，按通用数据渲染 provider；**新增
 - **接入**：一键复制 OpenAI/Anthropic base URL、`api_key` 占位符、curl 示例、Claude Code 环境变量、常见 Agent 配置片段；区分“本机回环”与“已开启局域网访问”的提示。
 - **日志**：实时请求流水（时间、provider、协议、请求模型/实际模型、输入输出 token、首字耗时、总耗时、状态、错误摘要）。默认只记录元数据，不记录 prompt 内容；可按需开启调试明细。
 - **设置**：端口、监听地址、访问令牌、数据目录、模型别名与启停、开机自启/托盘（MVP 后按平台补）。
+- **本地发现**：按 Kind 列出本机已安装的候选（WorkBuddy 国内版/国际版、coder、codex 等），显示版本、状态与探测路径；`ready` 可一键启用，`needs_login` 提示先登录，仅发现未支持的显示“接入开发中”。发现本身不改变运行状态。
 - **Provider 卡片**：显示 `Meta`、`Status`、`Details`；按钮根据可选接口 `Refresher`、`Diagnoser` 动态出现。诊断信息包含凭据文件路径、格式（明文/加密）、Electron 路径等，不包含 token。
 
 ## 10. 目录结构（拟定）
@@ -218,7 +221,8 @@ internal/gateway/             Service 实现：编排、别名/白名单、日�
 internal/protocol/openai/     OpenAI 协议适配器
 internal/protocol/anthropic/  Anthropic 协议适配器
 internal/wire/openai/         共享的 OpenAI 形状编解码
-internal/providers/           注册表、Factory、Deps
+internal/providers/           注册表、Plugin、Deps
+internal/discovery/           本地应用发现（Detector、候选、调度）
 internal/providers/workbuddy/ WorkBuddy 实现
 internal/providers/coder/     以后新增
 internal/server/              Gin 路由、中间件、管理 API
@@ -232,8 +236,8 @@ docs/                         本目录
 - **M0 文档**：本文件、接口文档、WorkBuddy 设计（当前）
 - **M1 核心与 WorkBuddy**：`core` 类型与接口、WorkBuddy 凭据读取/解密、模型目录、聊天流；OpenAI 协议 + HTTP 服务可 headless 运行
 - **M2 Anthropic 协议**：`/v1/messages` 流式/非流式、工具调用、思考/推理映射、`count_tokens`
-- **M3 桌面客户端**：MyGo 窗口、概览/模型/接入/日志、Gin 管理接口、单实例与退出清理
-- **M4 体验**：模型别名与启停、自定义端口、打包安装、诊断
+- **M3 桌面客户端**：MyGo 窗口、本地发现、概览/模型/接入/日志、Gin 管理接口、单实例与退出清理
+- **M4 体验**：模型别名与启停、本地发现重新扫描/诊断、自定义端口、打包安装
 - **M5 扩展验证**：新增 `coder` provider，验证“只加实现”
 
 后续再加：多账号轮换与额度冷却、签到、Responses API、embeddings、外部网络访问控制。

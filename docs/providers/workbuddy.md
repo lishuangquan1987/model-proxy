@@ -99,6 +99,7 @@ internal/providers/workbuddy/
   crypto.go     信封解析与 AES-256-GCM 解密
   catalog.go    /v3/config 拉取、解析、缓存、内置兜底
   upstream.go   chat 请求头/请求体规整、上游错误映射
+  detect.go     本地发现：只读探测凭据文件、安装路径与版本
   fallback.go   离线模型快照
 ```
 

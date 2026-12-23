@@ -311,7 +311,7 @@ func NewChatCompletionsHandler(svc core.Service) http.Handler
 
 协议适配器负责：解析本协议请求为 `ChatRequest`、把 `StreamEvent` 编码为本协议 SSE/JSON、把 `core.Error` 映射为本协议错误体。它不解析模型别名，也不读任何凭据。
 
-## 6. 注册与依赖注入
+## 6. 注册、发现与依赖注入
 
 ```go
 // internal/providers
@@ -321,25 +321,31 @@ type Deps struct {
 	DataDir    string // 本 provider 可用的私有数据目录
 }
 
-// raw 是配置中 providers.<id> 的原始 JSON，由各 provider 自己解析。
-type Factory func(deps Deps, raw json.RawMessage) (core.Provider, error)
+// 一个 provider 插件。New 为 nil 表示“只发现、暂不可用”。
+type Plugin struct {
+	Kind   discovery.Kind
+	New    func(deps Deps, raw json.RawMessage) (core.Provider, error)
+	Detect discovery.Detector // 可为 nil
+}
 ```
 
 ```go
 // internal/providers/all
-func Factories() []providers.Factory {
-	return []providers.Factory{
-		workbuddy.New,
-		coder.New,
+func Plugins() []providers.Plugin {
+	return []providers.Plugin{
+		{Kind: workbuddy.Kind, New: workbuddy.New, Detect: workbuddy.Detector()},
+		{Kind: coder.Kind, New: coder.New, Detect: coder.Detector()},
+		{Kind: codex.Kind, Detect: codex.Detector()}, // 先只发现
 	}
 }
 ```
 
 **新增一个本地 Agent 只需要四步**：
 
-1. 新建 `internal/providers/<id>/`，实现 `core.Provider`；
+1. 新建 `internal/providers/<id>/`，实现 `core.Provider`，可选实现 `discovery.Detector`；
 2. 定义并解析自己的配置结构（凭据位置、上游地址等）；
-3. 在上面的 `Factories()` 里加一行；
+3. 在 `Plugins()` 里加一行（`New`、`Detect` 都可留空）；
 4. 用 `httptest.Server` 模拟上游写单测，不需要真实登录。
 
-不需要改：Gin 路由（`/{id}/v1/...` 自动可用）、OpenAI/Anthropic 转换、日志与鉴权中间件、模型启停/别名、UI 页面（由 `Meta`/`Status`/`Models`/`Detail` 通用渲染）。
+不需要改：Gin 路由（`/{id}/v1/...` 自动可用）、OpenAI/Anthropic 转换、日志与鉴权中间件、模型启停/别名、UI 页面（由 `Meta`/`Status`/`Models`/`Detail` 通用渲染）。本地发现的规则见 [本地应用发现](discovery.md)。
+
