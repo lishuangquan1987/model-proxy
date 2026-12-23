@@ -116,7 +116,7 @@ type Reasoning struct {
 
 ## 2. 统一流式事件
 
-所有输出（推理、正文、工具调用、用量）都表达为一条事件流：
+所有输出（推理、正文、工具调用）都表达为一条事件流：
 
 ```go
 type EventKind string
@@ -139,11 +139,6 @@ const (
 	FinishContent   FinishReason = "content_filter"
 )
 
-type Usage struct {
-	InputTokens  int
-	OutputTokens int
-}
-
 type StreamEvent struct {
 	Kind       EventKind
 	MessageID  string // start
@@ -154,7 +149,6 @@ type StreamEvent struct {
 	ArgsDelta  string // tool_call_delta
 
 	FinishReason FinishReason // finish
-	Usage        *Usage       // finish，可为 nil
 }
 
 // 返回非 nil 表示下游不可写（客户端断开或写失败），provider 应立即中止上游。
@@ -351,5 +345,4 @@ func Plugins() []providers.Plugin {
 
 ## 7. 消耗统计的边界
 
-统计不增加任何 `Provider` 方法：`StreamEvent.Usage`（随 `finish` 事件）是唯一数据源。gateway 包装 sink 时采集事件，并在 `Service.Chat` 收尾写一条记录；上游缺失 `Usage` 时由 gateway 估算并标记。规则见 [Token 消耗统计](usage.md)。
-
+统计不增加任何 `Provider` 方法，也不使用上游 `usage`：gateway 在 `Service.Chat` 里根据 `ChatRequest` 和转发出去的 `StreamEvent` 增量，用本地 `tokens.Counter` 自行计数并写一条记录。`StreamEvent` 不携带 usage 字段；新 provider 只要正常 emit 内容事件即可。规则见 [Token 消耗统计](usage.md)。

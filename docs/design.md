@@ -16,7 +16,7 @@
 - 新增本地 Agent 时，只增加一个 provider 实现（以及注册一行），不改路由、协议转换和 UI；
 - 对 Agent 免 API Key，登录凭据不出本机；
 - 自动发现本机已安装的模型来源（WorkBuddy、coder、codex 等），发现与启用分离；
-- 记录每次推理的 token 消耗，支持统计与导出，估算值有明确标记；
+- 记录每次推理的 token 消耗，支持统计与导出；数值由本地按请求/响应内容统计，不使用上游 usage；
 - 单二进制、纯 Go、无 cgo，用户无需额外安装运行时。
 
 ### 非目标（v1）
@@ -122,7 +122,7 @@ Gin 路由（薄）
 | gateway/service | provider 查找、模型别名与白名单、鉴权、日志指标、错误映射 | 登录态细节、上游协议细节 |
 | provider | 凭据读取与刷新、模型目录、调用上游、上游错误映射 | 对外协议格式、模型别名 |
 | discovery | 并行只读探测本机已安装应用，产出候选 | 启动 Electron、解密、联网、是否启用 |
-| usage | 消耗记录、JSONL 持久化、聚合与导出 | 协议细节、Provider 实现 |
+| usage | 本地 token 计数、消耗记录、JSONL 持久化、聚合与导出 | 协议细节、Provider 实现 |
 | providers 注册表 | 按配置构造 provider、登记 Detector、生命周期与依赖注入 | 协议与业务策略 |
 
 ## 6. 请求生命周期
@@ -135,7 +135,7 @@ POST /workbuddy/v1/messages
        2. service.Chat(ctx, "workbuddy", req, sink)
           a. 查找 provider，不存在则返回 not_found
           b. 解析模型别名，检查模型是否启用
-          c. 包装 sink：统计 usage、耗时、首字时间，写日志与消耗记录（不修改内容）
+          c. 包装 sink：记录耗时、首字时间，写日志，并按请求/输出内容本地统计 token
           d. 调用 provider.Chat(ctx, req, wrappedSink)
              · provider 读取/刷新登录态，转换到上游方言
              · 上游 SSE → StreamEvent → wrappedSink
@@ -211,10 +211,10 @@ POST /workbuddy/v1/messages
 
 UI 只依赖 gateway 的管理服务，按通用数据渲染 provider；**新增 provider 不需要写 UI 代码**：
 
-- **概览**：运行状态、监听地址/端口、各 provider 状态（就绪 / 未登录 / 降级）、模型数、今日请求与错误、今日 token 消耗与估算占比、当前生效的模型映射。
+- **概览**：运行状态、监听地址/端口、各 provider 状态（就绪 / 未登录 / 降级）、模型数、今日请求与错误、今日 token 消耗、当前生效的模型映射。
 - **模型**：按 provider 分组的模型表（名称、id、上下文、最大输出、图片/工具/推理能力、来源 live/cache/fallback）、启停开关、别名映射、刷新目录、发送测试消息验证连通。
 - **接入**：一键复制 OpenAI/Anthropic base URL、`api_key` 占位符、curl 示例、Claude Code 环境变量、常见 Agent 配置片段；区分“本机回环”与“已开启局域网访问”的提示。
-- **统计**：时间范围（今日 / 7 天 / 30 天 / 自定义）、按日趋势图、按 provider 与模型的排行表、估算标记、导出 CSV；不计算金额。
+- **统计**：时间范围（今日 / 7 天 / 30 天 / 自定义）、按日趋势图、按 provider 与模型的排行表、本地计数口径（`Counter`）说明、导出 CSV；不计算金额。
 - **日志**：实时请求流水（时间、provider、协议、请求模型/实际模型、输入输出 token、首字耗时、总耗时、状态、错误摘要）。默认只记录元数据，不记录 prompt 内容；可按需开启调试明细。
 - **设置**：端口、监听地址、访问令牌、数据目录、模型别名与启停、开机自启/托盘（MVP 后按平台补）。
 - **本地发现**：按 Kind 列出本机已安装的候选（WorkBuddy 国内版/国际版、coder、codex 等），显示版本、状态与探测路径；`ready` 可一键启用，`needs_login` 提示先登录，仅发现未支持的显示“接入开发中”。发现本身不改变运行状态。
@@ -257,4 +257,5 @@ docs/                         本目录
 - 凭据加密依赖本机安装的桌面端二进制；Linux 没有官方桌面端时只能依赖明文凭据或用户显式提供（环境变量/配置），不做猜测。
 - HTTP 只适合回环；开放到非回环必须由用户显式开启访问控制。
 - 流式代理要处理客户端提前断开、上游挂起超时、服务关闭时的 goroutine 清理；不记录 prompt 内容以降低隐私风险。
+- 本地 token 计数是统一口径的近似值（`heuristic-v1`），不声称与各厂商 tokenizer 完全一致；切换计数方法必须更换 `Counter` 名称。
 - MyGo / mygo-antdesign 均为预发布版本，跨平台行为随版本变化，需要锁版本并在 CI 固定。

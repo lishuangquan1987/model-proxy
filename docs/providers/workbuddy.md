@@ -112,7 +112,7 @@ internal/providers/workbuddy/
   1. `service` 已完成别名与白名单，`req.Model` 为上游模型 id；
   2. 取可用凭据（需要时先刷新）；
   3. 用 `wire/openai` 把 `ChatRequest` 编成 OpenAI 请求体，再做 WorkBuddy 特有规整（第 1 节）；
-  4. 发请求，把上游 SSE 经 `wire/openai` 解码为 `StreamEvent` 并即时 `emit`，把上游 `usage` 放进 `finish` 事件（缺失时由网关估算）；
+  4. 发请求，把上游 SSE 经 `wire/openai` 解码为 `StreamEvent` 并即时 `emit`（忽略上游 `usage` 字段，统计由网关本地完成）；
   5. 上游错误映射为 `core.Error`（401/403 → `needs_login`；402/429 → `rate_limited`；400 → `invalid_request`；5xx/网络 → `upstream_unavailable`）。
 - `Refresher`：刷新凭据并强制重拉模型目录，供 UI 按钮调用。
 - `Diagnoser`：返回探测过的凭据路径、文件格式、Electron 路径、密钥是否已缓存、目录来源等。

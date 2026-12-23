@@ -2,12 +2,13 @@
 
 ## 1. 目标与原则
 
-- 每次推理请求记录一条消耗记录：输入/输出 token、provider、模型、协议、状态与耗时。
-- **不新增 Provider 接口**：统计由 gateway 在事件流上采集；provider 只要在 `finish` 事件里带上 `Usage`。
-- **上游优先，估算兜底**：上游返回 `usage` 就直接采用；缺失时按文本估算并标记 `estimated`，不把估算值当成精确值。
-- **口径明确**：`count_tokens`、模型列表、健康检查、管理接口不算消耗；只统计数据面的推理请求（包括失败和中断的请求）。
-- **本地存储、无内容**：只存计数和元数据，不存 prompt 或响应内容，不上报到任何地方。
-- 与请求日志共用同一份记录：一条请求只记一次，避免两套数据不一致。
+- 每次推理请求写一条记录：输入/输出 token、provider、模型、协议、状态、耗时。
+- **完全自己统计，不读取上游 `usage`**：上游返回的 usage 字段一律忽略，不入库、不展示。
+- **统计对象是网关看到的请求与响应**：输入来自 `core.ChatRequest`，输出来自本次请求实际发出的 `StreamEvent` 增量。
+- **口径统一、可追溯**：默认使用统一本地计数器 `heuristic-v1`，每条记录用 `Counter` 字段标注算法版本；将来可替换模型专属 tokenizer，历史数据仍可解释。
+- **范围**：`count_tokens`、模型列表、健康检查、管理接口不算消耗；只统计数据面的推理请求。
+- **本地存储、无内容**：只存计数和元数据，不存 prompt 或响应内容，不上报。
+- 与请求日志共用同一份记录：一条请求只记一次。
 - 按**本地时区**切日（“今日”指本机自然日）；存储时间统一用 UTC。
 
 ## 2. 数据模型
@@ -19,39 +20,55 @@ type UsageRecord struct {
 	Time           time.Time // UTC
 	Provider       string
 	Protocol       string // openai | anthropic
-	RequestedModel string // 客户端请求的模型名（含别名）
-	Model          string // 解析后的上游模型 id
+	RequestedModel string // requested model (alias allowed)
+	Model          string // resolved upstream model id
 
 	InputTokens  int
 	OutputTokens int
-	Estimated    bool // true 表示至少一侧为估算值
+	Counter      string // counting method, e.g. heuristic-v1
 
 	Stream     bool
 	Status     string // ok | error | cancelled
 	HTTPStatus int
-	ErrorCode  string // core.Error.Code，成功为空
+	ErrorCode  string // core.Error.Code; empty on success
 
 	DurationMs   int
-	FirstTokenMs int // 首个输出事件时间；非流式可为 0
+	FirstTokenMs int // first output event; may be 0 for non-stream
 }
 ```
 
-- 只存 `InputTokens` 和 `OutputTokens`，总量由两者相加，不单独存总量避免不一致。
-- `RequestedModel` 与 `Model` 都记录：统计按实际上游模型汇总，同时保留客户端的原始请求名。
+- 只存 `InputTokens` 和 `OutputTokens`，总量由两者相加。
+- 不再有 `Estimated` 字段：所有值都来自本地计数器，统一由 `Counter` 标明口径。
+- `RequestedModel` 与 `Model` 都记录：统计按实际上游模型汇总，同时保留客户端原始请求名。
 - 未到达上游的失败（provider 不存在、模型被禁用、参数错误）也记录，token 记 0，计入请求数与错误数。
-- 上游中途报错或客户端中断：若已收到 usage 或已产生部分输出，按实际/估算值记录，`Status` 标 `error` / `cancelled`。
+- 客户端中断或上游中途报错：按已计输入与已产生的输出记录，`Status` 标 `cancelled` / `error`。
 
-## 3. 计数规则
+## 3. 自统计规则
 
-- **优先上游**：`finish` 事件的 `Usage` 非空就采用。OpenAI 方言的 `prompt_tokens` / `completion_tokens` 等字段由 wire 层归一成 `Usage{InputTokens, OutputTokens}`。
-- **缺失时估算**：`Usage` 为空时按内容估算，`Estimated = true`：
-  - 输入：CJK 字符按 1 token/字，其他字符按约 4 字符/token，加上每条消息少量固定开销；system、工具定义一并计入。
-  - 输出：对已发出的 text/reasoning/tool args 增量分别累计估算。
-  - 公式只是量级参考，前端和导出中带“估算”标记，不与真实值混为一谈。
-- **中断与部分输出**：网关一边转发一边累计增量；客户端断开时用已收到的 usage（若有）或已有增量估算，状态记 `cancelled`。
-- **一次请求一条记录**：在 `Service.Chat` 的收尾统一写，使用一次性保护避免重试/分支造成重复；协议适配器不写统计。
-- **非流式同样覆盖**：非流式只是协议层聚合事件，事件仍经过网关，统计逻辑完全一致。
-- **Provider 不感知统计**：接入新 provider 只要遵守 `finish` 带 `Usage` 的约定，就自动获得统计。
+- **忽略上游 usage**：wire 层不再从上游 SSE/JSON 解析 usage；`core.StreamEvent` 不再有 `Usage` 字段。
+- **输入计数**：统计交给 provider 的 `core.ChatRequest`：
+  - messages 中的 text、thinking 历史、tool_call（名称 + 参数 JSON）、tool_result 内容；
+  - tools 定义的名称、描述和 JSON Schema；
+  - 每条消息和一个工具调用的固定结构开销；
+  - 图片按固定占位 token（`heuristic-v1` 为 256 token/张）。
+- **输出计数**：统计本次请求实际发出的 `StreamEvent`：text、reasoning、tool_call 名称与参数增量；不统计协议封装字段。
+- **整体取整**：输出先按字段累积文本，请求结束时统一计数，不逐 delta 取整；计数后丢弃文本，不落盘。
+- **`heuristic-v1`**：CJK 字符 1 token/字，其他字符约 4 字符/token，向上取整；结构开销用固定常数。
+- **可替换**：计数器是独立组件；调整公式时换名（如 `heuristic-v2`），记录中的 `Counter` 保证历史可解释。
+
+```go
+// internal/tokens
+type Counter interface {
+	Name() string
+	CountText(text string) int
+	CountImage(img core.Image) int
+}
+```
+
+- **一次请求一条记录**：在 `Service.Chat` 收尾统一写，加一次性保护；协议适配器不写统计。
+- **入账时机**：进入 `provider.Chat` 即计输入；预检失败（provider 不存在、模型被禁用）token 记 0；客户端中断或上游报错时，按已计输入与已有输出入账。
+- **非流式**：与流式同路径，协议层聚合事件不影响统计。
+- **Provider 不感知统计**：新 provider 只要正常 emit text / reasoning / tool_call 事件，就自动获得统计。
 
 ## 4. 存储与保留
 
@@ -73,32 +90,32 @@ type UsageRecord struct {
 
 ## 5. 聚合与查询接口
 
-聚合维度：本地日期、provider、模型、协议。指标：请求数、成功/错误/取消数、输入 token、输出 token、合计、估算请求数、平均耗时、平均首字耗时。
+聚合维度：本地日期、provider、模型、协议、`Counter`。指标：请求数、成功/错误/取消数、输入 token、输出 token、合计、平均耗时、平均首字耗时。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/api/usage?range=today\|7d\|30d` | 概览与趋势；返回按日汇总、按 provider 汇总、按模型汇总 |
+| `GET` | `/api/usage?range=today\|7d\|30d` | 概览与趋势；返回按日、provider、模型的汇总 |
 | `GET` | `/api/usage?from=YYYY-MM-DD&to=YYYY-MM-DD&groupBy=day\|provider\|model\|protocol` | 自定义范围与分组 |
 | `GET` | `/api/usage/export?from=&to=` | 导出 CSV 明细（可选参数 `groupBy`） |
 
 - 响应里的 token 都是整数；界面展示可缩写成 `1.2M`，悬停显示精确值。
-- “今日”与日期范围按本机时区计算；存储记录保持 UTC。
-- 统计接口只读内存聚合，不扫描磁盘；需要重新加载时通过重启或管理接口触发。
-- 不计算金额：上游没有稳定价格表，v1 只统计 token，不臆造费用。
+- “今日”与日期范围按本机时区计算；记录时间保持 UTC。
+- 统计接口只读内存聚合，不扫描磁盘；重新加载通过重启或管理接口触发。
+- 不计算金额：v1 只统计 token，不臆造费用。
 
 ## 6. 界面
 
-- **概览**：今日输入 / 输出 / 合计 token、今日请求数、错误数、估算占比；与昨日对比可选。
-- **统计页**：时间范围（今日 / 近 7 天 / 近 30 天 / 自定义）；按日趋势图（输入、输出堆叠）；按 provider 和按模型的排行表（请求数、输入、输出、合计、占比、估算标记）；导出 CSV。
-- **请求日志**：每行显示输入 / 输出 token 与估算图标；可按 provider、模型、状态、协议筛选；点击查看单条详情。
-- 估算值统一带标识（例如 `~` 或“估”标签），图例和表头说明口径。
+- **概览**：今日输入 / 输出 / 合计 token、今日请求数、错误数；与昨日对比可选。
+- **统计页**：时间范围（今日 / 近 7 天 / 近 30 天 / 自定义）；按日趋势图（输入、输出堆叠）；按 provider 和按模型的排行表（请求数、输入、输出、合计、占比）；导出 CSV。
+- **请求日志**：每行显示输入 / 输出 token；可按 provider、模型、状态、协议筛选；点击查看单条详情。
+- 统一标注“本地统计 · `heuristic-v1`”（悬停说明口径），不出现逐条“估算”图标；帮助文案说明它不等同于各厂商 tokenizer 的精确值。
 - 无数据时显示空状态，不显示虚假的 0 趋势图。
 
 ## 7. 边界与测试
 
+- **不读取上游 usage**：即使上游返回了 usage，也不解析、不入库、不出现在 API 与 UI 中。
 - 重复计数由“一次请求一次性写记录”保证；重试（如 401 后刷新令牌重试）算同一次请求、一条记录。
-- 上游 usage 偶尔缺失或只给一侧时：缺的一侧估算，`Estimated = true`。
-- 客户端中断、上游中途报错、非流式请求都要有记录。
+- 客户端中断、上游中途报错、非流式请求都要有记录；中断时只计已产生的输出。
 - 跨日：文件按本地日期轮转，聚合也按本地日期切分；记录时间保持 UTC。
-- 隐私：不保存消息、工具参数内容、响应文本；仅保留长度/计数相关结果与元数据。
-- 测试：估算函数、上游 usage 优先、缺失估算、中断部分计数、去重、损坏 JSONL 跳过、保留期清理、按日/模型聚合、CSV 导出。
+- 隐私：响应文本只在内存中临时累积用于计数，随后丢弃；不保存消息、工具参数内容、响应文本。
+- 测试：`heuristic-v1` 计数（CJK、英文、工具、图片占位）、上游 usage 被忽略、中断部分计数、去重、损坏 JSONL 跳过、保留期清理、按日/模型聚合、CSV 导出。
