@@ -10,7 +10,7 @@
 
 1. **读取本机登录态**：直接复用本机客户端的登录凭据，不需要另外申请 API Key；
 2. **协议兼容**：对 Agent 同时提供 OpenAI 与 Anthropic 两种协议；
-3. **可视化管理**：用 Go + Gin + MyGo（`mygo-antdesign`）做一个桌面客户端，点开就能看到状态、模型、接入方式和日志；
+3. **可视化管理**：用 Go + Gin + MyGo（`mygo-antdesign`）做一个桌面客户端，布局参考 JetBrains Toolbox App；每个 provider 可单独启用/禁用，点开就能看到状态、模型、接入方式和日志；
 4. **本地发现**：自动探测本机已安装的模型来源（WorkBuddy、coder、codex 等），按状态展示并按需启用；
 5. **消耗统计**：按请求内容和实际输出本地统计输入/输出 token（不读取上游 usage），支持按日、provider、模型、协议汇总。
 
@@ -29,6 +29,7 @@
 | 内部抽象 | `protocol`（协议层）与 `provider`（模型来源层）通过中立的 `core` 类型解耦，新增 provider 只增加实现 |
 | 本地发现 | 只读探测已知安装/凭据路径；**发现 ≠ 启用**；未接入完成的 Kind 也可“只发现” |
 | 消耗统计 | 网关按请求/响应内容本地统计 token，不使用上游 usage；计数口径版本化（`heuristic-v1`）；本地 JSONL 保留 90 天 |
+| 界面布局 | 参考 JetBrains Toolbox：左侧导航 + Provider 列表（逐个启用/禁用），右侧为选中项详情 |
 | 首个 provider | `workbuddy`（WorkBuddy 桌面端） |
 
 ## 入口一览
@@ -56,6 +57,7 @@ http://127.0.0.1:5678/workbuddy/v1/models
 - [核心接口](docs/interfaces.md)：`core` 的 Go 接口、统一请求/事件模型、Provider 与协议边界
 - [本地应用发现](docs/discovery.md)：探测原则、候选模型、Detector 接口、界面与启用流程
 - [Token 消耗统计](docs/usage.md)：计数规则、数据模型、存储与保留、聚合查询、界面
+- [界面与交互](docs/ui.md)：Toolbox 式布局、Provider 启用/禁用、详情页、状态同步与验收
 - [WorkBuddy Provider](docs/providers/workbuddy.md)：登录凭据、模型目录、上游协议与差异隔离
 
 ## 参考与致谢

@@ -209,7 +209,9 @@ POST /workbuddy/v1/messages
 
 ## 9. 桌面客户端信息架构（UI）
 
-UI 只依赖 gateway 的管理服务，按通用数据渲染 provider；**新增 provider 不需要写 UI 代码**：
+布局参考 JetBrains Toolbox App：左侧是全局导航 + Provider 列表（每项带启用开关），右侧显示当前选中项的详情。UI 只依赖 gateway 的管理服务，按通用数据渲染 provider；**新增 provider 不需要写 UI 代码**。完整布局、交互与验收见 [界面与交互设计](ui.md)。
+
+- **Provider 启停**：左栏与详情页各有一个开关；禁用后路由立即返回 404 `provider_disabled`，进行中的请求最多等待 10 秒后取消；启用状态持久化，重启后保持；不禁用发现，不删除凭据、缓存和历史统计。
 
 - **概览**：运行状态、监听地址/端口、各 provider 状态（就绪 / 未登录 / 降级）、模型数、今日请求与错误、今日 token 消耗、当前生效的模型映射。
 - **模型**：按 provider 分组的模型表（名称、id、上下文、最大输出、图片/工具/推理能力、来源 live/cache/fallback）、启停开关、别名映射、刷新目录、发送测试消息验证连通。
@@ -218,7 +220,7 @@ UI 只依赖 gateway 的管理服务，按通用数据渲染 provider；**新增
 - **日志**：实时请求流水（时间、provider、协议、请求模型/实际模型、输入输出 token、首字耗时、总耗时、状态、错误摘要）。默认只记录元数据，不记录 prompt 内容；可按需开启调试明细。
 - **设置**：端口、监听地址、访问令牌、数据目录、模型别名与启停、开机自启/托盘（MVP 后按平台补）。
 - **本地发现**：按 Kind 列出本机已安装的候选（WorkBuddy 国内版/国际版、coder、codex 等），显示版本、状态与探测路径；`ready` 可一键启用，`needs_login` 提示先登录，仅发现未支持的显示“接入开发中”。发现本身不改变运行状态。
-- **Provider 卡片**：显示 `Meta`、`Status`、`Details`；按钮根据可选接口 `Refresher`、`Diagnoser` 动态出现。诊断信息包含凭据文件路径、格式（明文/加密）、Electron 路径等，不包含 token。
+- **Provider 详情页**：页签为概览 / 模型 / 接入 / 设置；展示 `Meta`、`Status`、`Details`；按钮根据可选接口 `Refresher`、`Diagnoser` 动态出现。诊断信息包含凭据文件路径、格式（明文/加密）、Electron 路径等，不包含 token。
 
 ## 10. 目录结构（拟定）
 
