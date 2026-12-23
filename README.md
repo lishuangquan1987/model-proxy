@@ -30,6 +30,7 @@
 | 本地发现 | 只读探测已知安装/凭据路径；**发现 ≠ 启用**；未接入完成的 Kind 也可“只发现” |
 | 消耗统计 | 网关按请求/响应内容本地统计 token，不使用上游 usage；计数口径版本化（`heuristic-v1`）；本地 JSONL 保留 90 天 |
 | 界面布局 | 参考 JetBrains Toolbox：左侧导航 + Provider 列表（逐个启用/禁用），右侧为选中项详情 |
+| 软件更新 | MyGo 内置签名更新（`mygo.Updater`）：GitHub Releases 发布、差量更新、验签与失败回滚 |
 | 首个 provider | `workbuddy`（WorkBuddy 桌面端） |
 
 ## 入口一览
@@ -58,6 +59,7 @@ http://127.0.0.1:5678/workbuddy/v1/models
 - [本地应用发现](docs/discovery.md)：探测原则、候选模型、Detector 接口、界面与启用流程
 - [Token 消耗统计](docs/usage.md)：计数规则、数据模型、存储与保留、聚合查询、界面
 - [界面与交互](docs/ui.md)：Toolbox 式布局、Provider 启用/禁用、详情页、状态同步与验收
+- [软件更新](docs/updates.md)：MyGo 签名更新机制、密钥与发布流程、应用内接入与回滚
 - [WorkBuddy Provider](docs/providers/workbuddy.md)：登录凭据、模型目录、上游协议与差异隔离
 
 ## 参考与致谢
