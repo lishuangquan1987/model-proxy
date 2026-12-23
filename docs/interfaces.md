@@ -349,3 +349,7 @@ func Plugins() []providers.Plugin {
 
 不需要改：Gin 路由（`/{id}/v1/...` 自动可用）、OpenAI/Anthropic 转换、日志与鉴权中间件、模型启停/别名、UI 页面（由 `Meta`/`Status`/`Models`/`Detail` 通用渲染）。本地发现的规则见 [本地应用发现](discovery.md)。
 
+## 7. 消耗统计的边界
+
+统计不增加任何 `Provider` 方法：`StreamEvent.Usage`（随 `finish` 事件）是唯一数据源。gateway 包装 sink 时采集事件，并在 `Service.Chat` 收尾写一条记录；上游缺失 `Usage` 时由 gateway 估算并标记。规则见 [Token 消耗统计](usage.md)。
+

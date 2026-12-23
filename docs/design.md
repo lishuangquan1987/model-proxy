@@ -16,6 +16,7 @@
 - 新增本地 Agent 时，只增加一个 provider 实现（以及注册一行），不改路由、协议转换和 UI；
 - 对 Agent 免 API Key，登录凭据不出本机；
 - 自动发现本机已安装的模型来源（WorkBuddy、coder、codex 等），发现与启用分离；
+- 记录每次推理的 token 消耗，支持统计与导出，估算值有明确标记；
 - 单二进制、纯 Go、无 cgo，用户无需额外安装运行时。
 
 ### 非目标（v1）
@@ -121,6 +122,7 @@ Gin 路由（薄）
 | gateway/service | provider 查找、模型别名与白名单、鉴权、日志指标、错误映射 | 登录态细节、上游协议细节 |
 | provider | 凭据读取与刷新、模型目录、调用上游、上游错误映射 | 对外协议格式、模型别名 |
 | discovery | 并行只读探测本机已安装应用，产出候选 | 启动 Electron、解密、联网、是否启用 |
+| usage | 消耗记录、JSONL 持久化、聚合与导出 | 协议细节、Provider 实现 |
 | providers 注册表 | 按配置构造 provider、登记 Detector、生命周期与依赖注入 | 协议与业务策略 |
 
 ## 6. 请求生命周期
@@ -133,7 +135,7 @@ POST /workbuddy/v1/messages
        2. service.Chat(ctx, "workbuddy", req, sink)
           a. 查找 provider，不存在则返回 not_found
           b. 解析模型别名，检查模型是否启用
-          c. 包装 sink：统计 usage、耗时、首字时间、写日志（不修改内容）
+          c. 包装 sink：统计 usage、耗时、首字时间，写日志与消耗记录（不修改内容）
           d. 调用 provider.Chat(ctx, req, wrappedSink)
              · provider 读取/刷新登录态，转换到上游方言
              · 上游 SSE → StreamEvent → wrappedSink
@@ -157,6 +159,10 @@ POST /workbuddy/v1/messages
     "port": 5678,
     "apiKey": ""
   },
+  "usage": {
+    "enabled": true,
+    "retentionDays": 90
+  },
   "providers": {
     "workbuddy": {
       "enabled": true,
@@ -177,6 +183,7 @@ POST /workbuddy/v1/messages
 
 - `disabled` 控制对外暴露的模型子集；UI 里能开关。
 - `aliases` 解决 Agent 硬编码 Claude 模型名的问题；按 provider 生效，在 service 层解析，日志同时记录请求模型与解析结果。
+- `usage.retentionDays` 控制消耗记录与请求日志的保留天数，默认 90；`usage.enabled` 可关闭记录。
 - `providers.<id>` 是各 provider 自己的配置块（由 provider 解析），公共层不解释字段。
 - 凭据（token、refresh token）只存于数据目录的私有缓存文件（权限 0600）或来自本机客户端；不写入主配置，不出现在管理 API 响应中。
 - 配置变更通过管理 API 原子写入并热生效；一般只需重建对应 provider。
@@ -204,9 +211,10 @@ POST /workbuddy/v1/messages
 
 UI 只依赖 gateway 的管理服务，按通用数据渲染 provider；**新增 provider 不需要写 UI 代码**：
 
-- **概览**：运行状态、监听地址/端口、各 provider 状态（就绪 / 未登录 / 降级）、模型数、今日请求与错误、当前生效的模型映射。
+- **概览**：运行状态、监听地址/端口、各 provider 状态（就绪 / 未登录 / 降级）、模型数、今日请求与错误、今日 token 消耗与估算占比、当前生效的模型映射。
 - **模型**：按 provider 分组的模型表（名称、id、上下文、最大输出、图片/工具/推理能力、来源 live/cache/fallback）、启停开关、别名映射、刷新目录、发送测试消息验证连通。
 - **接入**：一键复制 OpenAI/Anthropic base URL、`api_key` 占位符、curl 示例、Claude Code 环境变量、常见 Agent 配置片段；区分“本机回环”与“已开启局域网访问”的提示。
+- **统计**：时间范围（今日 / 7 天 / 30 天 / 自定义）、按日趋势图、按 provider 与模型的排行表、估算标记、导出 CSV；不计算金额。
 - **日志**：实时请求流水（时间、provider、协议、请求模型/实际模型、输入输出 token、首字耗时、总耗时、状态、错误摘要）。默认只记录元数据，不记录 prompt 内容；可按需开启调试明细。
 - **设置**：端口、监听地址、访问令牌、数据目录、模型别名与启停、开机自启/托盘（MVP 后按平台补）。
 - **本地发现**：按 Kind 列出本机已安装的候选（WorkBuddy 国内版/国际版、coder、codex 等），显示版本、状态与探测路径；`ready` 可一键启用，`needs_login` 提示先登录，仅发现未支持的显示“接入开发中”。发现本身不改变运行状态。
@@ -218,6 +226,7 @@ UI 只依赖 gateway 的管理服务，按通用数据渲染 provider；**新增
 cmd/model-proxy/              入口：配置、组装、启动 UI 与 Gin
 internal/core/                领域类型与接口（不依赖其他内部包）
 internal/gateway/             Service 实现：编排、别名/白名单、日志、错误映射
+internal/usage/               消耗记录、JSONL 存取、聚合与 CSV 导出
 internal/protocol/openai/     OpenAI 协议适配器
 internal/protocol/anthropic/  Anthropic 协议适配器
 internal/wire/openai/         共享的 OpenAI 形状编解码
@@ -234,10 +243,10 @@ docs/                         本目录
 ## 11. 里程碑
 
 - **M0 文档**：本文件、接口文档、WorkBuddy 设计（当前）
-- **M1 核心与 WorkBuddy**：`core` 类型与接口、WorkBuddy 凭据读取/解密、模型目录、聊天流；OpenAI 协议 + HTTP 服务可 headless 运行
+- **M1 核心与 WorkBuddy**：`core` 类型与接口、WorkBuddy 凭据读取/解密、模型目录、聊天流、基础消耗记录；OpenAI 协议 + HTTP 服务可 headless 运行
 - **M2 Anthropic 协议**：`/v1/messages` 流式/非流式、工具调用、思考/推理映射、`count_tokens`
-- **M3 桌面客户端**：MyGo 窗口、本地发现、概览/模型/接入/日志、Gin 管理接口、单实例与退出清理
-- **M4 体验**：模型别名与启停、本地发现重新扫描/诊断、自定义端口、打包安装
+- **M3 桌面客户端**：MyGo 窗口、本地发现、概览/模型/统计/接入/日志、Gin 管理接口、单实例与退出清理
+- **M4 体验**：模型别名与启停、本地发现重新扫描/诊断、统计导出与保留期、自定义端口、打包安装
 - **M5 扩展验证**：新增 `coder` provider，验证“只加实现”
 
 后续再加：多账号轮换与额度冷却、签到、Responses API、embeddings、外部网络访问控制。

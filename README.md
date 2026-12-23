@@ -11,7 +11,8 @@
 1. **读取本机登录态**：直接复用本机客户端的登录凭据，不需要另外申请 API Key；
 2. **协议兼容**：对 Agent 同时提供 OpenAI 与 Anthropic 两种协议；
 3. **可视化管理**：用 Go + Gin + MyGo（`mygo-antdesign`）做一个桌面客户端，点开就能看到状态、模型、接入方式和日志；
-4. **本地发现**：自动探测本机已安装的模型来源（WorkBuddy、coder、codex 等），按状态展示并按需启用。
+4. **本地发现**：自动探测本机已安装的模型来源（WorkBuddy、coder、codex 等），按状态展示并按需启用；
+5. **消耗统计**：按请求记录输入/输出 token，支持按日、provider、模型、协议汇总，估算值单独标记。
 
 对 Agent 来说就是**免 Key**：OpenAI / Anthropic SDK 里必填的 `api_key` 随便填一个占位符即可，真正的登录凭据只留在本机代理里，不会暴露给客户端。
 
@@ -27,6 +28,7 @@
 | 访问控制 | 仅监听回环时默认免鉴权；如开放到局域网，再启用可选的本地访问令牌 |
 | 内部抽象 | `protocol`（协议层）与 `provider`（模型来源层）通过中立的 `core` 类型解耦，新增 provider 只增加实现 |
 | 本地发现 | 只读探测已知安装/凭据路径；**发现 ≠ 启用**；未接入完成的 Kind 也可“只发现” |
+| 消耗统计 | 网关统一记录每次推理的输入/输出 token；上游 `usage` 优先，缺失时估算并标注；本地 JSONL 保留 90 天 |
 | 首个 provider | `workbuddy`（WorkBuddy 桌面端） |
 
 ## 入口一览
@@ -53,6 +55,7 @@ http://127.0.0.1:5678/workbuddy/v1/models
 - [架构设计](docs/design.md)：形态、端口与路由、协议范围、请求链路、配置、UI 信息架构、里程碑
 - [核心接口](docs/interfaces.md)：`core` 的 Go 接口、统一请求/事件模型、Provider 与协议边界
 - [本地应用发现](docs/discovery.md)：探测原则、候选模型、Detector 接口、界面与启用流程
+- [Token 消耗统计](docs/usage.md)：计数规则、数据模型、存储与保留、聚合查询、界面
 - [WorkBuddy Provider](docs/providers/workbuddy.md)：登录凭据、模型目录、上游协议与差异隔离
 
 ## 参考与致谢
