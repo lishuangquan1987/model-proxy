@@ -1,0 +1,59 @@
+# model-proxy
+
+把本机已登录应用的模型，暴露成 **OpenAI / Anthropic 兼容**接口，供其他 Agent 使用。
+
+> 当前处于**设计阶段**：仓库里只有设计文档，还没有实现代码。
+
+## 它解决什么问题
+
+很多本地客户端（WorkBuddy、以后的 Coder 等）已经在本机登录，并自带一批可用模型，但没有对外提供标准的模型 API。`model-proxy` 做三件事：
+
+1. **读取本机登录态**：直接复用本机客户端的登录凭据，不需要另外申请 API Key；
+2. **协议兼容**：对 Agent 同时提供 OpenAI 与 Anthropic 两种协议；
+3. **可视化管理**：用 Go + Gin + MyGo（`mygo-antdesign`）做一个桌面客户端，点开就能看到状态、模型、接入方式和日志。
+
+对 Agent 来说就是**免 Key**：OpenAI / Anthropic SDK 里必填的 `api_key` 随便填一个占位符即可，真正的登录凭据只留在本机代理里，不会暴露给客户端。
+
+## 核心决策
+
+| 主题 | 决策 |
+| --- | --- |
+| 技术栈 | Go；Gin（内嵌 HTTP 服务）；MyGo + `mygo-antdesign`（原生桌面 UI）；纯 Go、无 cgo、单二进制 |
+| 部署形态 | 一个桌面进程 = 桌面窗口 + 内嵌 Gin 服务，默认监听 `127.0.0.1:5678` |
+| 传输协议 | **只用 HTTP**，不做 HTTPS / 证书 |
+| 路由策略 | **单端口 + 路径前缀**：`/{provider}/v1/...`；保留“单个 provider 独占端口”的可选逃生口 |
+| 代理类型 | 反向代理 + 协议转换网关（不是 HTTP 正向代理） |
+| 访问控制 | 仅监听回环时默认免鉴权；如开放到局域网，再启用可选的本地访问令牌 |
+| 内部抽象 | `protocol`（协议层）与 `provider`（模型来源层）通过中立的 `core` 类型解耦，新增 provider 只增加实现 |
+| 首个 provider | `workbuddy`（WorkBuddy 桌面端） |
+
+## 入口一览
+
+```
+http://127.0.0.1:5678/                        控制台（桌面客户端界面）
+http://127.0.0.1:5678/api/*                   管理接口
+http://127.0.0.1:5678/healthz                 健康检查
+
+# OpenAI 兼容（base_url 填到 /v1）
+http://127.0.0.1:5678/workbuddy/v1/models
+http://127.0.0.1:5678/workbuddy/v1/chat/completions
+
+# Anthropic 兼容（base_url 填到 provider 这一层）
+http://127.0.0.1:5678/workbuddy/v1/messages
+http://127.0.0.1:5678/workbuddy/v1/messages/count_tokens
+http://127.0.0.1:5678/workbuddy/v1/models
+```
+
+以后加 `coder`，自然多出 `/coder/v1/...`，无需改协议代码和 UI 页面。
+
+## 文档索引
+
+- [架构设计](docs/design.md)：形态、端口与路由、协议范围、请求链路、配置、UI 信息架构、里程碑
+- [核心接口](docs/interfaces.md)：`core` 的 Go 接口、统一请求/事件模型、Provider 与协议边界
+- [WorkBuddy Provider](docs/providers/workbuddy.md)：登录凭据、模型目录、上游协议与差异隔离
+
+## 参考与致谢
+
+- [ddGuo/dsh-workbuddy-switcher](https://github.com/ddGuo/dsh-workbuddy-switcher)（MIT）：WorkBuddy 凭据读取、加密字段解密、模型目录与上游协议细节的实测来源
+- [lishuangquan1987/mygo-antdesign](https://github.com/lishuangquan1987/mygo-antdesign)：MyGo 原生 UI 的 Ant Design 风格控件库
+- [egoist/mygo](https://github.com/egoist/mygo)：Go 原生桌面 UI 框架
