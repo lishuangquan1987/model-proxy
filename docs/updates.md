@@ -88,3 +88,15 @@ if mygo.Updater.Enabled() {
 - 检查 GitHub Releases 受 API 限流（每地址每小时 60 次），默认每天一次足够；频繁手动检查时给界面提示。
 - 支持系统代理或 `HTTPS_PROXY`；更新请求只走 HTTPS。
 - 可选加固：用 `mygo keygen -algorithm ml-dsa-65` 追加后量子公钥，并在配置里写 `publicKeys`，与 Ed25519 同时验签。
+
+## 7. 镜像与多地址
+
+MyGo 的 `updates` 只接受**一个**更新源，且 `github` 与 `url` 二选一（同时配置或都不配会报错 `updates needs either github (owner/name) or url`），没有 `mirrors` 列表或自动故障转移字段；`s3` 还需要同时配置 `url`。
+
+想优先走镜像时，有三种做法：
+
+1. **自建镜像 / CDN（推荐）**：构建时把 `updates.url` 设成镜像的 HTTPS 目录（如 `https://dl.example.com/model-proxy`），应用完全不访问 GitHub API；用 `updates.s3` 让 `mygo build -upload` 直接传对象存储，或用 CI 同步发布产物。更新签名不绑定 URL，镜像原样提供清单和文件即可。
+2. **保留 `updates.github` + 运行时自定义回退**：用 `mygo.Updater.SetSource` 提供自定义 `UpdateSource`——`Manifest` 先拉镜像的 `update-<target>.json`，失败再回退 GitHub；`Open` 把清单里的 URL 重写到镜像主机，失败再回退原地址。清单的 `signature2`、`signatures`、大小等字段必须保持原样，只改文件 URL 是允许的。
+3. **CDN/负载均衡多回源**：把多来源藏在同一个 HTTPS 域名后，应用仍只看到 `updates.url` 一个地址。
+
+注意：只镜像安装包、但清单仍从 GitHub 拉取是不够的，因为清单里的下载 URL 指向构建时配置的源；要么构建时就设 `updates.url`，要么在 `SetSource.Open` 中重写 URL。
