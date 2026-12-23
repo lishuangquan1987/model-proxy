@@ -100,3 +100,27 @@ MyGo 的 `updates` 只接受**一个**更新源，且 `github` 与 `url` 二选�
 3. **CDN/负载均衡多回源**：把多来源藏在同一个 HTTPS 域名后，应用仍只看到 `updates.url` 一个地址。
 
 注意：只镜像安装包、但清单仍从 GitHub 拉取是不够的，因为清单里的下载 URL 指向构建时配置的源；要么构建时就设 `updates.url`，要么在 `SetSource.Open` 中重写 URL。
+
+## 8. 版本号从哪里来
+
+- **默认来源**：`mygo.json` 或 `mygo.config.ts` 的 `version` 字段；两者都没写时默认为 `0.1.0`。`mygo build` 不会自动读取 git tag。
+- **`mygo.config.ts` 可以计算版本**：例如从 `package.json` 读取或使用 CI 环境变量，导出普通对象或返回配置的函数都可以。
+- **`-version` 覆盖**：`mygo build -version <v>` 用传入值替换配置里的版本；会去掉前缀（配置了 `updates.tagPrefix` 去掉它，否则去掉开头的 `v`）。例如 tag `v1.2.0` → `1.2.0`，`desktop-v1.2.0`（`tagPrefix: "desktop-v"`）→ `1.2.0`。
+- **版本号的用途**：
+  - 通过 `-ldflags -X` 注入二进制，`mygo.App.Version()` 返回它，自更新比较版本也用它；
+  - 决定安装包、归档、差量包、manifest 的文件名；
+  - 写入 macOS 的 `CFBundleShortVersionString` / `CFBundleVersion`、Windows 安装器版本、Linux 包版本；
+  - 写入更新清单的 `version`，并用于匹配 `CHANGELOG.md` 的 `## <version>` 章节；
+  - 发布 GitHub Release 时，tag 为 `updates.tagPrefix + version`（默认前缀 `v`，即 `v1.2.0`）。
+
+**发布注意**：`mygo build -upload` 按**配置里的 version** 查找或创建 Release，而不是按触发 CI 的 tag。如果 tag 是 `v1.3.0` 而配置仍是 `1.2.0`，产物会被传到 `v1.2.0` 的 Release。
+
+推荐做法二选一：
+
+```sh
+# A. 先改配置里的 version 并写 CHANGELOG，再提交、打 tag
+# B. 不改配置版本，CI 里用 tag 覆盖：
+go tool mygo build -upload -version "$GITHUB_REF_NAME"
+```
+
+也可以在 CI 里增加一步，校验 tag 去掉前缀后与配置的 `version` 一致，不一致就让流水线失败。
