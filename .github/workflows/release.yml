@@ -1,0 +1,274 @@
+# 发布流水线（Release）：Release 发布（published）时用 mygo build 为 MVP 三目标
+# linux/amd64、windows/amd64、darwin/universal 打包安装包、带 Ed25519 签名的更新归档、
+# 更新清单与增量更新并上传为 Release 附件；workflow_dispatch 用于对已存在的 Release
+# tag 重跑（失败重试）。全部平台成功后，checksums 作业统一生成一份 SHA256SUMS。
+#
+# 前置条件：
+#   - 仓库 Secret `MYGO_UPDATER_PRIVATE_KEY`：mygo keygen 生成的更新签名私钥
+#     （公钥在 mygo.json 的 updates.publicKey）；缺失时构建作业直接失败，不产出未签名更新。
+#   - 已发布的 Release tag，形如 v0.1.0；本项目只有桌面端 Release，不使用 updates.tagPrefix，
+#     版本 = tag 去掉前导 v，CI 用 -version 覆盖 mygo.json 的 version（见 docs/design/updates.md §8）。
+#
+# 为什么不传 `mygo build -upload`：三平台并行构建时，mygo 会各自在 dist/installers 生成只含
+# 本平台产物的 SHA256SUMS，上传会互相覆盖；所以各作业只上传产物（排除 mygo 生成的 SHA256SUMS），
+# 最后由 checksums 作业下载本次版本附件、按文件名排序、生成唯一一份 SHA256SUMS。
+#
+# 平台/runner 分配沿用 TOL 实测做法：Linux 与 Windows 都在 ubuntu-latest 上交叉打包
+# （Windows 安装器由 apt 的 nsis / makensis 生成），macOS 用 macos-latest（dmg 需要 hdiutil）。
+# 产物（以 v0.1.0 为例）：
+#   - model-proxy-0.1.0-{linux-amd64,windows-amd64,darwin-universal}.tar.gz（更新归档）
+#   - model-proxy-setup-0.1.0-amd64.exe、model-proxy_0.1.0_amd64.deb、
+#     model-proxy-0.1.0-1.x86_64.rpm、model-proxy-0.1.0.dmg（macos.formats 含 pkg 时另有 .pkg；
+#     Linux 默认还会生成 PKGBUILD，按 TOL 做法不上传）
+#   - update-<target>.json（签名清单，不进入 SHA256SUMS）
+#   - model-proxy-<旧版本>-to-0.1.0-<target>.delta（有上一版时由 mygo 生成）
+#   - install.sh、install.ps1（安装脚本，进入 SHA256SUMS）
+#   - SHA256SUMS（仅本次版本产物，按文件名排序）
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的 Release tag（如 v0.1.0）"
+        required: true
+        type: string
+
+# 默认不给任何权限，由各 job 按需声明（最小权限）。
+permissions: {}
+
+# 同一个 tag 只允许一次发布在跑；不取消进行中的那次，避免留下半套附件。
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  APP_NAME: model-proxy
+  MYGO_VERSION: v1.0.0-beta.13
+
+jobs:
+  meta:
+    name: 解析发布信息
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.m.outputs.tag }}
+      version: ${{ steps.m.outputs.version }}
+    steps:
+      - name: 解析 tag 与版本并确认 Release 存在
+        id: m
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # release 事件与 workflow_dispatch 的取值都经 env 传入，不直接拼进脚本。
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG:-}"
+          if [ -z "$tag" ]; then tag="${INPUT_TAG:-}"; fi
+          if [ -z "$tag" ]; then
+            echo "::error::无法确定 Release tag：release 事件未带 tag，workflow_dispatch 也未填写 inputs.tag"
+            exit 1
+          fi
+          # 只接受 v<版本> 的发布 tag：mygo 生成的清单/归档 URL 用 updates.tagPrefix
+          # （默认 v）+ 版本拼出，没有 v 前缀的 tag 会让更新地址 404；同时该白名单也防止
+          # shell / gh 参数 / 文件名注入。不满足的 tag 直接拒绝，不静默产出对不上号的产物。
+          re='^v[0-9][0-9A-Za-z._+-]*$'
+          if [[ ! "$tag" =~ $re ]]; then
+            echo "::error::非法 Release tag：须形如 v0.1.0（仅字母、数字与 . _ + -，v 后接数字；本项目不使用 tagPrefix）"
+            exit 1
+          fi
+          # 上传附件需要 Release 已存在；失败时保留 gh 的报错便于区分“不存在”与“无权访问”。
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null; then
+            echo "::error::Release $tag 不存在或无权访问；请先创建该 tag 的 Release"
+            exit 1
+          fi
+          version="${tag#v}"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+          echo "### Release 构建 \`$tag\`（版本 \`$version\`）" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: 构建 ${{ matrix.platform }}
+    needs: meta
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux/amd64
+          # Windows 包在 ubuntu 上交叉构建，用 apt 安装的 NSIS 生成 setup.exe（同 TOL）。
+          - os: ubuntu-latest
+            platform: windows/amd64
+          # dmg 需要 macOS 的 hdiutil，必须在 macos runner 上构建（同 TOL）。
+          - os: macos-latest
+            platform: darwin/universal
+    env:
+      CGO_ENABLED: "0"
+      GOTOOLCHAIN: local
+    steps:
+      - name: 检出 Release tag 对应代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: 安装 Go 1.27.3
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.3"
+          cache: true
+
+      - name: 安装 NSIS（Windows 安装程序）
+        if: matrix.platform == 'windows/amd64'
+        run: sudo apt-get update && sudo apt-get install -y nsis
+
+      - name: 安装 mygo CLI
+        run: |
+          set -euo pipefail
+          go install github.com/egoist/mygo/cmd/mygo@${MYGO_VERSION}
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: 构建并上传到 Release（不传 -upload，校验和由 checksums 作业统一生成）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          # 只在构建步骤注入签名私钥，前面的 go install 等步骤看不到它。
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]; then
+            echo "::error::缺少仓库 Secret MYGO_UPDATER_PRIVATE_KEY（更新签名私钥，见 docs/design/updates.md §2）"
+            exit 1
+          fi
+          # 不传 -upload：各平台并行构建时 mygo 会各自生成只含本平台产物的 SHA256SUMS
+          # 并互相覆盖；统一由最后的 checksums 作业生成一份。
+          mygo build -platform "$PLATFORM" -version "$VERSION" -o dist/installers
+          mkdir -p dist/release
+          # 安装包 / 更新归档 / 签名清单 / 增量更新 / 安装脚本；排除 mygo 在本平台
+          # 写出的 dist/installers/SHA256SUMS（它只覆盖本平台）与 PKGBUILD 等不上传文件。
+          find dist/installers -type f \( \
+            -name "${APP_NAME}-*.tar.gz" \
+            -o -name 'update-*.json' \
+            -o -name '*.delta' \
+            -o -name "${APP_NAME}-setup-*.exe" \
+            -o -name "${APP_NAME}_*.deb" \
+            -o -name "${APP_NAME}-*.rpm" \
+            -o -name "${APP_NAME}-*.dmg" \
+            -o -name "${APP_NAME}-*.pkg" \
+            -o -name 'install.sh' \
+            -o -name 'install.ps1' \) \
+            ! -name 'SHA256SUMS' \
+            -exec cp {} dist/release/ \;
+          ls -lh dist/release
+          # mygo 在缺少 NSIS / makensis 时只警告并跳过 Windows 安装器，不报错；这里显式
+          # 拦截，避免构建“成功”但 Release 少了 setup.exe / install.ps1。
+          if [ "$PLATFORM" = "windows/amd64" ] && ! ls dist/release/"${APP_NAME}"-setup-*.exe >/dev/null 2>&1; then
+            echo "::error::Windows 构建未生成 setup.exe（检查 runner 上的 NSIS / makensis 是否可用）"
+            exit 1
+          fi
+          shopt -s nullglob
+          files=(dist/release/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::dist/release 为空：没有收集到可上传的产物"
+            exit 1
+          fi
+          # 同一命令内按文件名顺序上传（install.* → model-proxy-* → update-*.json），
+          # 签名清单在安装包/归档之后到达，应用看到清单时对应文件已经上传。
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          for f in "${files[@]}"; do
+            echo "- 已上传 \`$(basename "$f")\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+  checksums:
+    name: 生成 SHA256SUMS
+    needs: [meta, build]
+    # 只有三个平台全部构建、上传成功后才生成 SHA256SUMS：build 失败时 Release 上只有
+    # 部分平台附件，此时发布校验和会让不完整的附件集看起来“校验齐全”。TOL 在这里用
+    # always() 做 best-effort，是因为它后面还有 Homebrew/Scoop 打包作业要靠这份真实
+    # 校验和渲染清单、并自行检查三平台成功；本项目没有该下游，故按 build 成功才出校验和。
+    if: always() && needs.meta.outputs.tag != '' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: 生成并上传唯一 SHA256SUMS（仅本次版本产物）
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          # 更新归档 / dmg / pkg / setup.exe / delta 的文件名含原始版本（VERSION），直接按版本
+          # 限定。deb / rpm 的文件名用改写后的版本（mygo v1.0.0-beta.13 的 debVersion /
+          # rpmVersion：预发布版本第一个 - 换成 ~、deb 其余 - 换成 .、rpm 其余 - 换成 _；
+          # + 在 deb 里换成 ~、在 rpm 里保留），按同样规则算出文件名里的版本，才能只匹配本次
+          # 版本、不混入旧版本；升级 MYGO_VERSION 时需核对 cmd/mygo/deb.go、rpm.go 里的这两个
+          # 函数是否变化。update-*.json 有 Ed25519 签名且不属于校验和（与 mygo 的 uploads
+          # 口径一致），不下载；首次发布没有增量更新时 delta pattern 不匹配任何附件，其余
+          # pattern 仍会命中（gh 只在全部 pattern 都无匹配时报错）。
+          # 注意 bash 的 ${var//+/~} 会把 ~ 展开成登录目录，替换成 ~ 时必须经变量。
+          tilde='~'
+          deb_version="$VERSION"
+          if [[ "$deb_version" == *-* ]]; then
+            deb_version="${deb_version%%-*}~${deb_version#*-}"
+            deb_version="${deb_version//-/.}"
+          fi
+          deb_version="${deb_version//+/$tilde}"
+          rpm_version="${VERSION%%+*}"
+          rpm_build=""
+          if [[ "$VERSION" == *+* ]]; then rpm_build="+${VERSION#*+}"; fi
+          if [[ "$rpm_version" == *-* ]]; then
+            rpm_version="${rpm_version%%-*}~${rpm_version#*-}"
+          fi
+          rpm_version="${rpm_version}${rpm_build}"
+          rpm_version="${rpm_version//-/_}"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$tmp" \
+            --pattern "${APP_NAME}-${VERSION}*" \
+            --pattern "${APP_NAME}-setup-${VERSION}*" \
+            --pattern "${APP_NAME}_${deb_version}_*.deb" \
+            --pattern "${APP_NAME}-${rpm_version}-*.rpm" \
+            --pattern "${APP_NAME}-*-to-${VERSION}-*.delta" \
+            --pattern 'install.sh' \
+            --pattern 'install.ps1'
+          (
+            cd "$tmp"
+            # 按字节序排序后交给 sha256sum，输出与 `sha256sum -c` 兼容的稳定清单；
+            # 排除万一被下载进来的 SHA256SUMS 自身。
+            files=()
+            while IFS= read -r -d '' f; do files+=("$f"); done < <(
+              find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\0' | LC_ALL=C sort -z
+            )
+            if [ "${#files[@]}" -eq 0 ]; then
+              echo "::error::Release 上没有找到本次版本的产物，无法生成 SHA256SUMS"
+              exit 1
+            fi
+            sha256sum "${files[@]}" > SHA256SUMS
+          )
+          cat "$tmp/SHA256SUMS"
+          gh release upload "$TAG" "$tmp/SHA256SUMS" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "已生成 SHA256SUMS（$(wc -l < "$tmp/SHA256SUMS") 个附件）" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo ""
+            echo "> macOS 安装包未签名 / 未公证，首次打开需右键 → 打开，或执行："
+            echo "> \`xattr -dr com.apple.quarantine \"/Applications/Model Proxy.app\"\`"
+            echo ">"
+            echo "> Windows 安装包未做代码签名，SmartScreen 可能提示“未知发布者”；下载后请用 SHA256SUMS 核对。"
+          } >> "$GITHUB_STEP_SUMMARY"
