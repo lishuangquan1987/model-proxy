@@ -1,0 +1,28 @@
+//go:build !js
+
+package main
+
+import (
+	mygo "github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
+
+	"github.com/lishuangquan/model-proxy/internal/updates"
+)
+
+// updateRepo 与 mygo.json 的 updates.github 保持一致；更新源用镜像读取它的
+// GitHub Releases 清单。
+const updateRepo = "lishuangquan1987/model-proxy"
+
+// setupUpdater 注册 MyGo 官方更新窗口与镜像更新源，必须在 mygo.App.Run() 之前
+// 调用：插件首次自动检查在启动 10 秒后发生，晚于 App.Run 会退回默认源。
+//
+// 只有用 `mygo build` 且 mygo.json 配置了更新公钥的发行版才启用更新；
+// `go run`/`go test` 等开发构建由 MyGo 自动判定为不可自我更新。
+// 当前 M1+M2 的 headless 入口尚未引入 mygo.App.Run()，此函数仅参与编译，
+// 待桌面窗口接入时在 App.Run 之前调用。
+func setupUpdater() {
+	mygo.Updater.SetSource(updates.NewSource(updateRepo, updates.TargetForRuntime(), nil))
+	mygo.Use(updater.New(updater.Options{
+		ErrorDetail: func(err error) string { return err.Error() },
+	}))
+}
