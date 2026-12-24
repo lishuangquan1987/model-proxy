@@ -1,7 +1,7 @@
-# model-proxy 实施交接（2026-12-25 更新：数据面与软件更新计划完成，已发布 v0.1.0）
+# model-proxy 实施交接（2026-12-25 再次更新：M3 已实现待修订，尚未合并/发布）
 
 > 本文件是工作交接，不是规格；后续优先依据 `agents.md`、`docs/design/` 和两份计划文档继续。
-> **状态说明**：§1 是当前状态，§2 的约束仍适用；§3–§8 是 2026-12-25 暂停点（实现中期）的历史交接，其中“任务 9 未提交、任务 10 与更新任务尚未开始、mygo-antdesign v2.0.0 阻塞、gh 未登录、GitHub Secret 未设置”等描述均已过期或已解决。**当前真实状态、阻塞点、验证证据与下一智能体提示词以 §1、§9–§11 为准**；§3–§8 仅保留作追溯。
+> **最新状态（2026-12-25 第二轮暂停）**：`main` 仍为 `320de51`（v0.1.0 状态）。M3 桌面主窗口/设置页/应用内更新接线已实现并推送到 `feat/m3-desktop`（独立 worktree，HEAD `e819df6`），但**独立审查未通过，尚未合并 main、尚未发布 v0.2.0、M4 安装版更新 E2E 与 Claude Code E2E 均未做**。请先读 **§12**（本轮详细交接、审查结论、待办与发布/E2E 步骤）；§9–§11 是上一轮 v0.1.0 的状态与依据，其中“M3 未接线”等已过期；§3–§8 是更早历史。§2 的约束仍适用。
 
 ## 1. 当前路径与状态（2026-12-25 最终）
 
@@ -211,4 +211,142 @@ git diff --check
 - 外部阻塞：若 WorkBuddy 未登录/未运行、macOS runner 容量、GitHub 权限等导致无法完成，不要静默绕过或伪造验证；记录已尝试与实测证据，完成其余可执行项并在最终报告明确列出阻塞和已做/未做。
 
 最终回复请用中文：实际完成项（提交/命令/证据）、独立审查结论、未完成/外部阻塞、下一步建议；不要声称未验证的事项已验证。
+```
+
+## 12. 本轮续接交接（2026-12-25 M3 中途暂停，用户要求停止并写交接）
+
+### 12.1 一眼看懂当前状态
+
+- **`main` = `320de51`**（v0.1.0 状态；本轮没有改动 main 代码/CI；本 HANDOFF 的 §12 是暂停后追加的文档提交）。
+- **M3 实现分支**：`feat/m3-desktop`，worktree `E:\Project2026\model-proxy\.agents\worktrees\m3-desktop`，HEAD **`e819df6`**，已推送（`origin/feat/m3-desktop` = `e819df6`），工作树 clean。
+- **已实现但未合并**：桌面主窗口、概览/统计/日志/设置页、Provider 只读页、主题持久化（`ui.theme` 经 `PUT /api/config`）、托盘/单实例（仅桌面）、优雅关闭、`setupUpdater()` 在 `App.Run()` 前调用、设置页 `UpdatesCard()`、`PUT /api/config` 的 `ui` 字段。
+- **未完成**：独立审查**未通过**（2 P1 / 5 P2；P1 之一已修复，另一个仍待修）；未合并 main；未发布 v0.2.0；**M4 安装版更新 E2E 完全未开始**（v0.1.0 安装版是 headless 旧版，不能自更新）；**Claude Code E2E 完全未运行**（Claude Code 已临时安装到 `%TEMP%`）。
+- **真正阻塞**：CUA 对 Model Proxy 的应用授权超时（`APP_ACCESS_TIMED_OUT`，未获用户响应）→ 没有用鼠标键盘/原生截图验证真实窗口的托盘/主题点击；用户已要求停止本轮工作，所以未继续修复审查问题或发布。GitHub 推送到 github.com 偶发 443 超时（重试后本次成功）；WSL `gh` 登录可用。
+- **下一步顺序**：先完成 §12.4–§12.5（M3 审查闭环 + 合并 main），再做 §12.6（发布/安装版更新 E2E），最后 §12.7（Claude Code E2E）。不要跳过独立复审。
+
+### 12.2 本轮提交与文件（`320de51..e819df6`，均在 `feat/m3-desktop`）
+
+| 提交 | 内容 |
+| --- | --- |
+| `275727b` | `docs: add concise M3 desktop UI and update wiring plan` — 新增 `docs/superpowers/plans/2026-12-25-model-proxy-m3-desktop.md`（简短计划 + 范围边界） |
+| `12f5e09` | `feat(server): accept ui theme and auto-check updates in config PUT` — `internal/server/server.go` + `server_test.go`：`PUT /api/config` 支持 `ui.theme`（仅 `system|light|dark`，非法 400 回滚）与 `ui.autoCheckUpdates` 逐字段合并 |
+| `7c13172` | `feat(ui): add desktop main window, settings and in-app update wiring` — M3 主体（见下） |
+| `5f47848` | `fix(ui): apply theme on rebuild...` — 将 `ant.Apply` 挪入 `DynamicOn(themeRev)` builder；新增暗色重建像素测试（**注意提交信息里提到 token clear，但 token clear 实际已在 `7c13172` 中**） |
+| `e819df6` | `fix(ui): skip background UI callbacks after the window is destroyed` — `postUI` 不再对已销毁窗口回写（避免退出时 `ant.Message` 无上下文） |
+
+主要新增/修改文件（`7c13172`）：
+
+- `cmd/model-proxy/main.go`：抽出 `cliOptions`、`appRuntime`、`setupRuntime`、`start`、`shutdown`；`run()` 在 `--headless` 与桌面间分派；新增 `apiBaseURL`、`configForUI`（脱敏：`server.apiKey`→`****`、清空 Providers/Models 避免 UI 持有 provider 密钥）。
+- `cmd/model-proxy/desktop.go`（新，`!js`）：`runDesktop`（单实例锁 → setupRuntime → 创建窗口/托盘 → **`setupUpdater()` → `mygo.App.Run()`** → Run 返回后 `rt.shutdown`）；窗口 1240×820（min 1000×680，StateKey `main`）；关窗 `PreventDefault`+`Hide`（托盘可用且非 quitting）；托盘左键恢复/右键菜单打开+退出（Linux 持久菜单）；`OnBeforeQuit` 置 quitting；`OnSecondInstance`/`OnActivate` 恢复窗口；托盘图标由代码生成 PNG；`rt.start(false, mygo.App.Quit)` 处理 Serve 意外错误。
+- `cmd/model-proxy/desktop_test.go`（新）：`apiBaseURL`（0.0.0.0/::/IPv6）、`shouldHideToTray`、`configForUI` 脱敏、托盘 PNG 解码。
+- `cmd/model-proxy/main_test.go`：两个校验失败用例加 `--headless`（避免桌面单实例锁影响测试；注意 M3 审查 P1-2 尚未修）。
+- `internal/ui/app.go`（新）：`Options/App/NewApp/Start/View/AttachWindow/ShowWindow`；2s `/api/state` 轮询；usage/logs 按页面请求；generation guard；`postUI` 经 `win.Update`；`watchTheme`（`mygo.Theme.OnUpdated` 仅一次订阅）；`darkNow/themeToken/pageBackground`；`postUIHook`（测试用）；`copyText`。
+- `internal/ui/client.go`（新）：控制面最小 HTTP 客户端；每次请求从 `Token func()` 取实时 `server.apiKey` 作为 Bearer；错误体解析不把 HTML 整段显示。
+- `internal/ui/shell.go`（新）：侧栏（品牌、网关状态、概览/统计/日志/设置导航、Provider 列表只读行）/页面容器；状态标签/颜色。
+- `internal/ui/pages.go`（新）：概览（网关卡、今日 5 个指标卡、Provider 卡）、统计（今日/7 天/30 天 Segmented、合计、按日/Provider/模型表；无趋势图）、日志（最近 200 条表格）、Provider 只读概览/接入片段（OpenAI/Anthropic base URL、Claude Code 环境变量、复制按钮）。
+- `internal/ui/settings.go`（新）：网关卡（host/port/PasswordInput token、保存、确认清除 token）、用量卡（开关/保留期/调试明细）、外观卡（Segmented 主题）、数据目录（只读）、**直接调用 `UpdatesCard()`**、关于卡；`buildGatewayPatch`/`buildUsagePatch`；`putConfig`、`saveGateway`、`clearToken`、`saveUsage`、`selectTheme`；`ant.Confirm` 清除确认。`clearToken` 只发 `{"server":{"apiKey":"__clear__"}}`，不提交未保存的 host/port 草稿。
+- `internal/ui/ui_test.go` / `flow_test.go` / `view_test.go`（新）：纯 helper、`httptest` 拉取/保存请求形状、`ui.NewTester` 渲染/导航/主题重建/订阅计数。
+- `docs/design/api.md`、`design.md`、`ui.md`（新增 §8 落地状态）、`updates.md`（新增 §11 M3 验证记录）、`README.md`：同步 M3 边界与证据。**`ui.md` §8 已注明未实现的 M3 管理功能，不要把 `ui.md` 其余目标当成已交付。**
+
+### 12.3 已做验证与证据（截至暂停）
+
+- Go：`GOTOOLCHAIN=local CGO_ENABLED=0`，Windows Go 1.27.3。
+  - `gofmt -l .`（worktree）无输出；`go vet ./...` 无输出；`mygo vet .` 无输出。
+  - `go test ./... -count=1 -timeout 10m`：除已有 `internal/updates` 时序用例 `TestOpenSkipsHTMLReturnedForFullDownload` 首次失败（`fast mirror full GET attempts = 0, want 1`）外全部通过（workbuddy 119s）；该单测随后 `-count=3` 3/3 通过；与 M3 改动无关，属已知镜像竞速时序波动。
+  - 修复后只重跑了 `go test ./internal/ui -count=1`（通过）与逐包验证；**全量测试尚未在 `e819df6` 上重跑**，下一步需重跑。
+- 桌面/安装版冒烟（均使用 `%TEMP%\model-proxy-m3\data*` 临时 data-dir，不污染用户配置）：
+  - 开发二进制（`go build -o $TEMP\model-proxy-m3\model-proxy.exe ./cmd/model-proxy`）以 `--data-dir <tmp> --port 5689` 启动成功，`/healthz` 200；stderr 为 `gateway listening ... headless=false`（MyGo 开发期 ant signal 提示非 panic；未作真实窗口点击）。
+  - 本地 `mygo build -platform windows/amd64`（**未提供签名私钥**，仅 M3 冒烟；生成 `dist/` 已删除、不入库）成功。运行 `dist/windows-amd64/Model Proxy.exe --data-dir <tmp> --port 5690`：`/healthz` 200；`GET/POST /api/updates` 均为 `{"currentVersion":"0.1.0","autoCheck":true}`（当前 latest 仍是 v0.1.0，故无 `availableVersion`）→ **证明打包构建的 setupUpdater + MarkUpdaterPluginRegistered 生效**。
+  - 开发构建 `--headless --port 5691`：`/api/updates` 与 `/api/updates/check` 均 `{"currentVersion":"0.1.0","autoCheck":false}` → headless 降级/不注册 updater。
+- `internal/ui` 用 `ui.NewTester` 渲染并断言主窗口、设置页（含 `UpdatesCard`）、Provider 概览/接入、统计/日志、主题重建；`TestUpdatesSubscriptionDoesNotAccumulateOnThemeRebuild` 模拟 themeRev 重建和离页回页，`updater.OnChange` 订阅计数保持 1；`TestThemeRevAppliesNewTheme` 用像素断言重建后真的变为暗色底（对应审查 P1-1 的修复）。
+- 临时截图目检（在 `%TEMP%\model-proxy-m3\shots\`，未入库）：`overview-light-820.png`、`overview-dark-820.png`、`settings-light-1500.png`、`settings-dark-1500.png`；布局/文字正常。离线 Tester 渲染**不等于**真实窗口/鼠标键盘验证。
+- 推送：Windows `git push` 到 github.com 首次 443 失败、重试成功；`git ls-remote` 已确认 `origin/feat/m3-desktop=e819df6`、`origin/main=320de51`。main/feature worktree 在暂停时 clean；无 model-proxy 进程遗留（WorkBuddy 进程在运行）。
+- **CUA 尝试**：`cua.getCapabilities()` 正常（windows、sessionLocked=false、systemInput=true）；`cua.getApp(<TEMP exe>)` 报 `APP_ACCESS_TIMED_OUT`（等待授权无响应）。后续没有重试 CUA（遵循“不要自行重试”）；真实托盘隐藏/恢复、主题分段点击、更新窗口按钮点击均**未验证**。下一步若仍需要这些交互，需用户重新授予 CUA 应用权限。
+
+### 12.4 独立审查结论与逐项处置（必读）
+
+审查者：全新无上下文子智能体 `m3-reviewer`（未参与实现），审查 `320de51..7c13172`；对 `5f47848`/`e819df6` 仅核对 diff，未完整复审/重跑。结论：**需修改；无 P0；2 个 P1、5 个 P2**。以下按事实整理（行号以当前 HEAD 为准）：
+
+| 编号 | 问题（审查者事实） | 现状/处置建议 |
+| --- | --- | --- |
+| **P1-1** | 系统主题变化只重建旧主题树：`View()` 只在首次 `applyTheme()`；`Theme.OnUpdated` 只 `themeRev++`，而 `ant.Apply` 后 MyGo 不再自动跟系统主题；`pageBackground` 按新 `IsDark` 会产生暗底浅色控件。 | **已在 `5f47848` 修复**：`ant.Apply` 挪入 `DynamicOn(themeRev)` builder（系统主题回调触发重建时会重新 apply）。`TestThemeRevAppliesNewTheme` 像素断言通过。**仍需复审**；且测试仍是手工 `themeRev`，未真实触发 `Theme.OnUpdated`（审查指出测试盲点，可补真实回调测试或至少说明）。 |
+| **P1-2** | `--headless` 不参与单实例锁：`run()` 直接 `runHeadless`，只有 `runDesktop` 调 `RequestSingleInstanceLock()`。违背 clarifications A23“headless 持有锁但不聚焦”；实测风险：headless 占 5678 后启动桌面版，桌面先拿锁再因端口占用退出；多个 headless 不同端口可共享同一 dataDir 并发写 config/usage/provider 缓存。审查确认“后续两提交未处理”。 | **未修，合并 main 前必须处理**。建议把锁获取放到 `run()` 分派前（或在 `runHeadless` 开头）；headless 持有锁、不注册窗口/updater；第二实例（headless 或桌面）策略与 A23 对齐。注意 `go test ./cmd/model-proxy` 里的 `run()` 测试会在同一进程多次调用、且桌面/错误路径会受锁影响：可用包级可替换 `acquireSingleInstance`（默认 `mygo.App.RequestSingleInstanceLock`，测试中 stub 为 true）或在测试中传 `--headless` 并管理锁，别让单测互相锁死；加可测试的接线（不要只靠冒烟）。 |
+| **P2-1** | 保存新 host/port 后，`/api/state` 仍返回 `cfgNow.Server.Host/Port`（`server.go` 98–129），左栏/概览显示“运行中 · 新地址”，实际监听仍是旧地址（`appRuntime.addr` 未进入状态）。 | 未修。建议 `/api/state` 返回真实绑定地址（或 configured/bound 两个字段），UI 对新端口标注“重启后生效”；补保存后状态测试。 |
+| **P2-2** | 状态轮询失败后 `stateLoaded` 仍 true、`stateErr` 置位；`shell.go` 先判 `stateLoaded` 导致侧栏永久显示旧绿色“运行中”，概览有警告但侧栏没有。 | 未修。侧栏在 `stateErr != ""` 时优先显示刷新失败/上次状态提示；补“先成功、后失败”测试。 |
+| **P2-3** | `putConfig`/`selectTheme` 每次直接起 goroutine，无 generation/串行/禁用；快速切主题乱序响应会让 `themeMode`、`themeSeg`、服务端配置不一致，失败回滚可能覆盖新选择。 | 未修。加配置写入 generation（仅最新请求可回写）或串行化/禁用；补延迟乱序测试。 |
+| **P2-4** | `ui.autoCheckUpdates` 会保存但 updater/`UpdatesCard` 不读它（开关直接读写 `updater.json`），形成双事实源；开发桌面 `UpdatesCard` 的 `AutomaticChecks()` 可能 true 而 `/api/updates` 因 `Enabled()==false` 返回 false。 | 审查承认计划中“不强行同步”的选择=可接受设计债，但不应继续声称 config 唯一事实源。**需明确决定**：或启动/切换时统一同步到 updater 偏好，或在文档/字段命名上明确标注“保留/未接线”；`UpdatesCard` 在开发构建的口径也应解释清楚。不要悄悄忽略。 |
+| **P2-5** | 文档 host/port 不一致：`api.md:19` 同句先说“绑定失败保留旧配置返回错误”又说“运行中不重绑”；`design.md:210`/`ui.md:95-103` 仍写实时 bind/确认；实现是 PUT 只持久化、重启生效（`settings.go` 直接保存 + 重启提示）。 | 未修；建议按本轮计划只持久化、重启生效，统一修订 api/design/ui 文档（或实现热重绑，但属于扩大范围，不建议临时做）。 |
+
+审查还列出的测试盲点（需补/明确接受）：
+
+- 没有覆盖 headless 与桌面/多 headless 的锁行为；`cmd/model-proxy/updater_desktop_test.go` 自己调 `setupUpdater()` 只证明注册标记，不能证明 `runDesktop` 在 `App.Run` 前调用、也不能证明 headless 不注册（本次仅用手动运行 + `/api/updates` 结果佐证）。
+- 没有真实触发 `Theme.OnUpdated` 的系统主题测试（当前只手工 `themeRev`）；没有真实窗口像素/托盘/更新窗口点击验证（CUA 被拒）。
+- 没有覆盖：新端口状态展示、成功后一次轮询失败的侧栏、并发配置/主题乱序、`ui.autoCheckUpdates=false` 与 updater 实际行为不一致。
+
+审查“已核对无异议”的点（可作参考，复审仍要独立做）：桌面路径 `App.Run` 前 `setupUpdater()`（`desktop.go:78-82`）与 `--headless` 不创建窗口/不注册 updater；`UpdatesCard()` 在设置页构建处（`settings.go:57-64`）；`UpdatesCard` 的 `sync.Once` 订阅复用/不累积；`ui` 配置校验/回滚；`configForUI` 脱敏、token 仅在实时配置读取/不打印；`apiKey` 留空不发送。审查者在我方修复前独立运行 `go test ./internal/server ./internal/ui ./cmd/model-proxy`、三包 `go vet`、`gofmt -l .`、`git diff --check 320de51..HEAD` 均通过，工作树干净。
+
+### 12.5 下一步 A：完成 M3 审查闭环并合并 main
+
+1. `git -C .agents\worktrees\m3-desktop status --short --branch` 确认 HEAD `e819df6`、clean。
+2. 修 P1-2；逐项决定/修 P2-1/2/3/5（建议本轮修）；P2-4 明确文档/实现决策；补相应测试。修改使用专用编辑工具（不要用 PowerShell 重定向写源文件；`gofmt` 可以）。
+3. 重跑：`gofmt -l .`、`go vet ./...`、`go test ./... -count=1 -timeout 10m`（workbuddy ~2min；updates 镜像时序偶发可单测重跑并记录）、`mygo vet .`。若改了 API/行为同步 `docs/design`。
+4. **重新启动一个全新无上下文、未参与实现的审查子智能体**审 `320de51..新HEAD` 并给出通过结论（不要复用本次未完成复审的 reviewer 结论；可以新开 subagent）。逐项核实、修复、复审直到通过。
+5. 审查通过后：在 main worktree（`E:\Project2026\model-proxy`，当前 clean、`320de51`）执行 `git merge --ff-only feat/m3-desktop`；`git push origin main`（github.com 偶发 443，重试即可；不要 force-push；不要用旧 worktree 的过时分支 push）。注意 main 上 HANDOFF 文档提交与 feature 分支不相交（feature 未改 HANDOFF.md），ff 应可快进。
+6. 合并后确认 `origin/main` 与本地一致；保留 `feat/m3-desktop` worktree/分支直到用户决定清理；不要直接删除未确认的工作。
+
+### 12.6 下一步 B：M4 发布与安装版更新全链路 E2E（未开始，详细步骤）
+
+> 当前 `v0.1.0` 安装版是纯 headless，不能自更新；必须先发布含 M3 接线的版本，再用“已安装的含 updater 版本”升级到下一个版本。**已发布 tag 不可变，绝不原地重建**；sh 发布用 WSL 的 `gh`（已登录 `lishuangquan1987`，无 workflow scope；本轮未改 workflow，不需要 workflow scope；若改 workflow 需 wincred helper 或 `gh auth refresh -s workflow`）。
+
+建议的版本序列（每一步都先 CHANGELOG 对应章节、tag 从 main 打、`gh release create` 正式版、不标 pre-release）：
+
+1. **v0.2.0（M3 基线，第一个带 updater 窗口的安装版）**：M3 合并后，在独立 release 分支/worktree 做：
+   - `mygo.json` 的 `version` → `0.2.0`；`internal/server/server.go` `Version` → `0.2.0`；`cmd/model-proxy/main_test.go` 的 `--version` 断言改用 `"model-proxy "+server.Version`（或同步改 0.2.0）；`CHANGELOG.md` 顶部加 `## 0.2.0`（写桌面窗口/设置/更新接线并注明 Provider 启停等未交付）；README/HANDOFF/updates 状态同步可放此提交或单独 docs 提交。
+   - 审查/测试/合并 main（ff）；`git tag v0.2.0 <main-sha>` + `git push origin v0.2.0`。发布：
+     `wsl.exe -- bash -lc 'gh release create v0.2.0 --repo lishuangquan1987/model-proxy --target <main-sha> --title "Model Proxy v0.2.0" --notes "..."'`（不要 `--prerelease`；不要用 shell 重定向/PS 写源文件，release notes 可用 `--notes` 参数）。`release: published` 事件会用**默认分支**的 `.github/workflows/release.yml`；观察 `wsl gh run list --repo ... --workflow Release --limit ...`，等到 `meta`、三个 build（ubuntu linux/windows, **macos-15-intel** darwin）、`checksums` 全绿；若失败先诊断，不原地重建 tag，必要时 bump 版本或用 `workflow_dispatch -f tag=v0.2.0 --ref main`（新触发，不要 Re-run 旧 run）。
+   - 产物核对：下载**全部**附件；`sha256sum -c SHA256SUMS`（本轮可能有从 0.1.0 生成的 delta 附件；以 Release 实际清单为准，不假设数量）；核对 `update-{linux-amd64,windows-amd64,darwin-universal}.json` 与归档/安装包一致；用 `mygo.json` 公钥独立 Ed25519 验 `signature` + `signature2`（按 §10 方法）；`MODEL_PROXY_UPDATE_REAL_TEST=1 go test ./internal/updates -run TestRealOpenViaMirrors -count=1 -v`（镜像可能缓存旧版本/旧清单，记录结果）；`wsl gh release view v0.2.0 --json isPrerelease,isDraft,assets` 核对。
+2. **v0.2.1（更新目标）**：同上 bump `mygo.json.version`/`server.Version`（0.2.1）+ `CHANGELOG.md` `## 0.2.1`，tag/Release/Actions 全绿。先确认 v0.2.0 已安装（见下），再让 v0.2.0 自动发现 0.2.1。
+3. **v0.2.2（回滚目标）**：再 bump 0.2.2 + CHANGELOG `## 0.2.2`，tag/Release/Actions 全绿；用于成功更新后的失败回滚测试（否则 `mygo-rolled-back` 会跳过失败版本，不能再测成功路径；若想少发一版，可在回滚后清除 `mygo-rolled-back` 再重试同版，但额外一版更真实、推荐）。
+
+**本机 Windows 安装/更新 E2E 具体操作（建议脚本化；不要打印任何凭据）**：
+
+- 旧版安装：从 Release 下载 `model-proxy-setup-0.2.0-amd64.exe`，静默 `setup.exe /S`（per-user 装到 `%LOCALAPPDATA%\Programs\Model Proxy`）；验证 `"$installDir\Model Proxy.exe" --version` → `model-proxy 0.2.0`。此前的 v0.1.0 只能用于旧冒烟，不能自更新。
+- 本轮 CUA 授权超时，**无法点击更新窗口**；可用 MyGo updater 插件官方支持的**后台自动安装**非交互路径（非伪造；是真实插件逻辑）：
+  - updater 偏好文件在 `%APPDATA%\Model Proxy\updater.json`（插件 `PathUserData`；当前已有上次冒烟写的 `lastCheck`）。先备份/记录；为测试写入 `{"automaticChecks":true,"automaticDownloads":true}`（`state` 字段名见 `plugins/updater/updater.go: state`；`AutomaticChecks` 为 `*bool`，`automaticDownloads` 为 bool）。自动检查默认在启动约 10s 后触发；`automaticDownloads=true` 时后台 Check 发现新版会直接 `Install`，不弹窗（`plugins/updater/updater.go:592-603` 的 `u.install(s,r)`），安装完成触发 `OnInstalled`，默认 `OfferRelaunch=false` 不自动重启（新版“下次启动生效”）。
+  - 启动已安装 v0.2.0：`Start-Process "$installDir\Model Proxy.exe" -ArgumentList @('--data-dir', <tmp>, '--port', '5701') -RedirectStandardOutput ... -RedirectStandardError ...`；等 `/healthz` version 0.2.0；记录 `/api/updates` 的 `availableVersion`（0.2.1 出现即 Check 成功）；等待安装（`.mygo-previous` 出现/`update` mark；`"$installDir\Model Proxy.exe" --version` 变为 0.2.1；`%LOCALAPPDATA%\Programs\Model Proxy\.mygo-previous\update` 内容可看 `0.2.1`/`from 0.2.0`/`started` 等）。安装期间旧进程仍是 0.2.0（MyGo 说明 running app 不被影响）。
+  - 重启：因不能用托盘退出，可 `Stop-Process -Force` 旧进程（确认它确为安装目录的 PID），再 `Start-Process` 新进程（同 data-dir/port）；验证 `/healthz` 与 `--version` 0.2.1，日志 `gateway listening`；窗口显示后 `.mygo-previous` 应被确认删除（若后台清理有延迟，稍等再查）。**如实记录**：这是“停止旧进程后重新启动新版”，不是点击更新窗口的 “Relaunch Now”，也不是 `App.Relaunch` 按钮路径；CUA 受限未测按钮交互。
+  - 回滚（v0.2.1 → v0.2.2）：先让已安装 0.2.1 自动下载/安装 0.2.2（同上；`updater.json` 仍为自动下载；注意 v0.2.2 的 delta 可用）；旧进程停止后，启动新 0.2.2 桌面进程，并**轮询** `.mygo-previous\update`：一旦文件出现 `started`（`judgeUpdatedStart` 在 `App.Run` 开头写入），在窗口首次显示/确认前 `Stop-Process -Force`（建议 5–10ms 轮询；若窗口已显示，`.mygo-previous` 会被删除→本次无法回滚，需用下一新版本或重试）。下次启动安装版 `Model Proxy.exe`：应恢复 0.2.1、日志 `mygo: version 0.2.2 did not start well after its update: putting the previous version back`，并 `startRestored` 自动拉起 0.2.1（按当前版本启动参数）；核对 `--version` = 0.2.1、`/healthz` version 0.2.1、`%APPDATA%\Model Proxy\mygo-rolled-back` 含 0.2.2，`/api/updates` 不再提供 0.2.2（skipsUpdate）。若 kill 时序不可靠，需如实记为“回滚未完成验证”，不要伪造；可另发 v0.2.3 再试。
+- 证据需记录到 `docs/design/updates.md` 新 §12（或 §11 后追加）：Release/tag/actions run id 与各 job 结论、附件清单/校验和/独立验签/镜像回源、旧/新 `--version` + `/healthz` 输出、`/api/updates` 的 availableVersion 时序、`.mygo-previous` mark、日志关键行、`mygo-rolled-back` 内容、所用的非交互路径与未验证边界（CUA/update window 按钮）。
+- 不要把未签名本地 `mygo build` 产物当发布物（本地无 key 仅做 M3 冒烟；正式签名由 Actions Secret `MYGO_UPDATER_PRIVATE_KEY` 注入）。`v0.2.0` 的 `tag..main` 若只有 docs/后续 version bump 差异，要在文档中说明产品代码基线。发布后按 §10 人工核对项执行；发布前确认 `CHANGELOG.md` 有对应章节。
+
+### 12.7 下一步 C：真实 Claude Code 多轮工具调用 + thinking signature E2E（未开始）
+
+- 本轮发现本机 PATH 无 `claude`；为继续验证，已在 `%TEMP%` 临时 npm prefix 安装：`npm install --prefix "$env:TEMP\claude-code" --no-save @anthropic-ai/claude-code@2.1.358`（npm 提示 postinstall allowScripts 未跑，但二进制 `claude.cmd --version` 输出 `2.1.358 (Claude Code)`）。命令：`& "$env:TEMP\claude-code\node_modules\.bin\claude.cmd" ...`；未安装到全局/PATH。**未运行任何 Claude 请求，未验证登录/凭据状态**。
+- 本机 `~/.claude` 存在（settings.json/history.jsonl 等，**不要打印/读取 settings 内容**；未看到 `.credentials.json`）。不要读取/打印任何 token。若 Claude Code 需要登录而当前无凭据，属于外部阻塞，如实记录（不要绕过）。
+- 先启动本地网关（推荐临时 data-dir + 非默认端口，避免打扰用户）并确认 WorkBuddy 状态：WorkBuddy 进程在运行，但上一轮 04:25 冒烟曾 `needs_login`；用 `/api/state`/provider 状态只读确认。若 `needs_login`，小请求 E2E 无法完成，记录实测证据，不伪造。
+- 目标：用 Claude Code 通过 `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/workbuddy`、`ANTHROPIC_AUTH_TOKEN=sk-local`（任意非空占位）、`--model hy3`（或配置别名的 Claude 模型名）运行小请求，触发多轮 tool_use/tool_result 与 thinking signature 回传；对照 `docs/design/interfaces.md` stop_reason 映射（`finish stop→end_turn`，`tool_calls→end_turn`；注意真实 Claude Code 对 tool_use 后续行为）。可先查 `claude --help` 的 `-p/--print`、`--output-format stream-json --verbose`、`--allowedTools`、`--permission-mode` 等；只读、小请求、控制费用；不要打印 provider 凭据/客户端 token。
+- 若要证明 thinking signature 回传：保存/检查 `/api/logs`（仅元数据）并抓取本地网关收到的 Anthropic 请求（可临时在测试/代理层记录脱敏后的 block 类型/signature 是否存在；不要落盘完整 prompt/凭据到仓库）。WorkBuddy 上游是否发 `thinking`/`signature_delta` 需实际观察；若没有 thinking 事件，记录边界，不能声称已验证签名往返。
+- 若发现真实差异需改代码：先更新设计（interfaces 等）→ 补测试 → 独立审查 → 修复/复审 → 提交/推送（独立 worktree），不要静默绕过。
+- 顺手项：`mygo-antdesign` issue #16（v2.0.0 不可下载，锁 v2.0.0-rc.2）只在其仍 open 时跟进，不阻塞；本轮未查其最新状态；未改任何 antdesign 样式/版本。
+
+### 12.8 环境、临时产物与清理
+
+- **本轮重要临时路径**（可清理/备查）：`%TEMP%\model-proxy-m3\`（开发二进制 `model-proxy.exe`、`out*.log`/`err*.log`/`packaged-*.log`、`data*` 测试 data-dir、`shots\` 截图 4 张）；`%TEMP%\claude-code\`（临时 Claude Code 2.1.358）；`%APPDATA%\Model Proxy\updater.json`（本机冒烟/更新插件已写入 `lastCheck`；M4 测试前先备份该目录文件）。worktree 内曾生成 `dist/` 已删除；没有 Git 未跟踪产物。
+- 当前 worktree 列表：`E:\Project2026\model-proxy`（main，`320de51` + 本 HANDOFF 文档提交）、`.agents\worktrees\m3-desktop`（`feat/m3-desktop`，`e819df6` clean）、`.agents\worktrees\implement-model-proxy`（旧分支 `implement-model-proxy`，`497ba38`，保留未动）。合并后清理决定留给用户（不要 force-push/未经确认删分支）。
+- **工具链**：Windows Go `/mnt/d/Install/go1.27.3/bin/go.exe`（PowerShell `D:\Install\go1.27.3\bin\go.exe`）、`gofmt.exe`；`GOTOOLCHAIN=local CGO_ENABLED=0`；不要 `-race`；`mygo` CLI 用 `go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13 ...`（Windows 可直接跑；输出到 `dist/`，及时清理）。
+- **gh/git**：Windows `gh` 未登录；WSL `gh` 已登录（`gist, read:org, repo`，无 workflow scope；`gh auth refresh -s workflow` 未执行）。Windows git push 偶发 443 超时，重试成功（本次重试后成功）；WSL git 需按 §9 的 `GIT_DIR=/mnt/e/.../.git/worktrees/...` + `GIT_WORK_TREE=...` 或直接用 main 路径。PowerShell 控制台会把 UTF-8 中文文档显示为乱码，读文档一律用 `read` 工具，不用 `Get-Content` 判断内容；不要用 PowerShell 写源文件（用 write/edit/apply_patch；gofmt 可以）。
+- 密钥：本轮没有读取/打印任何 token、Actions Secret 或私钥；`mygo build` 只在不给 key 下本地冒烟（未签名更新）。`gh` 状态只看到 token 前缀（gh 自身遮罩）。M4 发布签名由 Actions Secret 完成，不需要本地读取私钥。
+
+### 12.9 可直接交给下一任的续接提示词
+
+```text
+你是 model-proxy 的下一任实现者。先只读 `E:\Project2026\model-proxy\HANDOFF.md`：先看顶部状态说明，再重点读 **§12**（最新暂停交接），按其中 §12.4→§12.5→§12.6→§12.7 的顺序继续。main 仍是 320de51；M3 实现已在独立 worktree `E:\Project2026\model-proxy\.agents\worktrees\m3-desktop` 的分支 `feat/m3-desktop`（HEAD e819df6，已推送，clean），但独立审查未通过且未合并。不要直接从 main 改代码。
+
+第一步：在 m3-desktop worktree 中处理 §12.4 的审查问题——P1-2（--headless 未参与单实例锁，合并前必须修）以及 P2-1/2/3/5（建议修）与 P2-4（明确双事实源决策）；补测试；重跑 gofmt/go vet/go test ./.../mygo vet；再启动全新无上下文子智能体复审 `320de51..新HEAD`，修复复审直到通过。P1-1（系统主题）已在 5f47848 修复（需复审）。通过后按 §12.5 用 ff 合并 main 并推送到 origin main（git push 偶发 443 超时，重试；不要 force-push）。不要跳过独立审查。
+
+第二步：按 §12.6 做 M4：先 v0.2.0（M3 基线）发布，再 v0.2.1（更新目标）/v0.2.2（回滚目标）；CHANGELOG 每版先有 `## x.y.z`；tag 从 main 打、用 WSL gh release create（正式版），等 Actions meta/三平台 build/checksums 全绿；核对附件/SHA256SUMS/独立 Ed25519 验签/镜像回源。本机安装 v0.2.0 后用真实 updater 完成 `Check→镜像下载→验签→替换→重启` 与失败回滚。CUA 授权超时，优先用 MyGo updater 的 AutomaticDownloads 后台路径（§12.6 详情）+ 停止旧进程后重启动；更新窗口按钮/托盘交互未经 CUA 验证，必须如实注明。证据写进 docs/design/updates.md §12。v0.1.0 安装版是 headless 旧版不能自更新；已发布 tag 不可变，绝不原地重建；workflow 不要改回 macos-latest。
+
+第三步：§12.7 的真实 Claude Code E2E。临时 Claude Code 2.1.358 在 `%TEMP%\claude-code\node_modules\.bin\claude.cmd`；先确认 WorkBuddy 登录态；用本地网关 + `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/workbuddy`、`ANTHROPIC_AUTH_TOKEN=sk-local`（占位）跑含多轮工具调用/thinking 的小请求，对照 interfaces.md 的 stop_reason 映射。若需改代码，先改设计、补测试、独立审查。不要打印任何凭据/不读取 `.claude/settings.json`；若 WorkBuddy needs_login 或 Claude Code 无登录，记录外部阻塞并做其余可执行项，不要伪造。
+
+约束：遵守仓库 agents.md（纯 Go 无 cgo、UI 只渲染、逻辑在 internal、导出符号注释、错误向上传、不过度抽象/防御、不绕过 antdesign）；文件修改只用 write/edit/apply_patch（gofmt 可以）；Go 用 D:\Install\go1.27.3\bin\go.exe（/mnt/d/...），GOTOOLCHAIN=local CGO_ENABLED=0，不要 -race；workbuddy 测试 2–3 分钟正常；不要读取/打印 token/私钥/Secret。最终中文报告：完成项（提交/命令/证据）、独立审查结论、未完成/阻塞、下一步；不要声称未验证的事项已验证。
 ```
