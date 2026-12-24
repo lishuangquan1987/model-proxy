@@ -6,6 +6,7 @@ require (
 	github.com/egoist/mygo v1.0.0-beta.13
 	github.com/gin-gonic/gin v1.10.1
 	github.com/google/uuid v1.6.0
+	github.com/lishuangquan1987/mygo-antdesign/v2 v2.0.0-rc.2
 	golang.org/x/sys v0.51.0
 )
 
