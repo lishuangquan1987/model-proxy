@@ -22,10 +22,11 @@ import (
 	"github.com/lishuangquan/model-proxy/internal/usage"
 )
 
-const (
-	// Version 是服务版本，/healthz 与 CLI --version 共用。
-	Version = "0.1.0"
+// Version 是服务版本，/healthz 与 CLI --version 共用；发布构建用
+// `MYGO_LDFLAGS=-X github.com/lishuangquan/model-proxy/internal/server.Version=<version>` 覆盖。
+var Version = "0.1.0"
 
+const (
 	maskedAPIKey = "****"
 	clearAPIKey  = "__clear__"
 
@@ -54,7 +55,7 @@ func NewRouter(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service, p
 	r.GET("/healthz", healthzHandler)
 	r.GET("/api/state", stateHandler(cfg, store, svc, available))
 	r.GET("/api/config", configGetHandler(cfg))
-	r.PUT("/api/config", configPutHandler(cfg))
+	r.PUT("/api/config", configPutHandler(cfg, store))
 	r.GET("/api/logs", logsHandler(store))
 	r.GET("/api/usage", usageHandler(store))
 	r.POST("/api/usage/reload", usageReloadHandler(store))
@@ -150,7 +151,7 @@ type usagePatch struct {
 	DebugDetails  *bool `json:"debugDetails"`
 }
 
-func configPutHandler(cfg *gateway.ConfigStore) gin.HandlerFunc {
+func configPutHandler(cfg *gateway.ConfigStore, store *usage.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		body, err := io.ReadAll(c.Request.Body)
 		if err != nil {
@@ -187,7 +188,7 @@ func configPutHandler(cfg *gateway.ConfigStore) gin.HandlerFunc {
 		err = cfg.Update(func(next *gateway.Config) error {
 			if patch.Server != nil {
 				if patch.Server.Host != "" {
-					next.Server.Host = patch.Server.Host
+					next.Server.Host = NormalizeHost(patch.Server.Host)
 				}
 				if patch.Server.Port != 0 {
 					if patch.Server.Port < 1 || patch.Server.Port > 65535 {
@@ -228,6 +229,10 @@ func configPutHandler(cfg *gateway.ConfigStore) gin.HandlerFunc {
 			writeAPIError(c, err)
 			return
 		}
+		// usage.retentionDays 立即应用到 Store 的内存保留期；下一次 Reload 或跨日维护起生效。
+		if patch.Usage != nil && patch.Usage.RetentionDays != nil {
+			store.SetRetentionDays(cfg.Get().Usage.RetentionDays)
+		}
 		c.JSON(http.StatusOK, maskedConfig(cfg.Get()))
 	}
 }
@@ -250,15 +255,23 @@ func maskProviderAPIKey(raw json.RawMessage) (json.RawMessage, bool) {
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
 		return nil, false
 	}
-	keyRaw, ok := fields["apiKey"]
-	if !ok {
+	// encoding/json 解到结构体时对字段名大小写不敏感，CommonOf 会把 "APIKey"/"apikey"
+	// 也当成 apiKey 用于鉴权；脱敏必须同样大小写不敏感，否则大小写变体会明文回显。
+	maskedAny := false
+	for key, value := range fields {
+		if !strings.EqualFold(key, "apiKey") {
+			continue
+		}
+		var secret string
+		if err := json.Unmarshal(value, &secret); err != nil || secret == "" {
+			continue // 非字符串或空串保持原样，不把未设置伪装成已设置
+		}
+		fields[key] = json.RawMessage(`"` + maskedAPIKey + `"`)
+		maskedAny = true
+	}
+	if !maskedAny {
 		return nil, false
 	}
-	var key string
-	if err := json.Unmarshal(keyRaw, &key); err != nil || key == "" {
-		return nil, false
-	}
-	fields["apiKey"] = json.RawMessage(`"` + maskedAPIKey + `"`)
 	masked, err := json.Marshal(fields)
 	if err != nil {
 		return nil, false
@@ -612,4 +625,10 @@ func IsLoopback(host string) bool {
 	default:
 		return false
 	}
+}
+
+// NormalizeHost 把配置/CLI 里的监听主机归一化为 net.JoinHostPort 可接受的形式：
+// 去掉 IPv6 方括号（"[::1]" → "::1"），避免拼出 "[[::1]]:5678" 这类非法地址。
+func NormalizeHost(host string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]")
 }

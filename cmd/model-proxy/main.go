@@ -71,17 +71,43 @@ func run(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
-	if *host != "" || *port != 0 {
-		// CLI 覆盖同样走原子写与统一校验；失败时保留磁盘上的旧配置并拒绝启动。
+	cfgNow := cfg.Get()
+	overrideHost, overridePort := "", 0
+	if *host != "" {
+		overrideHost = server.NormalizeHost(*host)
+	}
+	if *port != 0 {
+		if *port < 1 || *port > 65535 {
+			return fmt.Errorf("invalid port %d", *port)
+		}
+		overridePort = *port
+	}
+	listenHost, listenPort := cfgNow.Server.Host, cfgNow.Server.Port
+	if overrideHost != "" {
+		listenHost = overrideHost
+	}
+	if overridePort != 0 {
+		listenPort = overridePort
+	}
+	// 先按最终值校验并 bind；只有 bind 成功后才把 CLI 覆盖持久化。否则端口被占用等
+	// 启动失败会把 config.json 改成后续启动同样失败的地址。
+	if !server.IsLoopback(listenHost) && cfgNow.Server.APIKey == "" {
+		return errors.New("non-loopback host requires server.apiKey")
+	}
+	addr := net.JoinHostPort(server.NormalizeHost(listenHost), strconv.Itoa(listenPort))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", addr, err)
+	}
+	defer ln.Close()
+	if overrideHost != "" || overridePort != 0 {
+		// CLI 覆盖走原子写与统一校验；Update 失败时关闭 listener 并保留磁盘旧配置。
 		if err := cfg.Update(func(c *gateway.Config) error {
-			if *host != "" {
-				c.Server.Host = *host
+			if overrideHost != "" {
+				c.Server.Host = overrideHost
 			}
-			if *port != 0 {
-				if *port < 1 || *port > 65535 {
-					return &core.Error{Code: core.CodeInvalidRequest, Message: fmt.Sprintf("invalid port %d", *port)}
-				}
-				c.Server.Port = *port
+			if overridePort != 0 {
+				c.Server.Port = overridePort
 			}
 			if !server.IsLoopback(c.Server.Host) && c.Server.APIKey == "" {
 				return &core.Error{Code: core.CodeInvalidRequest, Message: "non-loopback host requires server.apiKey"}
@@ -90,10 +116,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}); err != nil {
 			return fmt.Errorf("apply listen override: %w", err)
 		}
-	}
-	cfgNow := cfg.Get()
-	if !server.IsLoopback(cfgNow.Server.Host) && cfgNow.Server.APIKey == "" {
-		return errors.New("non-loopback host requires server.apiKey")
+		cfgNow = cfg.Get()
 	}
 
 	store, err := usage.Open(dataDirPath, cfgNow.Usage.RetentionDays)
@@ -128,7 +151,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 	svc := gateway.NewService(cfg, store, prov)
 	router := server.NewRouter(cfg, store, svc, providerIDs)
-	addr := net.JoinHostPort(cfgNow.Server.Host, strconv.Itoa(cfgNow.Server.Port))
 	srv := &http.Server{
 		Addr:    addr,
 		Handler: router,
@@ -141,7 +163,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	errCh := make(chan error, 1)
 	go func() {
 		slog.Info("gateway listening", "addr", addr, "headless", *headless, "dataDir", dataDirPath)
-		errCh <- srv.ListenAndServe()
+		errCh <- srv.Serve(ln)
 	}()
 
 	select {
@@ -154,7 +176,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 	case <-ctx.Done():
 	}
 
-	graceMs := cfgNow.Server.ShutdownGraceMs
+	// 关闭宽限读当前配置：PUT /api/config 更新 shutdownGraceMs 后无需重启即可生效。
+	graceMs := cfg.Get().Server.ShutdownGraceMs
 	if graceMs <= 0 {
 		graceMs = 10000
 	}

@@ -57,6 +57,24 @@ func (s *Store) Reload() error {
 	return s.reloadLocked(s.now())
 }
 
+// SetRetentionDays 更新内存中的保留天数（含今日）；<=0 时按 90 天。新的保留期在下一次
+// Reload 或跨日维护时生效，用于让配置热更新后的 usage.retentionDays 立即被采用。
+func (s *Store) SetRetentionDays(days int) {
+	if days <= 0 {
+		days = 90
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.retDays = days
+}
+
+// RetentionDays 返回当前内存保留天数。
+func (s *Store) RetentionDays() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.retDays
+}
+
 func (s *Store) reloadLocked(now time.Time) error {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {

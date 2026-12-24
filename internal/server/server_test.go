@@ -1829,3 +1829,83 @@ func TestProviderDataPlaneRoutesPerProvider(t *testing.T) {
 		})
 	}
 }
+
+// provider 配置里的 apiKey 大小写变体（CommonOf 按大小写不敏感解析）既用于鉴权，
+// 也必须在 GET/PUT 响应中脱敏，不能明文回显。
+func TestProviderAPIKeyMaskCaseInsensitive(t *testing.T) {
+	env := newTestEnv(t, "workbuddy")
+	setProviderFields(t, env.cfg, "workbuddy", map[string]any{"enabled": true, "APIKey": "case-secret"})
+
+	w := serve(env.router, http.MethodGet, "/workbuddy/v1/models", "", "example.com", apiKeyHeader("case-secret"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("case-variant provider key auth: status = %d body = %s", w.Code, w.Body.String())
+	}
+
+	w = serve(env.router, http.MethodGet, "/api/config", "", "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/config status = %d body = %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "case-secret") {
+		t.Fatalf("GET /api/config leaked case-variant provider key: %s", w.Body.String())
+	}
+	var view struct {
+		Providers map[string]map[string]any `json:"providers"`
+	}
+	decodeJSON(t, w, &view)
+	if view.Providers["workbuddy"]["APIKey"] != "****" {
+		t.Fatalf("providers.workbuddy.APIKey = %v, want masked", view.Providers["workbuddy"]["APIKey"])
+	}
+	if view.Providers["workbuddy"]["enabled"] != true {
+		t.Fatalf("provider fields changed: %v", view.Providers["workbuddy"])
+	}
+
+	w = serve(env.router, http.MethodPut, "/api/config", `{"usage":{"enabled":true}}`, "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT /api/config status = %d body = %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "case-secret") {
+		t.Fatalf("PUT /api/config leaked case-variant provider key: %s", w.Body.String())
+	}
+	if raw := string(env.cfg.Get().Providers["workbuddy"]); !strings.Contains(raw, "case-secret") {
+		t.Fatalf("stored provider key changed: %s", raw)
+	}
+}
+
+// 配置/CLI 里的 "[::1]" 归一化为 "::1"，避免 net.JoinHostPort 拼出 "[[::1]]:port"。
+func TestConfigPutNormalizesBracketedIPv6Host(t *testing.T) {
+	env := newTestEnv(t)
+	w := serve(env.router, http.MethodPut, "/api/config", `{"server":{"host":"[::1]"}}`, "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d body = %s", w.Code, w.Body.String())
+	}
+	if got := env.cfg.Get().Server.Host; got != "::1" {
+		t.Fatalf("stored host = %q, want ::1", got)
+	}
+	w = serve(env.router, http.MethodGet, "/api/state", "", "[::1]:5678", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("state with [::1] host: status = %d body = %s", w.Code, w.Body.String())
+	}
+}
+
+// PUT /api/config 修改 usage.retentionDays 后立即同步到 Store 的内存保留期（下一次 Reload/跨日生效）；
+// 0 等非法值按配置归一化后的 90 天生效。
+func TestConfigPutAppliesUsageRetention(t *testing.T) {
+	env := newTestEnv(t)
+	if got := env.store.RetentionDays(); got != 90 {
+		t.Fatalf("initial retention = %d, want 90", got)
+	}
+	w := serve(env.router, http.MethodPut, "/api/config", `{"usage":{"retentionDays":30}}`, "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d body = %s", w.Code, w.Body.String())
+	}
+	if got := env.store.RetentionDays(); got != 30 {
+		t.Fatalf("retention after PUT 30 = %d, want 30", got)
+	}
+	w = serve(env.router, http.MethodPut, "/api/config", `{"usage":{"retentionDays":0}}`, "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT 0 status = %d body = %s", w.Code, w.Body.String())
+	}
+	if got := env.store.RetentionDays(); got != 90 {
+		t.Fatalf("retention after PUT 0 = %d, want normalized 90", got)
+	}
+}
