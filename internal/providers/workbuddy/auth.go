@@ -48,6 +48,7 @@ type Auth struct {
 // AuthStore 只读 WorkBuddy 桌面端凭据，按需解密并刷新令牌；刷新结果只写自有缓存。
 type AuthStore struct {
 	mu         sync.Mutex
+	commitMu   sync.Mutex
 	locator    *ElectronLocator
 	client     *http.Client
 	cache      *Auth
@@ -60,6 +61,7 @@ type AuthStore struct {
 	cacheFromLoad  bool
 	loadedAuthPath string
 	loadedAuthInfo os.FileInfo
+	generation     uint64
 
 	refreshFlight  *refreshFlight
 	refreshTimeout time.Duration
@@ -334,14 +336,7 @@ func fieldIsEncrypted(v any) bool {
 	return ok
 }
 
-func (s *AuthStore) locateKey(ctx context.Context) ([]byte, error) {
-	if s.locator == nil {
-		s.locator = &ElectronLocator{}
-	}
-	return s.locator.AtRestKey(ctx)
-}
-
-func (s *AuthStore) parseDesktopAuth(ctx context.Context, path string, b []byte) (*Auth, error) {
+func parseDesktopAuth(ctx context.Context, path string, b []byte, locator *ElectronLocator) (*Auth, error) {
 	var doc map[string]any
 	if err := json.Unmarshal(b, &doc); err != nil {
 		return nil, fmt.Errorf("parse WorkBuddy auth file %s: %w", path, err)
@@ -357,8 +352,11 @@ func (s *AuthStore) parseDesktopAuth(ctx context.Context, path string, b []byte)
 	encrypted := fieldIsEncrypted(accessValue) || fieldIsEncrypted(refreshValue)
 	var key []byte
 	if encrypted {
+		if locator == nil {
+			locator = &ElectronLocator{}
+		}
 		var err error
-		key, err = s.locateKey(ctx)
+		key, err = locator.AtRestKey(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("get WorkBuddy at-rest key: %w", err)
 		}
@@ -384,23 +382,27 @@ func (s *AuthStore) parseDesktopAuth(ctx context.Context, path string, b []byte)
 	}, nil
 }
 
-func (s *AuthStore) readAuthCacheLocked() (*Auth, time.Time, bool) {
-	if s.cacheDir == "" {
-		return nil, time.Time{}, false
+func readAuthCache(cacheDir string) (*Auth, time.Time, bool, error) {
+	if cacheDir == "" {
+		return nil, time.Time{}, false, nil
 	}
-	path := filepath.Join(s.cacheDir, authCacheFileName)
+	path := filepath.Join(cacheDir, authCacheFileName)
 	snapshot, err := readAuthFileSnapshot(path)
 	if err != nil {
-		return nil, time.Time{}, false
+		return nil, time.Time{}, false, nil
 	}
 	var auth Auth
 	if err := json.Unmarshal(snapshot.data, &auth); err != nil {
-		return nil, time.Time{}, false
+		return nil, time.Time{}, false, nil
 	}
 	if auth.AccessToken == "" && auth.RefreshToken == "" {
-		return nil, time.Time{}, false
+		return nil, time.Time{}, false, nil
 	}
-	return &auth, snapshot.info.ModTime(), true
+	// 自有缓存此前可能由旧版本或其它进程以宽权限写入；在信任并返回 token 前先收紧权限。
+	if err := hardenExistingCache(cacheDir, path); err != nil {
+		return nil, time.Time{}, false, fmt.Errorf("secure WorkBuddy auth cache: %w", err)
+	}
+	return &auth, snapshot.info.ModTime(), true, nil
 }
 
 // chooseAuth 落实凭据比较策略：不同 uid 以桌面端为准；同 uid 优先刷新令牌寿命更长、
@@ -442,65 +444,43 @@ func chooseAuth(desktop, cached *Auth, desktopMod, cacheMod time.Time) *Auth {
 	return desktop
 }
 
-// Load 读取当前账号的 WorkBuddy 凭据。显式配置路径无效时直接返回错误；自动探测不到桌面端文件时
-// 可使用代理自己的 auth-cache（但显式路径缺失不会回退到缓存）。
-func (s *AuthStore) Load(ctx context.Context) (*Auth, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.loadLocked(ctx)
+type authLoadSnapshot struct {
+	authFile       string
+	cacheDir       string
+	generation     uint64
+	cache          *Auth
+	cacheFromLoad  bool
+	loadedAuthPath string
+	loadedAuthInfo os.FileInfo
+	locator        *ElectronLocator
 }
 
-func (s *AuthStore) loadLocked(ctx context.Context) (*Auth, error) {
-	fresh := s.cache != nil && s.cache.AccessToken != "" && time.Now().UnixMilli() < s.cache.ExpiresAt-5*60*1000
-	// 手动注入的 fresh 缓存没有来源文件可核对，保持计划中的快速路径（Task 7 测试也这样注入）。
-	if fresh && !s.cacheFromLoad {
-		// 显式来源仍须有效；但不为已有内存缓存去重读或自动探测任何凭据。
-		if s.authFile != "" {
-			if _, err := explicitAuthFile(s.authFile, "authFile"); err != nil {
-				return nil, err
-			}
-		} else if env := os.Getenv("WORKBUDDY_AUTH_FILE"); env != "" {
-			if _, err := explicitAuthFile(env, "WORKBUDDY_AUTH_FILE"); err != nil {
-				return nil, err
-			}
+type loadedAuthResult struct {
+	auth       *Auth
+	loadedPath string
+	loadedInfo os.FileInfo
+}
+
+func loadAuthFromSources(ctx context.Context, snap authLoadSnapshot, path string, pathErr error) (*loadedAuthResult, error) {
+	if pathErr != nil {
+		if !errors.Is(pathErr, errAuthFileAutoNotFound) {
+			return nil, pathErr
 		}
-		if isGlobalDomain(s.cache.Domain) {
+		cached, _, ok, err := readAuthCache(snap.cacheDir)
+		if err != nil {
+			return nil, err
+		}
+		if !ok && snap.cacheFromLoad && snap.cache != nil {
+			// 桌面端文件消失时，上一次成功加载或刷新得到的凭据仍是唯一可用来源。
+			cached, ok = snap.cache, true
+		}
+		if !ok {
+			return nil, pathErr
+		}
+		if isGlobalDomain(cached.Domain) {
 			return nil, errGlobalWorkBuddy
 		}
-		return s.cache, nil
-	}
-
-	path, err := pickAuthFileWithOverride(s.authFile)
-	if err != nil {
-		if errors.Is(err, errAuthFileAutoNotFound) {
-			cached, _, ok := s.readAuthCacheLocked()
-			if !ok && s.cacheFromLoad && s.cache != nil {
-				// 桌面端文件消失时，上一次成功加载或刷新得到的凭据仍是唯一可用来源。
-				cached, ok = s.cache, true
-			}
-			if ok {
-				if isGlobalDomain(cached.Domain) {
-					return nil, errGlobalWorkBuddy
-				}
-				s.cache = cached
-				s.cacheFromLoad = true
-				s.loadedAuthPath = ""
-				s.loadedAuthInfo = nil
-				return cached, nil
-			}
-		}
-		return nil, err
-	}
-
-	// fresh 且来源文件未变化时无需重读、重解密；文件变化（例如桌面端切换账号）则继续比较。
-	if fresh && s.cacheFromLoad && s.loadedAuthInfo != nil {
-		if st, statErr := os.Stat(path); statErr == nil && path == s.loadedAuthPath &&
-			os.SameFile(st, s.loadedAuthInfo) && st.Size() == s.loadedAuthInfo.Size() && st.ModTime().Equal(s.loadedAuthInfo.ModTime()) {
-			if isGlobalDomain(s.cache.Domain) {
-				return nil, errGlobalWorkBuddy
-			}
-			return s.cache, nil
-		}
+		return &loadedAuthResult{auth: cached}, nil
 	}
 
 	snapshot, err := readAuthFileSnapshot(path)
@@ -510,29 +490,106 @@ func (s *AuthStore) loadLocked(ctx context.Context) (*Auth, error) {
 		}
 		return nil, fmt.Errorf("read WorkBuddy auth file: %w", err)
 	}
-	desktop, err := s.parseDesktopAuth(ctx, path, snapshot.data)
+	desktop, err := parseDesktopAuth(ctx, path, snapshot.data, snap.locator)
 	if err != nil {
 		return nil, err
 	}
-	desktopMod := snapshot.info.ModTime()
-	cached, cacheMod, ok := s.readAuthCacheLocked()
+	cached, cacheMod, ok, err := readAuthCache(snap.cacheDir)
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
-		if s.cacheFromLoad && s.cache != nil {
-			cached = s.cache
+		if snap.cacheFromLoad && snap.cache != nil {
+			cached = snap.cache
 			cacheMod = time.Time{}
 		} else {
 			cached = nil
 		}
 	}
-	chosen := chooseAuth(desktop, cached, desktopMod, cacheMod)
+	chosen := chooseAuth(desktop, cached, snapshot.info.ModTime(), cacheMod)
 	if isGlobalDomain(chosen.Domain) {
 		return nil, errGlobalWorkBuddy
 	}
-	s.cache = chosen
+	return &loadedAuthResult{auth: chosen, loadedPath: path, loadedInfo: snapshot.info}, nil
+}
+
+// commitLoaded 在提交锁内核对 generation 与配置，再替换内存并递增 generation。
+func (s *AuthStore) commitLoaded(snap authLoadSnapshot, result *loadedAuthResult) bool {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generation != snap.generation || s.authFile != snap.authFile || s.cacheDir != snap.cacheDir {
+		return false
+	}
+	s.cache = result.auth
 	s.cacheFromLoad = true
-	s.loadedAuthPath = path
-	s.loadedAuthInfo = snapshot.info
-	return chosen, nil
+	s.loadedAuthPath = result.loadedPath
+	s.loadedAuthInfo = result.loadedInfo
+	s.generation++
+	return true
+}
+
+// Load 读取当前账号的 WorkBuddy 凭据。显式配置路径无效时直接返回错误；自动探测不到桌面端文件时
+// 可使用代理自己的 auth-cache（但显式路径缺失不会回退到缓存）。读取/解密在状态锁外完成，
+// 提交时若 generation 已因并发 Load/Refresh 提交变化（例如换账号）则安全重试。
+func (s *AuthStore) Load(ctx context.Context) (*Auth, error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		s.mu.Lock()
+		fresh := s.cache != nil && s.cache.AccessToken != "" && time.Now().UnixMilli() < s.cache.ExpiresAt-5*60*1000
+		// 手动注入且未配置 authFile 的 fresh 缓存没有来源文件可核对，保持计划中的快速路径
+		// （Task 7 测试这样注入）。显式 authFile 仍必须按 override 优先级重新读取。
+		if fresh && !s.cacheFromLoad && s.authFile == "" {
+			// 显式环境来源仍须有效；但不为已有内存缓存去自动探测任何凭据。
+			if env := os.Getenv("WORKBUDDY_AUTH_FILE"); env != "" {
+				if _, err := explicitAuthFile(env, "WORKBUDDY_AUTH_FILE"); err != nil {
+					s.mu.Unlock()
+					return nil, err
+				}
+			}
+			if isGlobalDomain(s.cache.Domain) {
+				s.mu.Unlock()
+				return nil, errGlobalWorkBuddy
+			}
+			cache := s.cache
+			s.mu.Unlock()
+			return cache, nil
+		}
+
+		path, pathErr := pickAuthFileWithOverride(s.authFile)
+		// fresh 且来源文件未变化时无需重读、重解密；任意账号/文件身份变化都会继续读取并提交新 generation。
+		if fresh && s.cacheFromLoad && s.loadedAuthInfo != nil && pathErr == nil {
+			if st, statErr := os.Stat(path); statErr == nil && path == s.loadedAuthPath &&
+				os.SameFile(st, s.loadedAuthInfo) && st.Size() == s.loadedAuthInfo.Size() && st.ModTime().Equal(s.loadedAuthInfo.ModTime()) {
+				if isGlobalDomain(s.cache.Domain) {
+					s.mu.Unlock()
+					return nil, errGlobalWorkBuddy
+				}
+				cache := s.cache
+				s.mu.Unlock()
+				return cache, nil
+			}
+		}
+		snap := authLoadSnapshot{
+			authFile: s.authFile, cacheDir: s.cacheDir, generation: s.generation,
+			cache: s.cache, cacheFromLoad: s.cacheFromLoad,
+			loadedAuthPath: s.loadedAuthPath, loadedAuthInfo: s.loadedAuthInfo, locator: s.locator,
+		}
+		if snap.locator == nil {
+			snap.locator = &ElectronLocator{}
+			s.locator = snap.locator
+		}
+		s.mu.Unlock()
+
+		result, err := loadAuthFromSources(ctx, snap, path, pathErr)
+		if err != nil {
+			return nil, err
+		}
+		if s.commitLoaded(snap, result) {
+			return result.auth, nil
+		}
+	}
+	return nil, errors.New("WorkBuddy credentials changed concurrently; retry")
 }
 
 func writeAuthCache(cacheDir string, auth *Auth) error {
@@ -670,16 +727,12 @@ func waitRefreshFlight(ctx context.Context, flight *refreshFlight) (*Auth, error
 	}
 }
 
-// performRefresh 在状态锁之外完成网络请求与自有缓存落盘；响应校验失败不产生 next。
-// 网络成功后即使缓存写失败也返回 next 与持久化错误，调用方仍可将轮换后的 token 保留在内存。
-func (s *AuthStore) performRefresh(ctx context.Context, auth *Auth, client *http.Client, baseURL, appVersion, cliVersion, cacheDir string, timeout time.Duration) (*Auth, error) {
-	refreshCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
+// performRefresh 在状态锁与提交锁之外完成网络请求与响应校验；不写盘、不提交状态。
+func (s *AuthStore) performRefresh(ctx context.Context, auth *Auth, client *http.Client, baseURL, appVersion, cliVersion string) (*Auth, error) {
 	if baseURL == "" {
 		baseURL = "https://copilot.tencent.com"
 	}
-	req, err := http.NewRequestWithContext(refreshCtx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v2/plugin/auth/token/refresh", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v2/plugin/auth/token/refresh", nil)
 	if err != nil {
 		return nil, fmt.Errorf("create WorkBuddy refresh request: %w", err)
 	}
@@ -728,18 +781,72 @@ func (s *AuthStore) performRefresh(ctx context.Context, auth *Auth, client *http
 		return nil, errGlobalWorkBuddy
 	}
 	next.ExpiresAt = time.Now().Add(time.Duration(expiresIn * float64(time.Second))).UnixMilli()
+	return &next, nil
+}
 
+var errRefreshCredentialChanged = errors.New("WorkBuddy credentials changed while refreshing; discarded stale refresh result")
+
+// finishRefreshLocked 必须在持有 s.mu 时调用。
+func (s *AuthStore) finishRefreshLocked(flight *refreshFlight, auth *Auth, err error) {
+	flight.auth, flight.err = auth, err
+	if s.refreshFlight == flight {
+		s.refreshFlight = nil
+	}
+	close(flight.done)
+}
+
+// commitRefresh 在提交锁内再次确认 generation（以及来源配置）未变后才落盘并提交内存。
+// 写盘期间只释放状态锁，因此读取方仍可继续；但任何 Load/Refresh 提交都必须等待本提交锁，
+// 不会在写盘期间切账号并让旧响应写回。
+func (s *AuthStore) commitRefresh(flight *refreshFlight, next *Auth, baseGen uint64, baseCache *Auth, baseAuthFile, cacheDir string) {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+
+	s.mu.Lock()
+	if s.generation != baseGen || s.cache != baseCache || s.authFile != baseAuthFile || s.cacheDir != cacheDir {
+		s.finishRefreshLocked(flight, nil, errRefreshCredentialChanged)
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+
+	var persistErr error
 	if cacheDir != "" {
-		if err := writeAuthCache(cacheDir, &next); err != nil {
-			return &next, fmt.Errorf("write WorkBuddy auth cache: %w", err)
+		if err := writeAuthCache(cacheDir, next); err != nil {
+			persistErr = fmt.Errorf("write WorkBuddy auth cache: %w", err)
 		}
 	}
-	return &next, nil
+
+	s.mu.Lock()
+	if s.generation != baseGen || s.cache != baseCache || s.authFile != baseAuthFile || s.cacheDir != cacheDir {
+		s.finishRefreshLocked(flight, nil, errRefreshCredentialChanged)
+		s.mu.Unlock()
+		return
+	}
+	s.cache = next
+	s.generation++
+	s.finishRefreshLocked(flight, next, persistErr)
+	s.mu.Unlock()
+}
+
+func (s *AuthStore) runRefreshFlight(flight *refreshFlight, callerCtx context.Context, auth *Auth, baseGen uint64, baseCache *Auth, baseAuthFile, cacheDir, baseURL, appVersion, cliVersion string, client *http.Client, timeout time.Duration) {
+	// 共享 flight 不绑定首个调用者的取消/截止时间；使用独立 10s 超时，单个调用者的 ctx 只取消自己的等待。
+	flightCtx, cancel := context.WithTimeout(context.WithoutCancel(callerCtx), timeout)
+	defer cancel()
+	next, err := s.performRefresh(flightCtx, auth, client, baseURL, appVersion, cliVersion)
+	if err != nil {
+		s.mu.Lock()
+		s.finishRefreshLocked(flight, nil, err)
+		s.mu.Unlock()
+		return
+	}
+	s.commitRefresh(flight, next, baseGen, baseCache, baseAuthFile, cacheDir)
 }
 
 // Refresh 用当前 refreshToken 换取新令牌，只写自有 auth-cache，绝不回写桌面端文件。
 // 网络/响应校验失败时不更新内存或磁盘缓存；网络成功但缓存写入失败时返回 next 与非 nil 持久化错误，
-// 并把新凭据（含可能轮换的 refreshToken）保留在内存供后续使用。错误信息不包含 token 或响应正文。
+// 并把新凭据（含可能轮换的 refreshToken）保留在内存供后续使用。若期间 Load 已因切换/轮换凭据
+// 递增 generation，则丢弃旧响应并返回明确冲突错误；错误信息不包含 token 或响应正文。
 func (s *AuthStore) Refresh(ctx context.Context) (*Auth, error) {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -762,13 +869,16 @@ func (s *AuthStore) Refresh(ctx context.Context) (*Auth, error) {
 			s.mu.Unlock()
 			return nil, err
 		}
-		base := *s.cache
+		baseCache := s.cache
+		base := *baseCache
 		if base.RefreshToken == "" {
 			s.mu.Unlock()
 			return nil, errors.New("no WorkBuddy refresh token available; log in to the WorkBuddy desktop app")
 		}
 		flight := &refreshFlight{done: make(chan struct{})}
 		s.refreshFlight = flight
+		baseGen := s.generation
+		baseAuthFile := s.authFile
 		cacheDir := s.cacheDir
 		baseURL := s.baseURL
 		appVersion := s.appVersion
@@ -780,18 +890,7 @@ func (s *AuthStore) Refresh(ctx context.Context) (*Auth, error) {
 		}
 		s.mu.Unlock()
 
-		next, err := s.performRefresh(ctx, &base, client, baseURL, appVersion, cliVersion, cacheDir, timeout)
-
-		s.mu.Lock()
-		if next != nil {
-			s.cache = next
-		}
-		flight.auth, flight.err = next, err
-		if s.refreshFlight == flight {
-			s.refreshFlight = nil
-		}
-		close(flight.done)
-		s.mu.Unlock()
-		return next, err
+		go s.runRefreshFlight(flight, ctx, &base, baseGen, baseCache, baseAuthFile, cacheDir, baseURL, appVersion, cliVersion, client, timeout)
+		return waitRefreshFlight(ctx, flight)
 	}
 }

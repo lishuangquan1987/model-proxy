@@ -179,6 +179,43 @@ func TestRefreshCacheProtectsTokenWithWindowsDACL(t *testing.T) {
 	}
 }
 
+func TestLoadOnlyMigratesExistingCacheDACL(t *testing.T) {
+	userSID, err := currentUserSIDString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolateAuthEnv(t)
+	cacheDir := filepath.Join(t.TempDir(), "old-workbuddy-cache")
+	if err := os.MkdirAll(cacheDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	permissiveDir := fmt.Sprintf("D:P(A;OICI;FA;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;%s)", userSID)
+	setTestDACL(t, cacheDir, permissiveDir)
+
+	cachePath := authCacheFileIn(cacheDir)
+	old := Auth{
+		AccessToken: "old-cached-access-synthetic", RefreshToken: "old-cached-refresh-synthetic",
+		ExpiresAt: time.Now().Add(time.Hour).UnixMilli(), Domain: "cn.example.test", UID: "uid-old-cache",
+	}
+	writeAuthFile(t, cachePath, old, time.Time{})
+	permissiveFile := fmt.Sprintf("D:P(A;;FA;;;WD)(A;;FA;;;SY)(A;;FA;;;%s)", userSID)
+	setTestDACL(t, cachePath, permissiveFile)
+	if s := readPathDACL(t, cachePath); !containsSID(s.sids, "S-1-1-0") {
+		t.Fatal("test setup failed: old cache file does not grant Everyone access")
+	}
+
+	store := &AuthStore{cacheDir: cacheDir}
+	got, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AccessToken != old.AccessToken || got.RefreshToken != old.RefreshToken || got.UID != old.UID {
+		t.Fatal("Load-only migration did not return the existing cache credential")
+	}
+	assertProtectedUserSystemDACL(t, cachePath, false)
+	assertProtectedUserSystemDACL(t, cacheDir, true)
+}
+
 func containsSID(sids []string, want string) bool {
 	for _, sid := range sids {
 		if sid == want {

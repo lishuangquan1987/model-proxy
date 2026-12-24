@@ -55,3 +55,11 @@ func secureCacheDirectory(path string) error {
 func secureCacheFile(path string) error {
 	return setProtectedCacheDACL(path, false)
 }
+
+// hardenExistingCache 在信任旧版或其它进程写入的自有缓存前，重新应用受保护 DACL。
+func hardenExistingCache(cacheDir, cachePath string) error {
+	if err := secureCacheDirectory(cacheDir); err != nil {
+		return err
+	}
+	return secureCacheFile(cachePath)
+}

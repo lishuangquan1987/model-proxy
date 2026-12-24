@@ -756,6 +756,44 @@ func TestLoadUsesOwnCacheWhenAutoDetectionFindsNothing(t *testing.T) {
 	}
 }
 
+func TestLoadOnlyTightensExistingCachePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows DACL migration is covered by auth_acl_windows_test.go")
+	}
+	env := isolateAuthEnv(t)
+	cacheDir := filepath.Join(env.Root, "legacy-cache")
+	cachePath := authCacheFileIn(cacheDir)
+	writeAuthFile(t, cachePath, Auth{
+		AccessToken: "synthetic-legacy-cache-access", RefreshToken: "synthetic-legacy-cache-refresh",
+		ExpiresAt: time.Now().Add(time.Hour).UnixMilli(), Domain: "cn.example.test", UID: "uid-legacy-cache",
+	}, time.Time{})
+	if err := os.Chmod(cacheDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cachePath, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	store := &AuthStore{cacheDir: cacheDir}
+	got, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AccessToken != "synthetic-legacy-cache-access" || got.RefreshToken != "synthetic-legacy-cache-refresh" {
+		t.Fatal("Load did not return the existing legacy cache credential")
+	}
+	if st, err := os.Stat(cacheDir); err != nil {
+		t.Fatal(err)
+	} else if st.Mode().Perm() != 0700 {
+		t.Fatalf("legacy cache directory mode = %o, want 0700", st.Mode().Perm())
+	}
+	if st, err := os.Stat(cachePath); err != nil {
+		t.Fatal(err)
+	} else if st.Mode().Perm() != 0600 {
+		t.Fatalf("legacy cache file mode = %o, want 0600", st.Mode().Perm())
+	}
+}
+
 func TestLoadChoosesBetweenDesktopAndOwnCache(t *testing.T) {
 	future := time.Now().Add(2 * time.Hour).UnixMilli()
 
@@ -1746,5 +1784,218 @@ func TestLoadFailsWhenDesktopFileKeepsChanging(t *testing.T) {
 	}
 	if attempts.Load() < 2 {
 		t.Fatal("Load should retry a changing credential file before returning an error")
+	}
+}
+
+func TestRefreshDiscardsStaleResultWhenDesktopCredentialsChange(t *testing.T) {
+	cases := []struct {
+		name       string
+		newUID     string
+		newAccess  string
+		newRefresh string
+	}{
+		{
+			name: "different uid", newUID: "uid-new-account",
+			newAccess: "new-account-access-synthetic", newRefresh: "new-account-refresh-synthetic",
+		},
+		{
+			name: "same uid rotated", newUID: "uid-old-account",
+			newAccess: "rotated-same-uid-access-synthetic", newRefresh: "rotated-same-uid-refresh-synthetic",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := isolateAuthEnv(t)
+			desktop := filepath.Join(env.Root, "switching-auth.info")
+			writeAuthFile(t, desktop, map[string]any{
+				"accessToken": "old-account-access-synthetic", "refreshToken": "old-account-refresh-synthetic",
+				"expiresAt":        time.Now().Add(5 * time.Hour).UnixMilli(),
+				"refreshExpiresAt": time.Now().Add(48 * time.Hour).UnixMilli(),
+				"domain":           "cn.example.test", "uid": "uid-old-account",
+			}, time.Now().Add(-time.Hour))
+
+			started := make(chan struct{})
+			release := make(chan struct{})
+			var startedOnce sync.Once
+			var releaseOnce sync.Once
+			releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				startedOnce.Do(func() { close(started) })
+				<-release
+				_, _ = io.WriteString(w, `{"data":{"accessToken":"stale-refresh-access-synthetic","refreshToken":"stale-refresh-refresh-synthetic","expiresIn":3600,"domain":"cn.example.test"}}`)
+			}))
+			t.Cleanup(func() {
+				releaseServer()
+				srv.Close()
+			})
+
+			cacheDir := filepath.Join(env.Root, "provider-cache")
+			store := &AuthStore{authFile: desktop, cacheDir: cacheDir, baseURL: srv.URL, client: srv.Client()}
+			first, err := store.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first.UID != "uid-old-account" {
+				t.Fatal("initial Load did not return the old account")
+			}
+			type refreshResult struct {
+				auth *Auth
+				err  error
+			}
+			refreshCh := make(chan refreshResult, 1)
+			go func() {
+				auth, err := store.Refresh(context.Background())
+				refreshCh <- refreshResult{auth: auth, err: err}
+			}()
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("refresh request did not start")
+			}
+
+			writeAuthFile(t, desktop, map[string]any{
+				"accessToken": tc.newAccess, "refreshToken": tc.newRefresh,
+				"expiresAt":        time.Now().Add(20 * time.Hour).UnixMilli(),
+				"refreshExpiresAt": time.Now().Add(72 * time.Hour).UnixMilli(),
+				"domain":           "cn.example.test", "uid": tc.newUID,
+			}, time.Now())
+			switched, err := store.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if switched.UID != tc.newUID || switched.AccessToken != tc.newAccess {
+				t.Fatal("Load did not observe the switched desktop credentials")
+			}
+			if _, err := os.Stat(authCacheFileIn(cacheDir)); !os.IsNotExist(err) {
+				t.Fatal("Load should not create the provider cache file")
+			}
+
+			releaseServer()
+			var result refreshResult
+			select {
+			case result = <-refreshCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("stale refresh did not complete after the server was released")
+			}
+			if result.err == nil {
+				t.Fatal("a refresh that started before the credential switch should be rejected")
+			}
+			if result.auth != nil {
+				t.Fatal("a stale refresh result must not be returned")
+			}
+			if !strings.Contains(result.err.Error(), "changed") {
+				t.Fatalf("credential change conflict should be explicit: %v", result.err)
+			}
+			store.mu.Lock()
+			memory := store.cache
+			store.mu.Unlock()
+			if memory == nil || memory.UID != tc.newUID || memory.AccessToken != tc.newAccess ||
+				strings.Contains(memory.AccessToken, "stale-refresh") {
+				t.Fatal("stale refresh overwrote the newer account in memory")
+			}
+			if _, err := os.Stat(authCacheFileIn(cacheDir)); !os.IsNotExist(err) {
+				t.Fatal("stale refresh wrote its old result to the provider cache")
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("stale refresh should make one request, got %d", calls.Load())
+			}
+		})
+	}
+}
+
+func TestRefreshLeaderCancellationDoesNotCancelFollower(t *testing.T) {
+	isolateAuthEnv(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		startedOnce.Do(func() { close(started) })
+		<-release
+		_, _ = io.WriteString(w, `{"data":{"accessToken":"follower-refresh-access-synthetic","expiresIn":3600}}`)
+	}))
+	t.Cleanup(func() {
+		releaseServer()
+		srv.Close()
+	})
+	store := &AuthStore{
+		baseURL: srv.URL, client: srv.Client(),
+		cache: &Auth{
+			AccessToken: "old-access-synthetic", RefreshToken: "old-refresh-synthetic",
+			ExpiresAt: time.Now().Add(time.Hour).UnixMilli(), Domain: "cn.example.test",
+		},
+	}
+	type refreshResult struct {
+		auth *Auth
+		err  error
+	}
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	defer cancelLeader()
+	leaderCh := make(chan refreshResult, 1)
+	go func() {
+		auth, err := store.Refresh(leaderCtx)
+		leaderCh <- refreshResult{auth: auth, err: err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("leader refresh request did not start")
+	}
+
+	followerStarted := make(chan struct{})
+	followerCh := make(chan refreshResult, 1)
+	go func() {
+		close(followerStarted)
+		auth, err := store.Refresh(context.Background())
+		followerCh <- refreshResult{auth: auth, err: err}
+	}()
+	select {
+	case <-followerStarted:
+	case <-time.After(time.Second):
+		t.Fatal("follower refresh goroutine did not start")
+	}
+	time.Sleep(20 * time.Millisecond)
+	cancelLeader()
+
+	select {
+	case res := <-leaderCh:
+		if !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("leader refresh error = %v, want context canceled", res.err)
+		}
+		if res.auth != nil {
+			t.Fatal("canceled leader refresh should not return a credential")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled refresh leader did not return promptly")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("leader cancellation should not cancel or duplicate the shared request, got %d", calls.Load())
+	}
+
+	releaseServer()
+	select {
+	case res := <-followerCh:
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		if res.auth == nil || res.auth.AccessToken != "follower-refresh-access-synthetic" {
+			t.Fatal("follower did not receive the shared refresh result")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("follower did not complete the shared refresh")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("follower should reuse the shared refresh request, got %d", calls.Load())
+	}
+	store.mu.Lock()
+	cached := store.cache
+	store.mu.Unlock()
+	if cached == nil || cached.AccessToken != "follower-refresh-access-synthetic" {
+		t.Fatal("shared refresh result was not committed to memory")
 	}
 }
