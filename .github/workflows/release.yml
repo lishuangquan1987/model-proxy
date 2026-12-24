@@ -16,8 +16,12 @@
 # 内部并发上传多个资产，不能靠 glob 参数顺序保证“清单最后到达”；拆成两次调用才能保证应用
 # 看到清单时归档与安装包已经在 Release 上。
 #
-# 平台/runner 分配沿用 TOL 实测做法：Linux 与 Windows 都在 ubuntu-latest 上交叉打包
-# （Windows 安装器由 apt 的 nsis / makensis 生成），macOS 用 macos-latest（dmg 需要 hdiutil）。
+# 平台/runner 分配：Linux 与 Windows 都在 ubuntu-latest 上交叉打包（Windows 安装器由 apt 的
+# nsis / makensis 生成），macOS 用 macos-15-intel（Intel x64，dmg 需要 hdiutil）。
+# 2026-12-25 首次发布实测：macos-latest 当时指向 macOS 26 arm64，macOS arm64 runner 容量受限，
+# 任务排队 15 分钟后报 "The job was not acquired by Runner of type hosted even after multiple
+# attempts"；darwin/universal 在 Intel runner 上交叉编译两个架构（CGO_ENABLED=0），不依赖 ARM
+# runner，因此改用 macos-15-intel 规避 arm64 队列。
 # 产物（以 v0.1.0 为例）：
 #   - model-proxy-0.1.0-{linux-amd64,windows-amd64,darwin-universal}.tar.gz（更新归档）
 #   - model-proxy-setup-0.1.0-amd64.exe、model-proxy_0.1.0_amd64.deb、
@@ -114,8 +118,9 @@ jobs:
           # Windows 包在 ubuntu 上交叉构建，用 apt 安装的 NSIS 生成 setup.exe（同 TOL）。
           - os: ubuntu-latest
             platform: windows/amd64
-          # dmg 需要 macOS 的 hdiutil，必须在 macos runner 上构建（同 TOL）。
-          - os: macos-latest
+          # dmg 需要 macOS 的 hdiutil，必须在 macOS runner 上构建；用 Intel x64 runner
+          # 避开 macOS arm64 容量受限导致的排队失败（见文件头说明）。
+          - os: macos-15-intel
             platform: darwin/universal
     env:
       CGO_ENABLED: "0"
