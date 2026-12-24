@@ -6,7 +6,7 @@
 
 **架构：** `mygo.json`（公钥、身份、GitHub 源）与 CI Secret `MYGO_UPDATER_PRIVATE_KEY` 构成签名信任链；`internal/updates.Source` 实现 `mygo.UpdateSource`，清单取「首个返回合法 JSON 的镜像」，归档/增量按 256 KiB 采样吞吐排名，用 `stalledBody` 空闲看门狗与 `mirrorReader` 按 `Range` 续传；`cmd/model-proxy/updater_desktop.go` 在 `mygo.App.Run()` 前注册 `SetSource` 与 `updater.New`；`internal/server` 暴露 `GET /api/updates` / `POST /api/updates/check`；`internal/ui` 设置页经 `/api/*` 或插件状态渲染卡片；`.github/workflows/release.yml` 用 `mygo build`（不传 `-upload`）与 `gh release upload` 上传，最终由 `checksums` 作业生成唯一 `SHA256SUMS`。
 
-**技术栈：** Go 1.27.3、MyGo `v1.0.0-beta.13`、`mygo-antdesign/v2@v2.0.0`、`github.com/egoist/mygo/plugins/updater`、纯 Go 无 cgo、Ed25519 签名、GitHub Actions。实现蓝本：TOL 自动更新实践（`E:\Project2026\tol\docs\update.md` 及已实测的 `internal/updates/source.go`、`ui/settings_desktop.go`、`cmd/tol/updater_desktop.go`、`.github/workflows/release.yml`）。
+**技术栈：** Go 1.27.3、MyGo `v1.0.0-beta.13`、`mygo-antdesign/v2@v2.0.0-rc.2`（原定 `v2.0.0` 的模块 zip 因 `samples/testdata` 全角文件名不可下载，见上游 issue [#16](https://github.com/lishuangquan1987/mygo-antdesign/issues/16)；2026-12-25 经用户确认改锁 rc.2）、`github.com/egoist/mygo/plugins/updater`、纯 Go 无 cgo、Ed25519 签名、GitHub Actions。实现蓝本：TOL 自动更新实践（`E:\Project2026\tol\docs\update.md` 及已实测的 `internal/updates/source.go`、`ui/settings_desktop.go`、`cmd/tol/updater_desktop.go`、`.github/workflows/release.yml`）。
 
 **规格依据：** `docs/design/updates.md`、`docs/design/api.md`（`/api/updates`、`/api/updates/check`）、`docs/design/ui.md`（设置页软件更新）、`docs/design/design.md`（版本锁定与打包矩阵）、`agents.md`、`docs/clarifications.md` A2/A31。
 

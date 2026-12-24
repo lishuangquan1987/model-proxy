@@ -47,7 +47,7 @@
 ```
 
 - 技术栈：Go、[Gin](https://github.com/gin-gonic/gin)、[MyGo](https://github.com/egoist/mygo) + [mygo-antdesign](https://github.com/lishuangquan1987/mygo-antdesign)。
-- **版本锁定**（A1）：`github.com/lishuangquan1987/mygo-antdesign/v2@v2.0.0` + `github.com/egoist/mygo@v1.0.0-beta.13` + Go `1.27.3`（对齐 Ant Design 6.7.2）；CI 固定 Go 1.27.3、`CGO_ENABLED=0`、`GOTOOLCHAIN=local`，禁止 toolchain 自动下载。`v2.0.0` 与 `v2.0.0-rc.2` 的 `go.mod` 均要求 `mygo v1.0.0-beta.13`（只有 main 分支要求 beta.14），锁定已发布 tag 以保证可复现构建。
+- **版本锁定**（A1）：`github.com/lishuangquan1987/mygo-antdesign/v2@v2.0.0-rc.2` + `github.com/egoist/mygo@v1.0.0-beta.13` + Go `1.27.3`（对齐 Ant Design 6.7.2）；CI 固定 Go 1.27.3、`CGO_ENABLED=0`、`GOTOOLCHAIN=local`，禁止 toolchain 自动下载。原定 `v2.0.0` 的模块 zip 含全角文件名（`samples/testdata/golden/controls/...` 含 `、`），Go module zip 校验失败，goproxy 与本地均无法下载（上游 issue [#16](https://github.com/lishuangquan1987/mygo-antdesign/issues/16)）；`v2.0.0-rc.2` 是上游修复后的已发布 tag，`go.mod` 同样要求 `mygo v1.0.0-beta.13`，2026-12-25 经用户确认改锁 rc.2，仍满足“锁定可复现 tag”的约束。
 - 纯 Go、无 cgo 是硬约束：选型、打包和 CI 都围绕“一个可执行文件”来做。`mygo build` 直接产出各平台安装包（Windows NSIS 安装器 / macOS .app + dmg / Linux deb/rpm/AppImage），核心二进制为单文件（A2）。MVP 必保 Windows + macOS，Linux 编译通过但不做真机凭据验收；MyGo 原生 UI 在 Linux 需要 GTK 4.14+。
 - Gin 跑在 goroutine，MyGo 窗口占主线程；**MyGo 窗口启动时同时启动 Gin 监听 5678**。请求进来后经 provider 转换，与对应本地 Agent 交互，再返回给外部客户端。每个 provider 可独立禁用，禁用后请求进来返回该 provider 被禁用（`404 provider_disabled`）。
 - 桌面 UI 通过 HTTP 调用 `127.0.0.1:5678/api/*`（后台 goroutine 异步请求 + `win.Update` 回写，MyGo 主线程绝不同步发 HTTP）；`/api/*` 是桌面 UI 与外部调用共用的唯一控制面，管理服务同进程直连 gateway/service（见 A4）。
@@ -287,4 +287,4 @@ docs/design/                  本目录
 - HTTP 只适合回环；开放到非回环必须由用户显式开启访问控制（强制 apiKey）。
 - 流式代理要处理客户端提前断开、上游挂起超时、服务关闭时的 goroutine 清理；不记录 prompt 内容以降低隐私风险。
 - 本地 token 计数是统一口径的近似值（`heuristic-v1`），不声称与各厂商 tokenizer 完全一致；切换计数方法必须更换 `Counter` 名称。
-- MyGo / mygo-antdesign 已锁定 `v2.0.0` + `v1.0.0-beta.13` + Go 1.27.3；CI 固定版本并禁用 toolchain 自动下载。
+- MyGo / mygo-antdesign 已锁定 `v1.0.0-beta.13` + `v2.0.0-rc.2` + Go 1.27.3（原 `v2.0.0` 模块 zip 因全角文件名不可下载，见上游 issue #16）；CI 固定版本并禁用 toolchain 自动下载。

@@ -33,6 +33,7 @@
   - C. 等待 v2 发布依赖 beta.14 的正式 tag
 - **建议默认**：A；CI 固定 Go 1.27.3、`CGO_ENABLED=0`，禁止 toolchain 自动下载。
 - **答复**：A
+- **后续修订（2026-12-25）**：`v2.0.0` 的模块 zip 因 `samples/testdata` 全角文件名（含 `、`）被 Go module zip 校验拒绝，goproxy 与本地均无法下载（上游 issue [#16](https://github.com/lishuangquan1987/mygo-antdesign/issues/16)）；`v2.0.0-rc.2` 是上游修复后的已发布 tag，同样要求 `mygo v1.0.0-beta.13` 与 Go 1.27.3。经用户确认，锁定版本改为 `mygo-antdesign/v2@v2.0.0-rc.2`，仍符合 A1 的“可复现 tag + beta.13”约束。
 
 ### A2. 打包形态与目标平台
 - **依据**：`docs/design.md:20,50,263`；`docs/updates.md:40,79-82`；`README.md:23`
