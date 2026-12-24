@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"sort"
@@ -43,10 +44,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	callCtx := gateway.WithChatMeta(r.Context(), openAIProtocol, stream)
 	inputTokens, err := h.svc.CountTokens(callCtx, h.provider, req)
 	if err != nil {
-		// CountTokens 不写用量记录。解析成功后每次失败都必须恰好入账一条：
-		// 用相同参数调用 Chat，让 gateway 走相同预检失败路径并记一条记录，
-		// 但保留 CountTokens 的原始错误语义作为响应。
-		_ = h.svc.Chat(callCtx, h.provider, req, func(core.StreamEvent) error { return nil })
+		// CountTokens 不写用量记录。仅通过可选接口补一条零 token 错误记录；
+		// 绝不再次调用 Chat/预检，避免瞬时失败在第二次成功时触发真实推理。
+		if recorder, ok := h.svc.(core.PreflightErrorRecorder); ok {
+			recorder.RecordPreflightError(callCtx, h.provider, openAIProtocol, requestedModel, err)
+		}
 		writeError(w, err)
 		return
 	}
@@ -582,6 +584,7 @@ func parseRequest(r *http.Request) (core.ChatRequest, bool, string, bool, error)
 	if err := json.Unmarshal(data, &body); err != nil {
 		return core.ChatRequest{}, false, requestedModel, false, invalidRequestError("invalid request body: " + err.Error())
 	}
+	logUnknownOpenAIFields(data, knownChatRequestFields, "request")
 	fail := func(err error) (core.ChatRequest, bool, string, bool, error) {
 		return core.ChatRequest{}, false, requestedModel, false, err
 	}
@@ -602,14 +605,17 @@ func parseRequest(r *http.Request) (core.ChatRequest, bool, string, bool, error)
 		if err := json.Unmarshal(body.N, &n); err != nil {
 			return fail(invalidRequestError("n must be an integer"))
 		}
+		if n < 1 {
+			return fail(invalidRequestError("n must be greater than or equal to 1"))
+		}
+		if n > 1 {
+			return fail(&core.Error{Code: core.CodeUnsupported, Message: "unsupported OpenAI field: n > 1"})
+		}
 	}
-	if n < 0 {
-		return fail(invalidRequestError("n must be greater than or equal to 0"))
-	}
-	if n > 1 {
-		return fail(&core.Error{Code: core.CodeUnsupported, Message: "unsupported OpenAI field: n > 1"})
-	}
-	if !isAbsentNullOrFalse(body.ResponseFormat) {
+	if !isAbsentOrNull(body.ResponseFormat) {
+		if !isJSONObject(body.ResponseFormat) {
+			return fail(invalidRequestError("response_format must be an object"))
+		}
 		return fail(&core.Error{Code: core.CodeUnsupported, Message: "unsupported OpenAI field: response_format"})
 	}
 	if !isAbsentOrNull(body.Logprobs) {
@@ -683,14 +689,39 @@ func isAbsentOrNull(raw json.RawMessage) bool {
 	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
 }
 
-func isAbsentNullOrFalse(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("false"))
-}
-
 func isJSONObject(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	return len(trimmed) > 0 && trimmed[0] == '{'
+}
+
+var (
+	knownChatRequestFields = map[string]bool{
+		"model": true, "messages": true, "tools": true, "tool_choice": true, "stream": true,
+		"max_tokens": true, "max_completion_tokens": true, "temperature": true, "top_p": true,
+		"stop": true, "reasoning_effort": true, "n": true, "response_format": true,
+		"logprobs": true, "stream_options": true,
+	}
+	knownChatMessageFields = map[string]bool{
+		"role": true, "content": true, "tool_calls": true, "tool_call_id": true,
+	}
+)
+
+// logUnknownOpenAIFields 只记录被忽略字段的名称，绝不记录请求体或字段值。
+func logUnknownOpenAIFields(raw []byte, known map[string]bool, scope string) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return
+	}
+	names := make([]string, 0, len(fields))
+	for name := range fields {
+		if !known[name] {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		slog.Default().Debug("openai: ignoring unknown field", "scope", scope, "field", name)
+	}
 }
 
 func parseStop(raw json.RawMessage) ([]string, error) {
@@ -756,9 +787,17 @@ func parseMessage(raw json.RawMessage) (core.Message, error) {
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return core.Message{}, fmt.Errorf("invalid message: %w", err)
 	}
+	logUnknownOpenAIFields(raw, knownChatMessageFields, "message")
 	role, err := decodeRequiredString(body.Role, "role")
 	if err != nil {
 		return core.Message{}, err
+	}
+	isAssistant := role == string(core.RoleAssistant)
+	if !isAssistant && len(bytes.TrimSpace(body.ToolCalls)) > 0 {
+		return core.Message{}, errors.New("tool_calls is only allowed on assistant messages")
+	}
+	if !isAssistant && isAbsentOrNull(body.Content) {
+		return core.Message{}, fmt.Errorf("content is required for role %q", role)
 	}
 	switch role {
 	case string(core.RoleTool):
@@ -973,11 +1012,11 @@ func parseToolCall(raw json.RawMessage) (core.Part, error) {
 	if id == "" {
 		return core.Part{}, errors.New("id must not be empty")
 	}
-	callType, err := decodeOptionalString(body.Type, "type")
+	callType, err := decodeRequiredString(body.Type, "type")
 	if err != nil {
 		return core.Part{}, err
 	}
-	if callType != "" && callType != "function" {
+	if callType != "function" {
 		return core.Part{}, fmt.Errorf("unsupported tool call type %q", callType)
 	}
 	if !isJSONObject(body.Function) {
@@ -1057,11 +1096,11 @@ func parseTool(raw json.RawMessage) (core.Tool, error) {
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return core.Tool{}, fmt.Errorf("invalid tool: %w", err)
 	}
-	toolType, err := decodeOptionalString(body.Type, "type")
+	toolType, err := decodeRequiredString(body.Type, "type")
 	if err != nil {
 		return core.Tool{}, err
 	}
-	if toolType != "" && toolType != "function" {
+	if toolType != "function" {
 		return core.Tool{}, fmt.Errorf("unsupported tool type %q", toolType)
 	}
 	if !isJSONObject(body.Function) {
@@ -1126,11 +1165,11 @@ func parseToolChoice(raw json.RawMessage) (*core.ToolChoice, error) {
 		if err := json.Unmarshal(raw, &body); err != nil {
 			return nil, fmt.Errorf("invalid tool_choice: %w", err)
 		}
-		choiceType, err := decodeOptionalString(body.Type, "type")
+		choiceType, err := decodeRequiredString(body.Type, "type")
 		if err != nil {
 			return nil, err
 		}
-		if choiceType != "" && choiceType != "function" {
+		if choiceType != "function" {
 			return nil, fmt.Errorf("unsupported tool_choice type %q", choiceType)
 		}
 		if !isJSONObject(body.Function) {

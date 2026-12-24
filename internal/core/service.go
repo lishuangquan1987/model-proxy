@@ -52,3 +52,9 @@ type Service interface {
 	CounterName() string
 	RecordParseError(ctx context.Context, providerID, protocol, requestedModel string, err error)
 }
+
+// PreflightErrorRecorder 是 Service 的可选扩展：协议层 CountTokens 预检失败时记一条零 token 的错误记录。
+// 实现不得重新预检或调用 provider.Chat；协议层通过类型断言使用，未实现时只返回协议错误。
+type PreflightErrorRecorder interface {
+	RecordPreflightError(ctx context.Context, providerID, protocol, requestedModel string, err error)
+}

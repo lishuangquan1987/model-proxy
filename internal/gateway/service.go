@@ -17,6 +17,7 @@ import (
 )
 
 var _ core.Service = (*Service)(nil)
+var _ core.PreflightErrorRecorder = (*Service)(nil)
 
 // Service 实现 core.Service：provider 查找、模型策略、能力预检、用量入账与错误映射。
 type Service struct {
@@ -420,11 +421,21 @@ func (s *Service) CountOutput(events []core.StreamEvent) int { return tokens.Cou
 func (s *Service) CounterName() string { return s.counter.Name() }
 
 // RecordParseError 为协议层 JSON 解析失败记一条零 token 的用量记录；每个失败请求只应调用一次。
-func (s *Service) RecordParseError(ctx context.Context, providerID, protocol, requestedModel string, err error) {
+func (s *Service) RecordParseError(_ context.Context, providerID, protocol, requestedModel string, err error) {
+	s.recordZeroTokenError(providerID, protocol, requestedModel, err, parseErrorAsCore(err), false)
+}
+
+// RecordPreflightError 为协议层 CountTokens 预检失败记一条零 token 的用量记录。
+// 它只写记录，不重新预检、不调用 provider.Chat；流式标记取自协议层通过 WithChatMeta 附着的 context。
+func (s *Service) RecordPreflightError(ctx context.Context, providerID, protocol, requestedModel string, err error) {
+	meta, _ := ctx.Value(chatContextKey{}).(chatMeta)
+	s.recordZeroTokenError(providerID, protocol, requestedModel, err, asCore(err), meta.stream)
+}
+
+func (s *Service) recordZeroTokenError(providerID, protocol, requestedModel string, err error, ce *core.Error, stream bool) {
 	if !s.cfg.Get().Usage.Enabled || s.store == nil {
 		return
 	}
-	ce := parseErrorAsCore(err)
 	rec := usage.UsageRecord{
 		ID:             uuid.NewString(),
 		Time:           time.Now().UTC(),
@@ -432,6 +443,7 @@ func (s *Service) RecordParseError(ctx context.Context, providerID, protocol, re
 		Protocol:       protocol,
 		RequestedModel: requestedModel,
 		Counter:        s.counter.Name(),
+		Stream:         stream,
 		Status:         "error",
 		HTTPStatus:     HTTPStatusFor(ce.Code),
 		ErrorCode:      string(ce.Code),

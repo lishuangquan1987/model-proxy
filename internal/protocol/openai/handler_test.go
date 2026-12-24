@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/lishuangquan/model-proxy/internal/core"
 	"github.com/lishuangquan/model-proxy/internal/gateway"
@@ -23,14 +25,22 @@ type openAIFakeService struct {
 	countTokens func(ctx context.Context, providerID string, req core.ChatRequest) (int, error)
 	countOutput func(events []core.StreamEvent) int
 
-	chatCalls    int
-	countCalls   int
-	lastReq      core.ChatRequest
-	lastProvider string
-	parseErrors  []openAIParseError
+	chatCalls       int
+	countCalls      int
+	lastReq         core.ChatRequest
+	lastProvider    string
+	parseErrors     []openAIParseError
+	preflightErrors []openAIPreflightError
 }
 
 type openAIParseError struct {
+	providerID     string
+	protocol       string
+	requestedModel string
+	err            error
+}
+
+type openAIPreflightError struct {
 	providerID     string
 	protocol       string
 	requestedModel string
@@ -84,6 +94,18 @@ func (s *openAIFakeService) RecordParseError(_ context.Context, providerID, prot
 		err:            err,
 	})
 }
+
+func (s *openAIFakeService) RecordPreflightError(_ context.Context, providerID, protocol, requestedModel string, err error) {
+	s.preflightErrors = append(s.preflightErrors, openAIPreflightError{
+		providerID:     providerID,
+		protocol:       protocol,
+		requestedModel: requestedModel,
+		err:            err,
+	})
+}
+
+// openAIServiceOnly 只暴露 core.Service，用于验证 handler 对可选预检记录接口的缺失处理。
+type openAIServiceOnly struct{ core.Service }
 
 func openAIEmitEvents(events ...core.StreamEvent) func(context.Context, string, core.ChatRequest, core.EventSink) error {
 	return func(_ context.Context, _ string, _ core.ChatRequest, emit core.EventSink) error {
@@ -1124,27 +1146,17 @@ func TestChatCompletionsClientWriteFailureStopsUpstream(t *testing.T) {
 	})
 }
 
-func TestChatCompletionsCountTokensErrorUsesChatToRecord(t *testing.T) {
+func TestChatCompletionsCountTokensErrorRecordsViaOptionalRecorder(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		stream := stream
 		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
 			countErr := &core.Error{Code: core.CodeRateLimited, Message: "count precheck failed"}
-			sinkCalled := false
 			svc := &openAIFakeService{
 				countTokens: func(context.Context, string, core.ChatRequest) (int, error) {
 					return 0, countErr
 				},
-				chat: func(_ context.Context, _ string, _ core.ChatRequest, emit core.EventSink) error {
-					if emit == nil {
-						t.Error("fallback Chat must receive a non-nil EventSink")
-						return nil
-					}
-					sinkCalled = true
-					// no-op sink 应返回 nil；这里故意返回一个不同于 CountTokens 的结果，
-					// 验证 handler 保留原始预检错误语义。
-					if err := emit(core.StreamEvent{Kind: core.EventStart, MessageID: "ignored"}); err != nil {
-						t.Errorf("no-op sink returned error: %v", err)
-					}
+				chat: func(context.Context, string, core.ChatRequest, core.EventSink) error {
+					t.Error("CountTokens failure must not call Chat")
 					return nil
 				},
 			}
@@ -1166,13 +1178,54 @@ func TestChatCompletionsCountTokensErrorUsesChatToRecord(t *testing.T) {
 			if detail.Type != "rate_limit_error" || detail.Code != "rate_limited" || detail.Message != "count precheck failed" {
 				t.Fatalf("error detail = %+v, want original CountTokens error", detail)
 			}
-			if !sinkCalled || svc.chatCalls != 1 || svc.countCalls != 1 {
-				t.Fatalf("sinkCalled=%v chatCalls=%d countCalls=%d, want true/1/1", sinkCalled, svc.chatCalls, svc.countCalls)
+			if svc.chatCalls != 0 || svc.countCalls != 1 {
+				t.Fatalf("chatCalls=%d countCalls=%d, want 0/1", svc.chatCalls, svc.countCalls)
 			}
 			if len(svc.parseErrors) != 0 {
-				t.Fatalf("CountTokens error must be recorded by Chat, not RecordParseError: %d", len(svc.parseErrors))
+				t.Fatalf("CountTokens error must not be recorded as a parse error: %d", len(svc.parseErrors))
+			}
+			if len(svc.preflightErrors) != 1 {
+				t.Fatalf("RecordPreflightError calls = %d, want 1", len(svc.preflightErrors))
+			}
+			recorded := svc.preflightErrors[0]
+			if recorded.providerID != "p" || recorded.protocol != "openai" || recorded.requestedModel != "hy3" || recorded.err != countErr {
+				t.Fatalf("preflight error record = %+v, want provider/protocol/model and original error", recorded)
 			}
 		})
+	}
+}
+
+func TestChatCompletionsCountTokensErrorWithoutRecorderOnlyWritesError(t *testing.T) {
+	countErr := &core.Error{Code: core.CodeUpstreamUnavailable, Message: "count precheck failed"}
+	svc := &openAIFakeService{
+		countTokens: func(context.Context, string, core.ChatRequest) (int, error) {
+			return 0, countErr
+		},
+		chat: func(context.Context, string, core.ChatRequest, core.EventSink) error {
+			t.Error("CountTokens failure must not call Chat")
+			return nil
+		},
+	}
+	handler := NewChatCompletionsHandler(openAIServiceOnly{Service: svc}, "p")
+	w := openAIPostChat(t, handler, `{"model":"hy3","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502, body=%s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+	if strings.Contains(w.Body.String(), "data:") {
+		t.Fatalf("CountTokens failure must not start an SSE stream: %s", w.Body.String())
+	}
+	detail := openAIDecodeError(t, w.Body.Bytes())
+	if detail.Type != "api_error" || detail.Code != "upstream_unavailable" || detail.Message != "count precheck failed" {
+		t.Fatalf("error detail = %+v, want original CountTokens error", detail)
+	}
+	if svc.chatCalls != 0 || svc.countCalls != 1 {
+		t.Fatalf("chatCalls=%d countCalls=%d, want 0/1", svc.chatCalls, svc.countCalls)
+	}
+	if len(svc.preflightErrors) != 0 || len(svc.parseErrors) != 0 {
+		t.Fatalf("no recorder/parse record expected: preflight=%d parse=%d", len(svc.preflightErrors), len(svc.parseErrors))
 	}
 }
 
@@ -1264,10 +1317,10 @@ func TestParseRequestStrictBoundaries(t *testing.T) {
 		body     string
 		wantCode core.ErrorCode // empty means accepted
 	}{
-		// n: only >1 is unsupported; negative and non-integers are invalid_request.
+		// n: absent keeps the default; explicit n must be >=1, only >1 is unsupported.
 		{"n absent", openAIChatWithExtra(""), ""},
 		{"n null", openAIChatWithExtra(`"n":null`), ""},
-		{"n zero", openAIChatWithExtra(`"n":0`), ""},
+		{"n zero", openAIChatWithExtra(`"n":0`), core.CodeInvalidRequest},
 		{"n one", openAIChatWithExtra(`"n":1`), ""},
 		{"n two unsupported", openAIChatWithExtra(`"n":2`), core.CodeUnsupported},
 		{"n three unsupported", openAIChatWithExtra(`"n":3`), core.CodeUnsupported},
@@ -1275,12 +1328,16 @@ func TestParseRequestStrictBoundaries(t *testing.T) {
 		{"n fractional", openAIChatWithExtra(`"n":1.5`), core.CodeInvalidRequest},
 		{"n string", openAIChatWithExtra(`"n":"1"`), core.CodeInvalidRequest},
 
-		// response_format / logprobs: JSON null/false are no-ops, not unsupported.
+		// response_format: absent/null are no-ops, objects are unsupported, other shapes invalid.
 		{"response_format null", openAIChatWithExtra(`"response_format":null`), ""},
-		{"response_format false", openAIChatWithExtra(`"response_format":false`), ""},
+		{"response_format false", openAIChatWithExtra(`"response_format":false`), core.CodeInvalidRequest},
 		{"response_format object", openAIChatWithExtra(`"response_format":{"type":"json_object"}`), core.CodeUnsupported},
 		{"response_format empty object", openAIChatWithExtra(`"response_format":{}`), core.CodeUnsupported},
-		{"response_format true", openAIChatWithExtra(`"response_format":true`), core.CodeUnsupported},
+		{"response_format true", openAIChatWithExtra(`"response_format":true`), core.CodeInvalidRequest},
+		{"response_format array", openAIChatWithExtra(`"response_format":[]`), core.CodeInvalidRequest},
+		{"response_format string", openAIChatWithExtra(`"response_format":"json_object"`), core.CodeInvalidRequest},
+		{"response_format number", openAIChatWithExtra(`"response_format":1`), core.CodeInvalidRequest},
+		// logprobs: absent/null/false are no-ops, true is unsupported, other shapes invalid.
 		{"logprobs null", openAIChatWithExtra(`"logprobs":null`), ""},
 		{"logprobs false", openAIChatWithExtra(`"logprobs":false`), ""},
 		{"logprobs true", openAIChatWithExtra(`"logprobs":true`), core.CodeUnsupported},
@@ -1325,6 +1382,22 @@ func TestParseRequestStrictBoundaries(t *testing.T) {
 		{"message role number", `{"model":"m","messages":[{"role":1,"content":"hi"}]}`, core.CodeInvalidRequest},
 		{"message role null", `{"model":"m","messages":[{"role":null,"content":"hi"}]}`, core.CodeInvalidRequest},
 		{"message developer role", `{"model":"m","messages":[{"role":"developer","content":"hi"}]}`, ""},
+		{"user content missing", `{"model":"m","messages":[{"role":"user"}]}`, core.CodeInvalidRequest},
+		{"user content null", `{"model":"m","messages":[{"role":"user","content":null}]}`, core.CodeInvalidRequest},
+		{"system content missing", `{"model":"m","messages":[{"role":"system"}]}`, core.CodeInvalidRequest},
+		{"system content null", `{"model":"m","messages":[{"role":"system","content":null}]}`, core.CodeInvalidRequest},
+		{"developer content missing", `{"model":"m","messages":[{"role":"developer"}]}`, core.CodeInvalidRequest},
+		{"developer content null", `{"model":"m","messages":[{"role":"developer","content":null}]}`, core.CodeInvalidRequest},
+		{"tool content missing", `{"model":"m","messages":[{"role":"tool","tool_call_id":"c"}]}`, core.CodeInvalidRequest},
+		{"tool content null", `{"model":"m","messages":[{"role":"tool","tool_call_id":"c","content":null}]}`, core.CodeInvalidRequest},
+		{"assistant content missing accepted", `{"model":"m","messages":[{"role":"assistant"}]}`, ""},
+		{"assistant content null accepted", `{"model":"m","messages":[{"role":"assistant","content":null}]}`, ""},
+		{"assistant missing content with tool_calls accepted", `{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`, ""},
+		{"user with tool_calls array", `{"model":"m","messages":[{"role":"user","content":"hi","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`, core.CodeInvalidRequest},
+		{"user with tool_calls empty array", `{"model":"m","messages":[{"role":"user","content":"hi","tool_calls":[]}]}`, core.CodeInvalidRequest},
+		{"user with tool_calls null", `{"model":"m","messages":[{"role":"user","content":"hi","tool_calls":null}]}`, core.CodeInvalidRequest},
+		{"system with tool_calls", `{"model":"m","messages":[{"role":"system","content":"hi","tool_calls":[]}]}`, core.CodeInvalidRequest},
+		{"tool with tool_calls", `{"model":"m","messages":[{"role":"tool","tool_call_id":"c","content":"hi","tool_calls":[]}]}`, core.CodeInvalidRequest},
 
 		// model
 		{"model missing", `{"messages":[{"role":"user","content":"hi"}]}`, core.CodeInvalidRequest},
@@ -1488,7 +1561,7 @@ func TestParseRequestMessages(t *testing.T) {
 			]},
 			{"role":"tool","tool_call_id":"call_1","content":"tool output"},
 			{"role":"tool","tool_call_id":"call_2","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},
-			{"role":"tool","tool_call_id":"call_3","content":null}
+			{"role":"tool","tool_call_id":"call_3","content":""}
 		]
 	}`
 	req, _, _, _, err := openAIParseRequest(t, body)
@@ -1566,7 +1639,7 @@ func TestParseRequestMessages(t *testing.T) {
 	}
 	toolEmpty := messages[6]
 	if toolEmpty.Role != core.RoleUser || len(toolEmpty.Parts) != 1 || toolEmpty.Parts[0].Type != core.PartToolResult || toolEmpty.Parts[0].ToolResult.Content != "" {
-		t.Fatalf("tool message with null content = %+v", toolEmpty)
+		t.Fatalf("tool message with empty content = %+v", toolEmpty)
 	}
 }
 
@@ -1628,6 +1701,8 @@ func TestParseRequestRejectsMalformedContentAndToolCalls(t *testing.T) {
 		{"tool missing tool_call_id", messageBody(`[{"role":"tool","content":"x"}]`)},
 		{"tool empty tool_call_id", messageBody(`[{"role":"tool","tool_call_id":"","content":"x"}]`)},
 		{"tool numeric tool_call_id", messageBody(`[{"role":"tool","tool_call_id":1,"content":"x"}]`)},
+		{"tool missing content", messageBody(`[{"role":"tool","tool_call_id":"c"}]`)},
+		{"tool null content", messageBody(`[{"role":"tool","tool_call_id":"c","content":null}]`)},
 		{"tool numeric content", messageBody(`[{"role":"tool","tool_call_id":"c","content":1}]`)},
 		{"tool object content", messageBody(`[{"role":"tool","tool_call_id":"c","content":{}}]`)},
 		{"tool array image content", messageBody(`[{"role":"tool","tool_call_id":"c","content":[{"type":"image_url","image_url":{"url":"https://x"}}]}]`)},
@@ -1638,18 +1713,21 @@ func TestParseRequestRejectsMalformedContentAndToolCalls(t *testing.T) {
 		{"tool call missing id", messageBody(`[{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"f"}}]}]`)},
 		{"tool call empty id", messageBody(`[{"role":"assistant","tool_calls":[{"id":"","type":"function","function":{"name":"f"}}]}]`)},
 		{"tool call numeric id", messageBody(`[{"role":"assistant","tool_calls":[{"id":1,"type":"function","function":{"name":"f"}}]}]`)},
-		{"tool call missing function", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c"}]}]`)},
-		{"tool call null function", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","function":null}]}]`)},
-		{"tool call string function", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","function":"x"}]}]`)},
-		{"tool call missing name", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","function":{}}]}]`)},
-		{"tool call empty name", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","function":{"name":""}}]}]`)},
-		{"tool call numeric name", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","function":{"name":1}}]}]`)},
-		{"tool call invalid JSON arguments string", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","function":{"name":"f","arguments":"{"}}]}]`)},
-		{"tool call array arguments string", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","function":{"name":"f","arguments":"[]"}}]}]`)},
-		{"tool call null arguments string", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","function":{"name":"f","arguments":"null"}}]}]`)},
-		{"tool call numeric arguments", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","function":{"name":"f","arguments":1}}]}]`)},
-		{"tool call object arguments", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","function":{"name":"f","arguments":{"q":"x"}}}]}]`)},
-		{"tool call bool arguments", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","function":{"name":"f","arguments":true}}]}]`)},
+		{"tool call missing type", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","function":{"name":"f","arguments":"{}"}}]}]`)},
+		{"tool call empty type", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"","function":{"name":"f","arguments":"{}"}}]}]`)},
+		{"tool call null type", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":null,"function":{"name":"f","arguments":"{}"}}]}]`)},
+		{"tool call missing function", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"function"}]}]`)},
+		{"tool call null function", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":null}]}]`)},
+		{"tool call string function", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":"x"}]}]`)},
+		{"tool call missing name", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{}}]}]`)},
+		{"tool call empty name", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":""}}]}]`)},
+		{"tool call numeric name", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":1}}]}]`)},
+		{"tool call invalid JSON arguments string", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{"}}]}]`)},
+		{"tool call array arguments string", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"[]"}}]}]`)},
+		{"tool call null arguments string", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"null"}}]}]`)},
+		{"tool call numeric arguments", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":1}}]}]`)},
+		{"tool call object arguments", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":{"q":"x"}}}]}]`)},
+		{"tool call bool arguments", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":true}}]}]`)},
 		{"tool call unexpected type", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":"other","function":{"name":"f"}}]}]`)},
 		{"tool call numeric type", messageBody(`[{"role":"assistant","tool_calls":[{"id":"c","type":1,"function":{"name":"f"}}]}]`)},
 	}
@@ -1672,6 +1750,9 @@ func TestParseRequestRejectsMalformedToolsAndToolChoice(t *testing.T) {
 	}{
 		{"tool element null", `"tools":[null]`},
 		{"tool element string", `"tools":["x"]`},
+		{"tool missing type", `"tools":[{"function":{"name":"f"}}]`},
+		{"tool empty type", `"tools":[{"type":"","function":{"name":"f"}}]`},
+		{"tool null type", `"tools":[{"type":null,"function":{"name":"f"}}]`},
 		{"tool missing function", `"tools":[{"type":"function"}]`},
 		{"tool null function", `"tools":[{"type":"function","function":null}]`},
 		{"tool empty name", `"tools":[{"type":"function","function":{"name":""}}]`},
@@ -1682,6 +1763,9 @@ func TestParseRequestRejectsMalformedToolsAndToolChoice(t *testing.T) {
 		{"tool string parameters", `"tools":[{"type":"function","function":{"name":"f","parameters":"{}"}}]`},
 		{"tool other type", `"tools":[{"type":"other","function":{"name":"f"}}]`},
 		{"tool numeric type", `"tools":[{"type":1,"function":{"name":"f"}}]`},
+		{"tool_choice missing type", `"tool_choice":{"function":{"name":"f"}}`},
+		{"tool_choice empty type", `"tool_choice":{"type":"","function":{"name":"f"}}`},
+		{"tool_choice null type", `"tool_choice":{"type":null,"function":{"name":"f"}}`},
 		{"tool_choice missing function", `"tool_choice":{"type":"function"}`},
 		{"tool_choice null function", `"tool_choice":{"type":"function","function":null}`},
 		{"tool_choice missing name", `"tool_choice":{"type":"function","function":{}}`},
@@ -1702,18 +1786,132 @@ func TestParseRequestRejectsMalformedToolsAndToolChoice(t *testing.T) {
 	}
 }
 
+func TestParseRequestLogsUnknownFieldsWithoutValues(t *testing.T) {
+	old := slog.Default()
+	defer slog.SetDefault(old)
+	var logs bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+
+	body := `{
+		"model":"m",
+		"messages":[{"role":"user","content":"hi","mystery_message":"MESSAGE_SECRET_VALUE"}],
+		"mystery_top":"TOP_SECRET_VALUE"
+	}`
+	if _, _, _, _, err := openAIParseRequest(t, body); err != nil {
+		t.Fatalf("parseRequest: %v", err)
+	}
+	got := logs.String()
+	for _, field := range []string{"mystery_top", "mystery_message"} {
+		if !strings.Contains(got, field) {
+			t.Fatalf("debug logs missing unknown field name %q: %s", field, got)
+		}
+	}
+	for _, value := range []string{"TOP_SECRET_VALUE", "MESSAGE_SECRET_VALUE"} {
+		if strings.Contains(got, value) {
+			t.Fatalf("debug logs leaked unknown field value %q: %s", value, got)
+		}
+	}
+	if !strings.Contains(got, "unknown") {
+		t.Fatalf("debug logs do not describe an ignored unknown field: %s", got)
+	}
+}
+
+func TestSanitizeErrorMessagePatterns(t *testing.T) {
+	unixPaths := []string{
+		"/Users/a/x", "/home/b/y", "/tmp/z", "/var/log/w", "/etc/hosts", "/opt/p",
+		"/private/q", "/mnt/r", "/Volumes/s", "/Applications/t", "/Library/u",
+	}
+	unixPathWant := make([]string, len(unixPaths))
+	for i := range unixPathWant {
+		unixPathWant[i] = "<path>"
+	}
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"ordinary message unchanged", "invalid request: model is required", "invalid request: model is required"},
+		{"bearer token", "upstream Bearer abcDEF123._~+/=- retry", "upstream Bearer *** retry"},
+		{"bearer lowercase", "bearer lower-secret", "Bearer ***"},
+		{"bearer masked is idempotent", "Bearer ***", "Bearer ***"},
+		{"bearer without value", "bearer", "bearer"},
+		{"JSON api_key", `{"api_key":"json-secret","n":1}`, `{"api_key":"***","n":1}`},
+		{"JSON token", `{"token":"json-token"}`, `{"token":"***"}`},
+		{"JSON lookalikes unchanged", `{"max_tokens":10,"api_key_hint":"visible"}`, `{"max_tokens":10,"api_key_hint":"visible"}`},
+		{"api key header", "X-API-KEY: header-secret", "X-API-KEY: ***"},
+		{"api key header lowercase equals", "x_api_key=header-two", "x_api_key=***"},
+		{"api key header masked", "x-api-key: ***", "x-api-key: ***"},
+		{"query token", "GET https://example.test/v1?token=query-secret&x=1", "GET https://example.test/v1?token=***&x=1"},
+		{"query api_key ampersand", "https://example.test/x?x=1&api_key=q-secret&y=2", "https://example.test/x?x=1&api_key=***&y=2"},
+		{"query unrelated param unchanged", "https://example.test/x?max_tokens=10&pages=2", "https://example.test/x?max_tokens=10&pages=2"},
+		{"plain token", "token=plain-secret", "token=***"},
+		{"plain api_key colon", "api_key: plain-key", "api_key: ***"},
+		{"plain secret word colon", "secret: plain-secret", "secret: ***"},
+		{"plain lookalikes unchanged", "max_tokens=10 task-force secret sauce", "max_tokens=10 task-force secret sauce"},
+		{"sk token", "upstream sk-proj-abcdef1234567890 rejected", "upstream sk-*** rejected"},
+		{"sk masked unchanged", "sk-***", "sk-***"},
+		{"url userinfo", "https://user:pass@example.test/v1/chat", "https://***@example.test/v1/chat"},
+		{"url email-like path unchanged", "https://example.test/v1/a@b", "https://example.test/v1/a@b"},
+		{"windows path", `at C:\Users\alice\auth.json done`, "at <path> done"},
+		{"unc path", `at \\server\share\file.txt done`, "at <path> done"},
+		{"unix paths", "paths " + strings.Join(unixPaths, " "), "paths " + strings.Join(unixPathWant, " ")},
+		{"non-path slash paths unchanged", "endpoints /api/v1/chat /usr/local/bin a/b", "endpoints /api/v1/chat /usr/local/bin a/b"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeErrorMessage(tc.in)
+			if got != tc.want {
+				t.Fatalf("sanitizeErrorMessage(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			if again := sanitizeErrorMessage(got); again != got {
+				t.Fatalf("sanitizeErrorMessage not idempotent for %q: %q then %q", tc.in, got, again)
+			}
+		})
+	}
+}
+
+func TestSanitizeErrorMessageTruncation(t *testing.T) {
+	ascii := sanitizeErrorMessage(strings.Repeat("a", 300))
+	if len(ascii) != 200 || !strings.HasSuffix(ascii, "…") || !utf8.ValidString(ascii) {
+		t.Fatalf("ascii truncated length=%d suffix=%q valid=%v", len(ascii), ascii[len(ascii)-3:], utf8.ValidString(ascii))
+	}
+	if !strings.HasPrefix(ascii, strings.Repeat("a", 197)) {
+		t.Fatalf("ascii truncation did not keep the expected prefix")
+	}
+	multibyte := sanitizeErrorMessage(strings.Repeat("中", 100))
+	if len(multibyte) > 200 || !utf8.ValidString(multibyte) || !strings.HasSuffix(multibyte, "…") {
+		t.Fatalf("multibyte truncated length=%d valid=%v suffix=%q", len(multibyte), utf8.ValidString(multibyte), multibyte[len(multibyte)-3:])
+	}
+	if again := sanitizeErrorMessage(multibyte); again != multibyte {
+		t.Fatalf("multibyte truncation not idempotent: %q then %q", multibyte, again)
+	}
+	short := "中文 error"
+	if got := sanitizeErrorMessage(short); got != short {
+		t.Fatalf("short multibyte message changed: %q", got)
+	}
+}
+
 type openAIGatewayProvider struct {
-	meta      core.Meta
-	cat       core.Catalog
-	chat      func(ctx context.Context, req core.ChatRequest, emit core.EventSink) error
-	chatCalls int
+	meta        core.Meta
+	cat         core.Catalog
+	models      func(ctx context.Context) (core.Catalog, error)
+	modelsCalls int
+	chat        func(ctx context.Context, req core.ChatRequest, emit core.EventSink) error
+	chatCalls   int
 }
 
 func (p *openAIGatewayProvider) Meta() core.Meta { return p.meta }
 
 func (p *openAIGatewayProvider) Status(context.Context) core.Status { return core.Status{} }
 
-func (p *openAIGatewayProvider) Models(context.Context) (core.Catalog, error) { return p.cat, nil }
+func (p *openAIGatewayProvider) Models(ctx context.Context) (core.Catalog, error) {
+	p.modelsCalls++
+	if p.models != nil {
+		return p.models(ctx)
+	}
+	return p.cat, nil
+}
 
 func (p *openAIGatewayProvider) Chat(ctx context.Context, req core.ChatRequest, emit core.EventSink) error {
 	p.chatCalls++
@@ -1756,7 +1954,7 @@ func openAIGatewayCatalog() core.Catalog {
 
 func TestChatCompletionsGatewayAccounting(t *testing.T) {
 	cat := openAIGatewayCatalog()
-	t.Run("CountTokens precheck failure records exactly one error via Chat", func(t *testing.T) {
+	t.Run("CountTokens precheck failure records exactly one error", func(t *testing.T) {
 		for _, stream := range []bool{false, true} {
 			stream := stream
 			t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
@@ -1793,6 +1991,84 @@ func TestChatCompletionsGatewayAccounting(t *testing.T) {
 					t.Fatalf("record status = %+v", rec)
 				}
 			})
+		}
+	})
+
+	t.Run("CountTokens failure neither retries Models nor reaches Chat", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			modelErr   error
+			wantStatus int
+			wantType   string
+			wantCode   string
+		}{
+			{
+				name:       "core error",
+				modelErr:   &core.Error{Code: core.CodeUpstreamUnavailable, Message: "models temporarily unavailable"},
+				wantStatus: http.StatusBadGateway,
+				wantType:   "api_error",
+				wantCode:   "upstream_unavailable",
+			},
+			{
+				name:       "non-core error is internal",
+				modelErr:   errors.New("models temporarily unavailable"),
+				wantStatus: http.StatusInternalServerError,
+				wantType:   "api_error",
+				wantCode:   "internal",
+			},
+		}
+		for _, tc := range cases {
+			tc := tc
+			for _, stream := range []bool{false, true} {
+				stream := stream
+				t.Run(fmt.Sprintf("%s/stream=%v", tc.name, stream), func(t *testing.T) {
+					provider := &openAIGatewayProvider{
+						meta: core.Meta{ID: "p", Name: "P"},
+						cat:  cat,
+					}
+					provider.models = func(context.Context) (core.Catalog, error) {
+						if provider.modelsCalls == 1 {
+							// 第二次若被调用就会成功：旧兜底会在此重新预检并触达 provider.Chat。
+							return core.Catalog{}, tc.modelErr
+						}
+						return cat, nil
+					}
+					gw, store := openAINewGatewayService(t, provider)
+					handler := NewChatCompletionsHandler(gw, "p")
+					body := fmt.Sprintf(`{"model":"m1","messages":[{"role":"user","content":"hi"}],"stream":%t}`, stream)
+					w := openAIPostChat(t, handler, body)
+					if w.Code != tc.wantStatus {
+						t.Fatalf("status = %d, want %d, body=%s", w.Code, tc.wantStatus, w.Body.String())
+					}
+					if got := w.Header().Get("Content-Type"); got != "application/json" {
+						t.Fatalf("Content-Type = %q, want application/json", got)
+					}
+					detail := openAIDecodeError(t, w.Body.Bytes())
+					if detail.Type != tc.wantType || detail.Code != tc.wantCode || detail.Message != "models temporarily unavailable" {
+						t.Fatalf("error detail = %+v, want type=%s code=%s and CountTokens message", detail, tc.wantType, tc.wantCode)
+					}
+					if provider.modelsCalls != 1 {
+						t.Fatalf("provider.Models calls = %d, want 1 (no re-preflight)", provider.modelsCalls)
+					}
+					if provider.chatCalls != 0 {
+						t.Fatalf("CountTokens preflight failure reached provider.Chat %d times", provider.chatCalls)
+					}
+					records := store.Records()
+					if len(records) != 1 {
+						t.Fatalf("usage records = %d, want exactly 1: %+v", len(records), records)
+					}
+					rec := records[0]
+					if rec.Provider != "p" || rec.Protocol != "openai" || rec.RequestedModel != "m1" || rec.Model != "" {
+						t.Fatalf("record identity = %+v", rec)
+					}
+					if rec.InputTokens != 0 || rec.OutputTokens != 0 || rec.Counter != "heuristic-v1" {
+						t.Fatalf("record tokens/counter = %+v", rec)
+					}
+					if rec.Stream != stream || rec.Status != "error" || rec.ErrorCode != tc.wantCode || rec.HTTPStatus != tc.wantStatus || rec.ErrorSummary == "" {
+						t.Fatalf("record status = %+v", rec)
+					}
+				})
+			}
 		}
 	})
 
