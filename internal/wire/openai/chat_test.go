@@ -737,6 +737,96 @@ func TestDecodeSSENameFragmentsFillPendingCallsInOrderWithoutIndex(t *testing.T)
 	}
 }
 
+func TestDecodeSSELateIDForGeneratedToolCallWithoutIndex(t *testing.T) {
+	t.Run("late ID aliases current call and args continue", func(t *testing.T) {
+		stream := sse(
+			`{"id":"cmpl-late","model":"hy3","choices":[{"delta":{"tool_calls":[{"function":{"name":"calc","arguments":"{\"a\":"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"id":"call_real","function":{"arguments":"1"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"id":"call_real","function":{"arguments":"}"}}]}}]}`,
+			`[DONE]`,
+		)
+		events := decodeAll(t, stream)
+		if len(events) != 6 || events[0].Kind != core.EventStart || events[5].Kind != core.EventFinish ||
+			events[5].FinishReason != core.FinishStop {
+			t.Fatalf("events: %+v", events)
+		}
+		if events[1].Kind != core.EventToolCallStart || events[1].Index == nil || *events[1].Index != 0 ||
+			events[1].ToolName != "calc" {
+			t.Fatalf("tool start: %+v", events[1])
+		}
+		generatedID := events[1].ToolCallID
+		if !strings.HasPrefix(generatedID, "call_") || len(generatedID) != len("call_")+36 {
+			t.Fatalf("generated tool call ID = %q, want call_<uuid>", generatedID)
+		}
+		for i, want := range []string{`{"a":`, `1`, `}`} {
+			d := events[2+i]
+			if d.Kind != core.EventToolCallDelta || d.Index == nil || *d.Index != 0 ||
+				d.ToolCallID != generatedID || d.ArgsDelta != want {
+				t.Fatalf("tool delta %d = %+v, want args %q on generated ID %q", i, d, want, generatedID)
+			}
+		}
+	})
+
+	t.Run("late ID with same name and args does not restart", func(t *testing.T) {
+		stream := sse(
+			`{"id":"cmpl-late-same","model":"hy3","choices":[{"delta":{"tool_calls":[{"function":{"name":"calc","arguments":"{\"a\":"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"id":"call_real","function":{"name":"calc","arguments":"1}"}}]}}]}`,
+			`[DONE]`,
+		)
+		events := decodeAll(t, stream)
+		if len(events) != 5 || events[0].Kind != core.EventStart ||
+			events[1].Kind != core.EventToolCallStart || events[1].Index == nil || *events[1].Index != 0 ||
+			events[1].ToolName != "calc" || events[4].Kind != core.EventFinish ||
+			events[4].FinishReason != core.FinishStop {
+			t.Fatalf("events: %+v", events)
+		}
+		generatedID := events[1].ToolCallID
+		if !strings.HasPrefix(generatedID, "call_") || len(generatedID) != len("call_")+36 {
+			t.Fatalf("generated tool call ID = %q, want call_<uuid>", generatedID)
+		}
+		for i, want := range []string{`{"a":`, `1}`} {
+			d := events[2+i]
+			if d.Kind != core.EventToolCallDelta || d.Index == nil || *d.Index != 0 ||
+				d.ToolCallID != generatedID || d.ArgsDelta != want {
+				t.Fatalf("tool delta %d = %+v, want args %q on generated ID %q", i, d, want, generatedID)
+			}
+		}
+	})
+
+	t.Run("different name still allocates new call", func(t *testing.T) {
+		stream := sse(
+			`{"id":"cmpl-late-other","model":"hy3","choices":[{"delta":{"tool_calls":[{"function":{"name":"alpha","arguments":"{\"a\":1}"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"id":"call_b","function":{"name":"beta","arguments":"{\"b\":2}"}}]}}]}`,
+			`[DONE]`,
+		)
+		events := decodeAll(t, stream)
+		if len(events) != 6 || events[0].Kind != core.EventStart || events[5].Kind != core.EventFinish ||
+			events[5].FinishReason != core.FinishStop {
+			t.Fatalf("events: %+v", events)
+		}
+		if events[1].Kind != core.EventToolCallStart || events[1].Index == nil || *events[1].Index != 0 ||
+			events[1].ToolName != "alpha" {
+			t.Fatalf("first tool start: %+v", events[1])
+		}
+		generatedID := events[1].ToolCallID
+		if !strings.HasPrefix(generatedID, "call_") || len(generatedID) != len("call_")+36 {
+			t.Fatalf("generated tool call ID = %q, want call_<uuid>", generatedID)
+		}
+		if d := events[2]; d.Kind != core.EventToolCallDelta || d.Index == nil || *d.Index != 0 ||
+			d.ToolCallID != generatedID || d.ArgsDelta != `{"a":1}` {
+			t.Fatalf("first tool delta: %+v", d)
+		}
+		if events[3].Kind != core.EventToolCallStart || events[3].Index == nil || *events[3].Index != 1 ||
+			events[3].ToolCallID != "call_b" || events[3].ToolName != "beta" {
+			t.Fatalf("second tool start: %+v", events[3])
+		}
+		if d := events[4]; d.Kind != core.EventToolCallDelta || d.Index == nil || *d.Index != 1 ||
+			d.ToolCallID != "call_b" || d.ArgsDelta != `{"b":2}` {
+			t.Fatalf("second tool delta: %+v", d)
+		}
+	})
+}
+
 func TestDecodeSSEPureArgumentsFollowCurrentToolCall(t *testing.T) {
 	stream := sse(
 		`{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_x","function":{"name":"calc","arguments":"{\"a\":"}}]}}]}`,

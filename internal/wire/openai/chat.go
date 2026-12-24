@@ -264,8 +264,10 @@ func (t *toolCallTracker) resolve(tc ToolCall) *toolCallState {
 			}
 		}
 		if t.hasCurrent {
-			if cur := t.byIndex[t.current]; cur != nil && cur.idGenerated && !cur.started {
-				return cur
+			if cur := t.byIndex[t.current]; cur != nil && cur.idGenerated {
+				if !cur.started || tc.Function.Name == "" || tc.Function.Name == cur.name {
+					return cur
+				}
 			}
 		}
 		return t.allocate(tc)
@@ -288,6 +290,8 @@ func (t *toolCallTracker) resolve(tc ToolCall) *toolCallState {
 		}
 		return t.allocate(tc)
 	}
+	// 无 index/id/name 的纯 args 片段只能视为当前调用的续片；
+	// 多个并行调用都缺这些标识时，上游信息不足以消歧。
 	if tc.Function.Arguments == "" {
 		return nil
 	}
