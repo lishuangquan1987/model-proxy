@@ -212,11 +212,15 @@ func (a *App) postUI(fn func()) {
 		a.postUIHook(fn)
 		return
 	}
-	if a.win != nil {
-		a.win.Update(fn)
+	if a.win == nil {
+		mygo.RunOnMain(fn)
 		return
 	}
-	mygo.RunOnMain(fn)
+	if !a.win.IsDestroyed() {
+		a.win.Update(fn)
+	}
+	// 窗口已销毁说明应用正在退出（无托盘关窗）；后台结果无需再回写，也避免在
+	// 没有窗口上下文时调用 ant.Message 这类需要 ui.Current 的 UI 方法。
 }
 
 func (a *App) fetchState(ctx context.Context) {
