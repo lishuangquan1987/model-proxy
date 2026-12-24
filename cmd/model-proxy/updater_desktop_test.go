@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/lishuangquan/model-proxy/internal/server"
 	"github.com/lishuangquan/model-proxy/internal/updates"
 )
 
@@ -37,5 +38,16 @@ func TestUpdateRepoMatchesMygoJSON(t *testing.T) {
 	}
 	if cfg.Updates.Github != updateRepo {
 		t.Fatalf("mygo.json updates.github = %q, updateRepo = %q", cfg.Updates.Github, updateRepo)
+	}
+}
+
+// setupUpdater 成功注册 updater 插件后才允许 /api/updates* 调用 updater.*；
+// 本测试验证注册动作与 server 的就绪标记联动。`-count=2` 时第二次跳过 Use（mygo 不允许重复注册）。
+func TestSetupUpdaterRegistersPlugin(t *testing.T) {
+	if !server.UpdaterPluginRegistered() {
+		setupUpdater()
+	}
+	if !server.UpdaterPluginRegistered() {
+		t.Fatal("setupUpdater did not mark the updater plugin ready")
 	}
 }

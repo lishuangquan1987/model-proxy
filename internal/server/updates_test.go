@@ -120,3 +120,64 @@ func TestUpdatesAPIAuth(t *testing.T) {
 		}
 	}
 }
+
+// 打包构建 Enabled()==true 但 updater 插件尚未注册（M3 接线前）时，/api/updates*
+// 不得调用 updater.*（used() 会 panic），只返回当前版本；注册后才读写更新状态。
+func TestUpdatesAPIEnabledRequiresRegisteredPlugin(t *testing.T) {
+	oldEnabled := updaterEnabled
+	oldAvailable := updaterAvailableVersion
+	oldAuto := updaterAutomaticChecks
+	oldCheck := updaterCheckForUpdates
+	oldRegistered := updaterPluginRegistered.Load()
+	defer func() {
+		updaterEnabled = oldEnabled
+		updaterAvailableVersion = oldAvailable
+		updaterAutomaticChecks = oldAuto
+		updaterCheckForUpdates = oldCheck
+		updaterPluginRegistered.Store(oldRegistered)
+	}()
+
+	updaterEnabled = func() bool { return true }
+	calls := map[string]int{}
+	updaterAvailableVersion = func() string { calls["available"]++; return "9.9.9" }
+	updaterAutomaticChecks = func() bool { calls["auto"]++; return true }
+	updaterCheckForUpdates = func() { calls["check"]++ }
+	updaterPluginRegistered.Store(false)
+
+	srv := updatesTestRouter(t, "")
+	defer srv.Close()
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/updates"},
+		{http.MethodPost, "/api/updates/check"},
+	} {
+		body := decodeUpdatesView(t, updatesRequest(t, srv, tc.method, tc.path, "", "", ""))
+		if body["currentVersion"] == nil || body["currentVersion"] == "" {
+			t.Fatalf("%s %s body = %v, want non-empty currentVersion", tc.method, tc.path, body)
+		}
+		if _, ok := body["availableVersion"]; ok {
+			t.Fatalf("%s %s must omit availableVersion before plugin registration, body = %v", tc.method, tc.path, body)
+		}
+		if body["autoCheck"] != false {
+			t.Fatalf("%s %s autoCheck = %v, want false before plugin registration", tc.method, tc.path, body["autoCheck"])
+		}
+	}
+	if len(calls) != 0 {
+		t.Fatalf("unregistered plugin must not call updater APIs, calls = %v", calls)
+	}
+
+	MarkUpdaterPluginRegistered()
+	body := decodeUpdatesView(t, updatesRequest(t, srv, http.MethodGet, "/api/updates", "", "", ""))
+	if body["availableVersion"] != "9.9.9" || body["autoCheck"] != true {
+		t.Fatalf("GET after registration body = %v, want availableVersion=9.9.9 autoCheck=true", body)
+	}
+	if calls["check"] != 0 {
+		t.Fatalf("GET must not trigger a check, calls = %v", calls)
+	}
+	body = decodeUpdatesView(t, updatesRequest(t, srv, http.MethodPost, "/api/updates/check", "", "", ""))
+	if calls["check"] != 1 {
+		t.Fatalf("POST check after registration calls = %v, want one check", calls)
+	}
+	if body["availableVersion"] != "9.9.9" || body["autoCheck"] != true {
+		t.Fatalf("POST check after registration body = %v, want availableVersion=9.9.9 autoCheck=true", body)
+	}
+}
