@@ -194,11 +194,18 @@ jobs:
           fi
           # gh release upload 在单条命令内部并发上传多个资产（最多 5 个），不能依赖 glob 参数
           # 顺序保证清单最后到达。拆成两次调用：先传安装包/归档/脚本，最后单独传签名清单。
+          # install.sh 由 linux 作业务上传：darwin 构建也会生成同名同内容脚本，若两个作业都
+          # --clobber 上传同一个附件会产生并发删除/覆盖竞态（可能让某个 build 作业失败并跳过
+          # checksums）。因此 darwin 作业排除 install.sh，由 linux 作业统一提供。
           payload=()
           manifests=()
           for f in "${files[@]}"; do
             case "$(basename "$f")" in
               update-*.json) manifests+=("$f") ;;
+              install.sh)
+                if [ "$PLATFORM" = "darwin/universal" ]; then continue; fi
+                payload+=("$f")
+                ;;
               *) payload+=("$f") ;;
             esac
           done
@@ -210,7 +217,7 @@ jobs:
             gh release upload "$TAG" "${payload[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           fi
           gh release upload "$TAG" "${manifests[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          for f in "${files[@]}"; do
+          for f in "${payload[@]}" "${manifests[@]}"; do
             echo "- 已上传 \`$(basename "$f")\`" >> "$GITHUB_STEP_SUMMARY"
           done
 
