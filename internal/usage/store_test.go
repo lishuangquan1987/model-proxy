@@ -2,10 +2,13 @@ package usage
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -273,7 +276,8 @@ func TestReloadSkipsCorruptAndTruncatedLines(t *testing.T) {
 
 	valid1 := UsageRecord{ID: "v1", Time: now, Status: "ok", Counter: "heuristic-v1"}
 	valid2 := UsageRecord{ID: "v2", Time: now.Add(-time.Minute), Status: "error", Counter: "heuristic-v1", ErrorCode: "upstream"}
-	hugeCorruptLine := `"` + strings.Repeat("x", 128*1024) + `"`
+	// 该行超过原计划 Scanner 的 4 MiB 上限；实现必须跳过损坏行而不中断加载。
+	hugeCorruptLine := `{"broken":` + strings.Repeat("x", 4*1024*1024)
 	body := strings.Join([]string{
 		strings.TrimSuffix(recordLine(t, valid1), "\n"),
 		"",
@@ -293,6 +297,208 @@ func TestReloadSkipsCorruptAndTruncatedLines(t *testing.T) {
 	}
 	if got := s.Skipped(); got != 4 {
 		t.Fatalf("Skipped: got %d, want 4 corrupt lines", got)
+	}
+}
+
+func TestAppendCrossingLocalDayCleansExpiredAndReloads(t *testing.T) {
+	useTestLocalZone(t, 8*60*60)
+	dayOne := time.Date(2026, 4, 10, 23, 59, 0, 0, time.Local)
+	clock := dayOne
+	dataDir := t.TempDir()
+
+	boundary := UsageRecord{
+		ID: "boundary", Time: time.Date(2026, 1, 11, 12, 0, 0, 0, time.Local).UTC(),
+		Provider: "p1", Model: "m1", Protocol: "openai", Counter: "heuristic-v1", Status: "ok",
+		InputTokens: 7, OutputTokens: 3, DurationMs: 30, FirstTokenMs: 5,
+	}
+	today := UsageRecord{
+		ID: "today", Time: time.Date(2026, 4, 10, 12, 0, 0, 0, time.Local).UTC(),
+		Provider: "p1", Model: "m1", Protocol: "openai", Counter: "heuristic-v1", Status: "ok",
+		InputTokens: 5, OutputTokens: 2, DurationMs: 50, FirstTokenMs: 10,
+	}
+	boundaryPath := usageFilePath(dataDir, "2026-01-11")
+	writeFile(t, boundaryPath, recordLine(t, boundary))
+	writeFile(t, usageFilePath(dataDir, "2026-04-10"), recordLine(t, today))
+
+	s, err := openWithClock(dataDir, 90, func() time.Time { return clock })
+	if err != nil {
+		t.Fatalf("openWithClock: %v", err)
+	}
+	if got := recordIDs(s.Records()); !reflect.DeepEqual(got, []string{"boundary", "today"}) {
+		t.Fatalf("initial records: got %v, want [boundary today]", got)
+	}
+
+	clock = time.Date(2026, 4, 11, 0, 0, 1, 0, time.Local)
+	nextDay := UsageRecord{
+		ID: "new-day", Time: clock, Provider: "p1", Model: "m1", Protocol: "openai",
+		Counter: "heuristic-v1", Status: "ok", InputTokens: 11, OutputTokens: 4,
+		DurationMs: 110, FirstTokenMs: 11,
+	}
+	if err := s.Append(nextDay); err != nil {
+		t.Fatalf("Append across local day: %v", err)
+	}
+
+	if fileExists(t, boundaryPath) {
+		t.Fatal("expired file was not removed when Append crossed the local day")
+	}
+	if !fileExists(t, usageFilePath(dataDir, "2026-04-11")) {
+		t.Fatal("new record was not rotated into the new local day file")
+	}
+	if got := recordIDs(s.Records()); !reflect.DeepEqual(got, []string{"today", "new-day"}) {
+		t.Fatalf("records after rollover: got %v, want [today new-day]", got)
+	}
+	if got := recordIDs(s.Filtered(Filter{})); !reflect.DeepEqual(got, []string{"new-day", "today"}) {
+		t.Fatalf("filtered after rollover: got %v, want [new-day today]", got)
+	}
+	if got := s.Filtered(Filter{From: "2026-01-11", To: "2026-01-11"}); len(got) != 0 {
+		t.Fatalf("expired record still matches Filtered: %+v", got)
+	}
+	sum := s.Aggregate(Filter{})
+	if sum.Total.Requests != 2 || sum.Total.InputTokens != 16 || sum.Total.OutputTokens != 6 || sum.Total.TotalTokens != 22 {
+		t.Fatalf("aggregate after rollover: got %+v, want requests=2 inputs=16 outputs=6 total=22", sum.Total)
+	}
+	if got := s.Aggregate(Filter{From: "2026-01-11", To: "2026-01-11"}); got.Total.Requests != 0 {
+		t.Fatalf("expired record still appears in Aggregate: %+v", got.Total)
+	}
+	for _, bucket := range sum.ByDay {
+		if bucket.Date == "2026-01-11" {
+			t.Fatalf("expired day still appears in ByDay: %+v", bucket)
+		}
+	}
+	if s.Skipped() != 0 {
+		t.Fatalf("Skipped after rollover: got %d, want 0", s.Skipped())
+	}
+
+	reloaded := newTestStore(t, dataDir, 90, clock)
+	if got := recordIDs(reloaded.Records()); !reflect.DeepEqual(got, []string{"today", "new-day"}) {
+		t.Fatalf("reloaded records: got %v, want [today new-day]", got)
+	}
+	if got := reloaded.Skipped(); got != 0 {
+		t.Fatalf("reloaded Skipped: got %d, want 0", got)
+	}
+}
+
+func TestAppendRolloverReloadFailureKeepsSnapshot(t *testing.T) {
+	useTestLocalZone(t, 8*60*60)
+	clock := time.Date(2026, 4, 10, 23, 59, 0, 0, time.Local)
+	dataDir := t.TempDir()
+	s, err := openWithClock(dataDir, 90, func() time.Time { return clock })
+	if err != nil {
+		t.Fatalf("openWithClock: %v", err)
+	}
+	existing := UsageRecord{ID: "existing", Time: clock, Status: "ok", InputTokens: 1}
+	if err := s.Append(existing); err != nil {
+		t.Fatalf("Append existing: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(dataDir, "usage")); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+
+	clock = time.Date(2026, 4, 11, 0, 0, 1, 0, time.Local)
+	if err := s.Append(UsageRecord{ID: "new-day", Time: clock, Status: "ok"}); err == nil {
+		t.Fatal("Append must return an error when rollover reload fails")
+	}
+	if got := recordIDs(s.Records()); !reflect.DeepEqual(got, []string{"existing"}) {
+		t.Fatalf("records after failed rollover reload: got %v, want [existing]", got)
+	}
+	if fileExists(t, usageFilePath(dataDir, "2026-04-11")) {
+		t.Fatal("new record must not be written when rollover reload fails")
+	}
+}
+
+func TestConcurrentAppendReadFilterAggregate(t *testing.T) {
+	useTestLocalZone(t, 8*60*60)
+	now := time.Date(2026, 5, 10, 12, 0, 0, 0, time.Local)
+	dataDir := t.TempDir()
+	s := newTestStore(t, dataDir, 90, now)
+
+	const writers = 8
+	const recordsPerWriter = 25
+	wantRecords := writers * recordsPerWriter
+	start := make(chan struct{})
+	errCh := make(chan error, writers)
+	var writerWG sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		writerWG.Add(1)
+		go func(w int) {
+			defer writerWG.Done()
+			<-start
+			for i := 0; i < recordsPerWriter; i++ {
+				rec := UsageRecord{
+					ID: fmt.Sprintf("w%d-%d", w, i), Time: now,
+					Provider: "p1", Model: "m1", Protocol: "openai", Counter: "heuristic-v1",
+					Status: "ok", InputTokens: 2, OutputTokens: 1, DurationMs: 10, FirstTokenMs: 2,
+				}
+				if err := s.Append(rec); err != nil {
+					errCh <- fmt.Errorf("writer %d record %d: %w", w, i, err)
+					return
+				}
+			}
+		}(w)
+	}
+
+	stop := make(chan struct{})
+	var readerWG sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_ = s.Records()
+				_ = s.Filtered(Filter{Provider: "p1", Limit: 10, Offset: 1})
+				_ = s.Aggregate(Filter{GroupBy: "model"})
+				runtime.Gosched()
+			}
+		}()
+	}
+
+	close(start)
+	writerWG.Wait()
+	close(stop)
+	readerWG.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+
+	records := s.Records()
+	if len(records) != wantRecords {
+		t.Fatalf("record count: got %d, want %d", len(records), wantRecords)
+	}
+	seen := make(map[string]bool, wantRecords)
+	for _, r := range records {
+		if seen[r.ID] {
+			t.Errorf("duplicate record ID %q", r.ID)
+		}
+		seen[r.ID] = true
+	}
+	if len(seen) != wantRecords {
+		t.Fatalf("unique record count: got %d, want %d", len(seen), wantRecords)
+	}
+	if got := len(s.Filtered(Filter{})); got != wantRecords {
+		t.Fatalf("Filtered count: got %d, want %d", got, wantRecords)
+	}
+	sum := s.Aggregate(Filter{})
+	if sum.Total.Requests != wantRecords ||
+		sum.Total.InputTokens != 2*wantRecords ||
+		sum.Total.OutputTokens != wantRecords ||
+		sum.Total.TotalTokens != 3*wantRecords {
+		t.Fatalf("aggregate totals: got %+v, want requests=%d inputs=%d outputs=%d total=%d",
+			sum.Total, wantRecords, 2*wantRecords, wantRecords, 3*wantRecords)
+	}
+
+	reloaded := newTestStore(t, dataDir, 90, now)
+	if got := len(reloaded.Records()); got != wantRecords {
+		t.Fatalf("reloaded record count: got %d, want %d", got, wantRecords)
+	}
+	reloadedSum := reloaded.Aggregate(Filter{})
+	if reloadedSum.Total.TotalTokens != 3*wantRecords || reloadedSum.Total.Requests != wantRecords {
+		t.Fatalf("reloaded aggregate totals: got %+v", reloadedSum.Total)
 	}
 }
 

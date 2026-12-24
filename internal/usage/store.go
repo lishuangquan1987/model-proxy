@@ -21,12 +21,13 @@ const dateLayout = "2006-01-02"
 
 // Store 将用量记录追加到按本地日期轮转的 JSONL 文件，并在内存中缓存保留期内记录。
 type Store struct {
-	mu      sync.Mutex
-	dir     string
-	retDays int
-	now     func() time.Time
-	records []UsageRecord
-	skipped int
+	mu        sync.Mutex
+	dir       string
+	retDays   int
+	now       func() time.Time
+	records   []UsageRecord
+	skipped   int
+	reloadDay string // 最近一次成功加载的本地日期，用于在 Append 时检测跨日
 }
 
 // Open 打开 dataDir/usage。retentionDays 是含今日在内的最近本地自然日数；<=0 时使用 90 天。
@@ -53,12 +54,15 @@ func openWithClock(dataDir string, retentionDays int, now func() time.Time) (*St
 func (s *Store) Reload() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.reloadLocked(s.now())
+}
 
+func (s *Store) reloadLocked(now time.Time) error {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return fmt.Errorf("read usage directory: %w", err)
 	}
-	now := s.now().In(time.Local)
+	now = now.In(time.Local)
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
 	cutoff := today.AddDate(0, 0, -(s.retDays - 1)).Format(dateLayout)
 
@@ -98,6 +102,7 @@ func (s *Store) Reload() error {
 	}
 	s.records = records
 	s.skipped = skipped
+	s.reloadDay = now.Format(dateLayout)
 	return nil
 }
 
@@ -139,6 +144,13 @@ func (s *Store) Append(r UsageRecord) error {
 	defer s.mu.Unlock()
 
 	now := s.now()
+	day := now.In(time.Local).Format(dateLayout)
+	if day != s.reloadDay {
+		// 跨日时先清理过期文件并重建内存快照；维护失败则不写新记录。
+		if err := s.reloadLocked(now); err != nil {
+			return fmt.Errorf("maintain usage for %s: %w", day, err)
+		}
+	}
 	if r.ID == "" {
 		r.ID = uuid.NewString()
 	}
@@ -153,7 +165,6 @@ func (s *Store) Append(r UsageRecord) error {
 	if err != nil {
 		return fmt.Errorf("encode usage record: %w", err)
 	}
-	day := now.In(time.Local).Format(dateLayout)
 	path := filepath.Join(s.dir, day+".jsonl")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {

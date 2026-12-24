@@ -203,6 +203,7 @@ func TestAggregateGroupByOnlySelectsItems(t *testing.T) {
 		{name: "model", groupBy: "model", want: all.ByModel},
 		{name: "protocol", groupBy: "protocol", want: all.ByProtocol},
 		{name: "counter", groupBy: "counter", want: byCounter},
+		{name: "unknown falls back to day", groupBy: "bogus", want: all.ByDay},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
