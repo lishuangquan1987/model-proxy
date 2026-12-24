@@ -198,8 +198,10 @@ func (a *App) Start(ctx context.Context) {
 // 让 ant 控件按新主题的度量重新构建。
 func (a *App) View() {
 	a.watchTheme()
-	a.applyTheme()
 	mgo.DynamicOn(a.themeRev.Get, func(int) {
+		// ant.Apply 需要窗口构建上下文；放进 DynamicOn 的 effect 里，系统外观变化
+		// 触发 themeRev 重建时才能用新主题重新 apply，而不是只重建旧主题的树。
+		a.applyTheme()
 		a.shell()
 	})
 }

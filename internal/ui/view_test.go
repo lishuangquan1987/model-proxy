@@ -170,6 +170,25 @@ func TestUpdatesSubscriptionDoesNotAccumulateOnThemeRebuild(t *testing.T) {
 	containsAll(t, tt.Texts(), "应用更新", "自动检查更新", "0.2.0")
 }
 
+// 主题重建必须同时重新 ant.Apply：只重建旧主题的树会在系统外观变化时仍显示旧配色。
+func TestThemeRevAppliesNewTheme(t *testing.T) {
+	a := newTestUI(t)
+	tt := mgo.NewTester(a.View, 1240, 820)
+	defer tt.Close()
+	tt.Frame()
+	before := tt.Image().RGBAAt(1200, 780)
+	if before.R < 180 {
+		t.Fatalf("light theme background = %v, want light page background", before)
+	}
+	a.themeMode = "dark"
+	a.themeRev.Set(a.themeRev.Peek() + 1)
+	tt.Frame()
+	after := tt.Image().RGBAAt(1200, 780)
+	if after.R > 60 {
+		t.Fatalf("dark theme not applied after rebuild: before=%v after=%v", before, after)
+	}
+}
+
 func TestViewUsageAndLogsPages(t *testing.T) {
 	a := newTestUI(t)
 	a.usageLoaded = true
