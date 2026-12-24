@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +21,9 @@ import (
 const (
 	activeAuthFileName = "workbuddy-desktop.info"
 	authCacheFileName  = "auth-cache.json"
+
+	defaultRefreshTimeout      = 10 * time.Second
+	maxRefreshExpiresInSeconds = (1<<63 - 1) / 1_000_000_000
 )
 
 // errAuthFileAutoNotFound 仅表示自动探测没有找到桌面端凭据；显式指定路径失败使用独立错误。
@@ -54,7 +59,16 @@ type AuthStore struct {
 
 	cacheFromLoad  bool
 	loadedAuthPath string
-	loadedAuthMod  time.Time
+	loadedAuthInfo os.FileInfo
+
+	refreshFlight  *refreshFlight
+	refreshTimeout time.Duration
+}
+
+type refreshFlight struct {
+	done chan struct{}
+	auth *Auth
+	err  error
 }
 
 func authCandidateDirsFor(goos, home string, getenv func(string) string) []string {
@@ -149,6 +163,64 @@ func explicitAuthFile(path, source string) (string, error) {
 	return path, nil
 }
 
+// authFileReadHook 仅供测试模拟“打开后文件仍在变化”的竞态，生产路径为 nil。
+var authFileReadHook func(*os.File)
+
+var errAuthFileChanged = errors.New("WorkBuddy auth file changed while reading")
+
+type authFileSnapshot struct {
+	data []byte
+	info os.FileInfo
+}
+
+// readAuthFileSnapshot 在同一打开句柄上读取，并用读取前/后的 fstat 以及路径身份核对内容与元数据一致。
+func readAuthFileSnapshot(path string) (authFileSnapshot, error) {
+	const attempts = 3
+	for attempt := 0; attempt < attempts; attempt++ {
+		snapshot, err := readAuthFileSnapshotOnce(path)
+		if errors.Is(err, errAuthFileChanged) {
+			continue
+		}
+		return snapshot, err
+	}
+	return authFileSnapshot{}, errAuthFileChanged
+}
+
+func readAuthFileSnapshotOnce(path string) (authFileSnapshot, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return authFileSnapshot{}, err
+	}
+	defer f.Close()
+	before, err := f.Stat()
+	if err != nil {
+		return authFileSnapshot{}, err
+	}
+	if !before.Mode().IsRegular() {
+		return authFileSnapshot{}, errAuthFileChanged
+	}
+	if authFileReadHook != nil {
+		authFileReadHook(f)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return authFileSnapshot{}, err
+	}
+	after, err := f.Stat()
+	if err != nil {
+		return authFileSnapshot{}, err
+	}
+	if before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return authFileSnapshot{}, errAuthFileChanged
+	}
+	pathInfo, err := os.Stat(path)
+	if err != nil || !pathInfo.Mode().IsRegular() || !os.SameFile(pathInfo, after) ||
+		pathInfo.Size() != after.Size() || !pathInfo.ModTime().Equal(after.ModTime()) {
+		return authFileSnapshot{}, errAuthFileChanged
+	}
+	return authFileSnapshot{data: data, info: after}, nil
+}
+
 type authFileCandidate struct {
 	path string
 	mod  time.Time
@@ -168,24 +240,29 @@ func pickAuthFileWithOverride(override string) (string, error) {
 		return explicitAuthFile(env, "WORKBUDDY_AUTH_FILE")
 	}
 
+	dirs := authCandidateDirs()
 	var candidates []authFileCandidate
-	for _, dir := range authCandidateDirs() {
+	// 先全局寻找活动凭据文件；只要任一目录存在活动文件，就不扫描历史快照。
+	for _, dir := range dirs {
 		active := filepath.Join(dir, activeAuthFileName)
 		if st, err := os.Stat(active); err == nil && st.Mode().IsRegular() {
 			candidates = append(candidates, authFileCandidate{active, st.ModTime()})
-			continue
 		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if !isHistorySnapshotName(entry.Name()) {
+	}
+	if len(candidates) == 0 {
+		for _, dir := range dirs {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
 				continue
 			}
-			p := filepath.Join(dir, entry.Name())
-			if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
-				candidates = append(candidates, authFileCandidate{p, st.ModTime()})
+			for _, entry := range entries {
+				if !isHistorySnapshotName(entry.Name()) {
+					continue
+				}
+				p := filepath.Join(dir, entry.Name())
+				if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+					candidates = append(candidates, authFileCandidate{p, st.ModTime()})
+				}
 			}
 		}
 	}
@@ -264,11 +341,7 @@ func (s *AuthStore) locateKey(ctx context.Context) ([]byte, error) {
 	return s.locator.AtRestKey(ctx)
 }
 
-func (s *AuthStore) loadDesktopAuth(ctx context.Context, path string) (*Auth, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read WorkBuddy auth file: %w", err)
-	}
+func (s *AuthStore) parseDesktopAuth(ctx context.Context, path string, b []byte) (*Auth, error) {
 	var doc map[string]any
 	if err := json.Unmarshal(b, &doc); err != nil {
 		return nil, fmt.Errorf("parse WorkBuddy auth file %s: %w", path, err)
@@ -284,6 +357,7 @@ func (s *AuthStore) loadDesktopAuth(ctx context.Context, path string) (*Auth, er
 	encrypted := fieldIsEncrypted(accessValue) || fieldIsEncrypted(refreshValue)
 	var key []byte
 	if encrypted {
+		var err error
 		key, err = s.locateKey(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("get WorkBuddy at-rest key: %w", err)
@@ -315,22 +389,18 @@ func (s *AuthStore) readAuthCacheLocked() (*Auth, time.Time, bool) {
 		return nil, time.Time{}, false
 	}
 	path := filepath.Join(s.cacheDir, authCacheFileName)
-	st, err := os.Stat(path)
-	if err != nil || !st.Mode().IsRegular() {
-		return nil, time.Time{}, false
-	}
-	b, err := os.ReadFile(path)
+	snapshot, err := readAuthFileSnapshot(path)
 	if err != nil {
 		return nil, time.Time{}, false
 	}
 	var auth Auth
-	if err := json.Unmarshal(b, &auth); err != nil {
+	if err := json.Unmarshal(snapshot.data, &auth); err != nil {
 		return nil, time.Time{}, false
 	}
 	if auth.AccessToken == "" && auth.RefreshToken == "" {
 		return nil, time.Time{}, false
 	}
-	return &auth, st.ModTime(), true
+	return &auth, snapshot.info.ModTime(), true
 }
 
 // chooseAuth 落实凭据比较策略：不同 uid 以桌面端为准；同 uid 优先刷新令牌寿命更长、
@@ -415,7 +485,7 @@ func (s *AuthStore) loadLocked(ctx context.Context) (*Auth, error) {
 				s.cache = cached
 				s.cacheFromLoad = true
 				s.loadedAuthPath = ""
-				s.loadedAuthMod = time.Time{}
+				s.loadedAuthInfo = nil
 				return cached, nil
 			}
 		}
@@ -423,8 +493,9 @@ func (s *AuthStore) loadLocked(ctx context.Context) (*Auth, error) {
 	}
 
 	// fresh 且来源文件未变化时无需重读、重解密；文件变化（例如桌面端切换账号）则继续比较。
-	if fresh && s.cacheFromLoad {
-		if st, statErr := os.Stat(path); statErr == nil && path == s.loadedAuthPath && st.ModTime().Equal(s.loadedAuthMod) {
+	if fresh && s.cacheFromLoad && s.loadedAuthInfo != nil {
+		if st, statErr := os.Stat(path); statErr == nil && path == s.loadedAuthPath &&
+			os.SameFile(st, s.loadedAuthInfo) && st.Size() == s.loadedAuthInfo.Size() && st.ModTime().Equal(s.loadedAuthInfo.ModTime()) {
 			if isGlobalDomain(s.cache.Domain) {
 				return nil, errGlobalWorkBuddy
 			}
@@ -432,14 +503,18 @@ func (s *AuthStore) loadLocked(ctx context.Context) (*Auth, error) {
 		}
 	}
 
-	desktop, err := s.loadDesktopAuth(ctx, path)
+	snapshot, err := readAuthFileSnapshot(path)
+	if err != nil {
+		if errors.Is(err, errAuthFileChanged) {
+			return nil, errors.New("WorkBuddy auth file kept changing while reading; retry")
+		}
+		return nil, fmt.Errorf("read WorkBuddy auth file: %w", err)
+	}
+	desktop, err := s.parseDesktopAuth(ctx, path, snapshot.data)
 	if err != nil {
 		return nil, err
 	}
-	var desktopMod time.Time
-	if st, err := os.Stat(path); err == nil {
-		desktopMod = st.ModTime()
-	}
+	desktopMod := snapshot.info.ModTime()
 	cached, cacheMod, ok := s.readAuthCacheLocked()
 	if !ok {
 		if s.cacheFromLoad && s.cache != nil {
@@ -456,22 +531,25 @@ func (s *AuthStore) loadLocked(ctx context.Context) (*Auth, error) {
 	s.cache = chosen
 	s.cacheFromLoad = true
 	s.loadedAuthPath = path
-	s.loadedAuthMod = desktopMod
+	s.loadedAuthInfo = snapshot.info
 	return chosen, nil
 }
 
-func (s *AuthStore) writeAuthCacheLocked(auth *Auth) error {
-	if err := os.MkdirAll(s.cacheDir, 0700); err != nil {
+func writeAuthCache(cacheDir string, auth *Auth) error {
+	if err := os.MkdirAll(cacheDir, 0700); err != nil {
 		return err
 	}
-	if err := os.Chmod(s.cacheDir, 0700); err != nil {
+	if err := os.Chmod(cacheDir, 0700); err != nil {
+		return err
+	}
+	if err := secureCacheDirectory(cacheDir); err != nil {
 		return err
 	}
 	b, err := json.Marshal(auth)
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(s.cacheDir, "auth-cache-*.tmp")
+	tmp, err := os.CreateTemp(cacheDir, "auth-cache-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -486,6 +564,10 @@ func (s *AuthStore) writeAuthCacheLocked(auth *Auth) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := secureCacheFile(tmpName); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if _, err := tmp.Write(b); err != nil {
 		_ = tmp.Close()
 		return err
@@ -497,7 +579,7 @@ func (s *AuthStore) writeAuthCacheLocked(auth *Auth) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, filepath.Join(s.cacheDir, authCacheFileName)); err != nil {
+	if err := os.Rename(tmpName, filepath.Join(cacheDir, authCacheFileName)); err != nil {
 		return err
 	}
 	cleanup = false
@@ -535,39 +617,77 @@ func applyRefreshHeaders(req *http.Request, auth *Auth, appVersion, cliVersion s
 	}
 }
 
-// Refresh 用当前 refreshToken 换取新令牌，只写自有 auth-cache，绝不回写桌面端文件。
-// 任何失败都不会更新内存或磁盘缓存；错误信息不包含 token 或响应正文。
-func (s *AuthStore) Refresh(ctx context.Context) (*Auth, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// refreshHTTPClient 克隆调用方 client，并只允许同 scheme+host 的重定向，避免跨源泄漏 X-Refresh-Token。
+func refreshHTTPClient(client *http.Client) *http.Client {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	originalCheckRedirect := client.CheckRedirect
+	return &http.Client{
+		Transport: client.Transport,
+		Jar:       client.Jar,
+		Timeout:   client.Timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) == 0 {
+				return errors.New("WorkBuddy token refresh refused a redirect without request history")
+			}
+			origin := via[0].URL
+			if !strings.EqualFold(req.URL.Scheme, origin.Scheme) || !strings.EqualFold(req.URL.Host, origin.Host) {
+				return fmt.Errorf("WorkBuddy token refresh refused cross-origin redirect from %s://%s to %s://%s", origin.Scheme, origin.Host, req.URL.Scheme, req.URL.Host)
+			}
+			if originalCheckRedirect != nil {
+				return originalCheckRedirect(req, via)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		},
+	}
+}
 
-	if s.cache == nil {
-		if _, err := s.loadLocked(ctx); err != nil {
-			return nil, err
-		}
+func parseRefreshExpiresIn(raw json.Number) (float64, error) {
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		return 0, errors.New("WorkBuddy token refresh response is missing expiresIn")
 	}
-	auth := s.cache
-	if auth == nil || auth.RefreshToken == "" {
-		return nil, errors.New("no WorkBuddy refresh token available; log in to the WorkBuddy desktop app")
+	seconds, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
+		return 0, fmt.Errorf("WorkBuddy token refresh response has invalid expiresIn %q", text)
 	}
+	if seconds <= 0 || seconds > maxRefreshExpiresInSeconds {
+		return 0, fmt.Errorf("WorkBuddy token refresh response has out-of-range expiresIn (must be >0 and <= %d seconds)", int64(maxRefreshExpiresInSeconds))
+	}
+	return seconds, nil
+}
 
-	base := s.baseURL
-	if base == "" {
-		base = "https://copilot.tencent.com"
+func waitRefreshFlight(ctx context.Context, flight *refreshFlight) (*Auth, error) {
+	select {
+	case <-flight.done:
+		return flight.auth, flight.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(base, "/")+"/v2/plugin/auth/token/refresh", nil)
+}
+
+// performRefresh 在状态锁之外完成网络请求与自有缓存落盘；响应校验失败不产生 next。
+// 网络成功后即使缓存写失败也返回 next 与持久化错误，调用方仍可将轮换后的 token 保留在内存。
+func (s *AuthStore) performRefresh(ctx context.Context, auth *Auth, client *http.Client, baseURL, appVersion, cliVersion, cacheDir string, timeout time.Duration) (*Auth, error) {
+	refreshCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if baseURL == "" {
+		baseURL = "https://copilot.tencent.com"
+	}
+	req, err := http.NewRequestWithContext(refreshCtx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v2/plugin/auth/token/refresh", nil)
 	if err != nil {
 		return nil, fmt.Errorf("create WorkBuddy refresh request: %w", err)
 	}
 	req.Header.Set("X-Refresh-Token", auth.RefreshToken)
 	req.Header.Set("X-Auth-Refresh-Source", "workbuddy")
-	applyRefreshHeaders(req, auth, s.appVersion, s.cliVersion)
+	applyRefreshHeaders(req, auth, appVersion, cliVersion)
 
-	client := s.client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(req)
+	resp, err := refreshHTTPClient(client).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("WorkBuddy token refresh request: %w", err)
 	}
@@ -579,10 +699,10 @@ func (s *AuthStore) Refresh(ctx context.Context) (*Auth, error) {
 
 	var body struct {
 		Data struct {
-			AccessToken  string  `json:"accessToken"`
-			RefreshToken string  `json:"refreshToken"`
-			ExpiresIn    float64 `json:"expiresIn"`
-			Domain       string  `json:"domain"`
+			AccessToken  string      `json:"accessToken"`
+			RefreshToken string      `json:"refreshToken"`
+			ExpiresIn    json.Number `json:"expiresIn"`
+			Domain       string      `json:"domain"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
@@ -590,6 +710,10 @@ func (s *AuthStore) Refresh(ctx context.Context) (*Auth, error) {
 	}
 	if body.Data.AccessToken == "" {
 		return nil, errors.New("WorkBuddy token refresh response is missing accessToken")
+	}
+	expiresIn, err := parseRefreshExpiresIn(body.Data.ExpiresIn)
+	if err != nil {
+		return nil, err
 	}
 
 	next := *auth
@@ -603,15 +727,71 @@ func (s *AuthStore) Refresh(ctx context.Context) (*Auth, error) {
 	if isGlobalDomain(next.Domain) {
 		return nil, errGlobalWorkBuddy
 	}
-	if body.Data.ExpiresIn > 0 {
-		next.ExpiresAt = time.Now().Add(time.Duration(body.Data.ExpiresIn * float64(time.Second))).UnixMilli()
-	}
+	next.ExpiresAt = time.Now().Add(time.Duration(expiresIn * float64(time.Second))).UnixMilli()
 
-	if s.cacheDir != "" {
-		if err := s.writeAuthCacheLocked(&next); err != nil {
-			return nil, fmt.Errorf("write WorkBuddy auth cache: %w", err)
+	if cacheDir != "" {
+		if err := writeAuthCache(cacheDir, &next); err != nil {
+			return &next, fmt.Errorf("write WorkBuddy auth cache: %w", err)
 		}
 	}
-	s.cache = &next
 	return &next, nil
+}
+
+// Refresh 用当前 refreshToken 换取新令牌，只写自有 auth-cache，绝不回写桌面端文件。
+// 网络/响应校验失败时不更新内存或磁盘缓存；网络成功但缓存写入失败时返回 next 与非 nil 持久化错误，
+// 并把新凭据（含可能轮换的 refreshToken）保留在内存供后续使用。错误信息不包含 token 或响应正文。
+func (s *AuthStore) Refresh(ctx context.Context) (*Auth, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		if s.refreshFlight != nil {
+			flight := s.refreshFlight
+			s.mu.Unlock()
+			return waitRefreshFlight(ctx, flight)
+		}
+		if s.cache == nil {
+			s.mu.Unlock()
+			if _, err := s.Load(ctx); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		base := *s.cache
+		if base.RefreshToken == "" {
+			s.mu.Unlock()
+			return nil, errors.New("no WorkBuddy refresh token available; log in to the WorkBuddy desktop app")
+		}
+		flight := &refreshFlight{done: make(chan struct{})}
+		s.refreshFlight = flight
+		cacheDir := s.cacheDir
+		baseURL := s.baseURL
+		appVersion := s.appVersion
+		cliVersion := s.cliVersion
+		client := s.client
+		timeout := s.refreshTimeout
+		if timeout <= 0 {
+			timeout = defaultRefreshTimeout
+		}
+		s.mu.Unlock()
+
+		next, err := s.performRefresh(ctx, &base, client, baseURL, appVersion, cliVersion, cacheDir, timeout)
+
+		s.mu.Lock()
+		if next != nil {
+			s.cache = next
+		}
+		flight.auth, flight.err = next, err
+		if s.refreshFlight == flight {
+			s.refreshFlight = nil
+		}
+		close(flight.done)
+		s.mu.Unlock()
+		return next, err
+	}
 }

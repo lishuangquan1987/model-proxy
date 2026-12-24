@@ -9,6 +9,8 @@ import (
 	"strings"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // ERROR_NO_MORE_ITEMS 未由 syscall 包导出；枚举注册表子键到末尾时会返回它。
@@ -101,7 +103,39 @@ func registryStringValue(key syscall.Handle, name string) string {
 	for len(u) > 0 && u[len(u)-1] == 0 {
 		u = u[:len(u)-1]
 	}
-	return syscall.UTF16ToString(u)
+	value := syscall.UTF16ToString(u)
+	if typ == syscall.REG_EXPAND_SZ {
+		expanded, err := expandRegistryEnvironment(value)
+		if err != nil {
+			return ""
+		}
+		return expanded
+	}
+	return value
+}
+
+func expandRegistryEnvironment(value string) (string, error) {
+	if value == "" {
+		return "", nil
+	}
+	src, err := syscall.UTF16PtrFromString(value)
+	if err != nil {
+		return "", err
+	}
+	buf := make([]uint16, 128)
+	for {
+		n, err := windows.ExpandEnvironmentStrings(src, &buf[0], uint32(len(buf)))
+		if err != nil {
+			return "", err
+		}
+		if n == 0 {
+			return "", syscall.ERROR_FILE_NOT_FOUND
+		}
+		if n <= uint32(len(buf)) {
+			return syscall.UTF16ToString(buf[:n]), nil
+		}
+		buf = make([]uint16, n)
+	}
 }
 
 const (

@@ -60,6 +60,10 @@ func (l *ElectronLocator) AtRestKey(ctx context.Context) ([]byte, error) {
 		l.mu.Unlock()
 		return key, nil
 	}
+	if err := ctx.Err(); err != nil {
+		l.mu.Unlock()
+		return nil, err
+	}
 	if flight := l.flight; flight != nil {
 		l.mu.Unlock()
 		return waitAtRestKey(ctx, flight)

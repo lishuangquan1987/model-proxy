@@ -1117,6 +1117,26 @@ func TestRefreshFailureDoesNotUpdateMemoryOrCache(t *testing.T) {
 			body:    `{"data":{"accessToken":"synthetic-new-access","expiresIn":3600,"domain":"www.workbuddy.ai"}}`,
 			wantErr: "global edition",
 		},
+		{
+			name: "missing expiresIn", status: http.StatusOK,
+			body:    `{"data":{"accessToken":"synthetic-new-access"}}`,
+			wantErr: "expiresIn",
+		},
+		{
+			name: "zero expiresIn", status: http.StatusOK,
+			body:    `{"data":{"accessToken":"synthetic-new-access","expiresIn":0}}`,
+			wantErr: "expiresIn",
+		},
+		{
+			name: "negative expiresIn", status: http.StatusOK,
+			body:    `{"data":{"accessToken":"synthetic-new-access","expiresIn":-60}}`,
+			wantErr: "expiresIn",
+		},
+		{
+			name: "overflowing expiresIn", status: http.StatusOK,
+			body:    `{"data":{"accessToken":"synthetic-new-access","expiresIn":1e30}}`,
+			wantErr: "expiresIn",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1167,7 +1187,7 @@ func TestRefreshFailureDoesNotUpdateMemoryOrCache(t *testing.T) {
 	}
 }
 
-func TestRefreshCacheWriteFailureKeepsMemory(t *testing.T) {
+func TestRefreshCacheWriteFailureKeepsRotatedTokenInMemory(t *testing.T) {
 	blocked := filepath.Join(t.TempDir(), "not-a-directory")
 	if err := os.WriteFile(blocked, []byte("synthetic-file"), 0600); err != nil {
 		t.Fatal(err)
@@ -1179,18 +1199,25 @@ func TestRefreshCacheWriteFailureKeepsMemory(t *testing.T) {
 	cachePtr := new(Auth)
 	*cachePtr = old
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `{"data":{"accessToken":"new-access-synthetic","expiresIn":3600}}`)
+		_, _ = io.WriteString(w, `{"data":{"accessToken":"new-access-synthetic","refreshToken":"new-rotated-refresh-synthetic","expiresIn":3600}}`)
 	}))
 	defer srv.Close()
 
 	store := &AuthStore{baseURL: srv.URL, cacheDir: blocked, cache: cachePtr, client: srv.Client()}
-	if _, err := store.Refresh(context.Background()); err == nil {
+	next, err := store.Refresh(context.Background())
+	if err == nil {
 		t.Fatal("a cache write failure should be returned instead of silently ignored")
 	} else if !strings.Contains(err.Error(), "cache") {
 		t.Fatalf("cache write error should be explicit: %v", err)
 	}
-	if store.cache != cachePtr || *store.cache != old {
-		t.Fatal("cache write failure must not update the in-memory credential")
+	if next == nil {
+		t.Fatal("cache write failure after a successful refresh should still return the next credential")
+	}
+	if next.AccessToken != "new-access-synthetic" || next.RefreshToken != "new-rotated-refresh-synthetic" {
+		t.Fatal("cache write failure must preserve the new access and rotated refresh token in the returned auth")
+	}
+	if store.cache != next || store.cache.AccessToken != "new-access-synthetic" || store.cache.RefreshToken != "new-rotated-refresh-synthetic" {
+		t.Fatal("cache write failure must keep the rotated token in memory for later use")
 	}
 }
 
@@ -1245,5 +1272,479 @@ func TestRefreshReplacesExistingCacheFile(t *testing.T) {
 		if strings.HasSuffix(entry.Name(), ".tmp") {
 			t.Fatal("Refresh should not leave temporary cache files behind")
 		}
+	}
+}
+
+func TestRefreshDoesNotBlockLoadDuringNetwork(t *testing.T) {
+	env := isolateAuthEnv(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		startedOnce.Do(func() { close(started) })
+		<-release
+		_, _ = io.WriteString(w, `{"data":{"accessToken":"new-access-synthetic","refreshToken":"new-refresh-synthetic","expiresIn":3600}}`)
+	}))
+	t.Cleanup(func() {
+		releaseServer()
+		srv.Close()
+	})
+
+	store := &AuthStore{
+		baseURL: srv.URL, client: srv.Client(), cacheDir: filepath.Join(env.Root, "provider-cache"),
+		cache: &Auth{
+			AccessToken: "old-access-synthetic", RefreshToken: "old-refresh-synthetic",
+			ExpiresAt: time.Now().Add(time.Hour).UnixMilli(), Domain: "cn.example.test",
+		},
+	}
+	type refreshResult struct {
+		auth *Auth
+		err  error
+	}
+	refreshCh := make(chan refreshResult, 1)
+	go func() {
+		auth, err := store.Refresh(context.Background())
+		refreshCh <- refreshResult{auth: auth, err: err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh request did not start")
+	}
+
+	loadCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	got, err := store.Load(loadCtx)
+	if err != nil {
+		t.Fatalf("Load was blocked by the in-flight refresh: %v", err)
+	}
+	if got.AccessToken != "old-access-synthetic" {
+		t.Fatal("Load should observe the old committed credential while refresh is in flight")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected one in-flight refresh request, got %d", calls.Load())
+	}
+
+	releaseServer()
+	select {
+	case res := <-refreshCh:
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		if res.auth == nil || res.auth.AccessToken != "new-access-synthetic" {
+			t.Fatal("refresh did not return the new credential")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh did not complete after the server was released")
+	}
+	if store.cache == nil || store.cache.AccessToken != "new-access-synthetic" {
+		t.Fatal("refresh did not commit the new credential after the network call")
+	}
+}
+
+func TestRefreshWaiterRespectsContextAndSingleflight(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		startedOnce.Do(func() { close(started) })
+		<-release
+		_, _ = io.WriteString(w, `{"data":{"accessToken":"singleflight-access-synthetic","expiresIn":3600}}`)
+	}))
+	t.Cleanup(func() {
+		releaseServer()
+		srv.Close()
+	})
+
+	store := &AuthStore{
+		baseURL: srv.URL, client: srv.Client(),
+		cache: &Auth{
+			AccessToken: "old-access-synthetic", RefreshToken: "old-refresh-synthetic",
+			ExpiresAt: time.Now().Add(time.Hour).UnixMilli(), Domain: "cn.example.test",
+		},
+	}
+	type refreshResult struct {
+		auth *Auth
+		err  error
+	}
+	firstCh := make(chan refreshResult, 1)
+	go func() {
+		auth, err := store.Refresh(context.Background())
+		firstCh <- refreshResult{auth: auth, err: err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first refresh request did not start")
+	}
+
+	waiterCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	waiterCh := make(chan refreshResult, 1)
+	go func() {
+		auth, err := store.Refresh(waiterCtx)
+		waiterCh <- refreshResult{auth: auth, err: err}
+	}()
+	select {
+	case res := <-waiterCh:
+		if !errors.Is(res.err, context.DeadlineExceeded) {
+			t.Fatalf("refresh waiter error = %v, want context deadline exceeded", res.err)
+		}
+		if res.auth != nil {
+			t.Fatal("a canceled refresh waiter should not receive a credential")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("refresh waiter was blocked instead of respecting its context")
+	}
+	select {
+	case <-firstCh:
+		t.Fatal("first refresh completed before the server was released")
+	default:
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("concurrent refresh should share one request, got %d", calls.Load())
+	}
+
+	releaseServer()
+	select {
+	case res := <-firstCh:
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		if res.auth == nil || res.auth.AccessToken != "singleflight-access-synthetic" {
+			t.Fatal("first refresh did not receive the new credential")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first refresh did not complete after the server was released")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("refresh waiters should not create a second request, got %d", calls.Load())
+	}
+}
+
+func TestRefreshTimeoutDefaultsAndRespectsParent(t *testing.T) {
+	if defaultRefreshTimeout != 10*time.Second {
+		t.Fatal("refresh timeout must default to 10 seconds")
+	}
+	blockedRefreshServer := func(t *testing.T) *httptest.Server {
+		t.Helper()
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-release
+		}))
+		t.Cleanup(func() {
+			releaseOnce.Do(func() { close(release) })
+			srv.Close()
+		})
+		return srv
+	}
+
+	t.Run("short parent context", func(t *testing.T) {
+		isolateAuthEnv(t)
+		srv := blockedRefreshServer(t)
+		store := &AuthStore{
+			baseURL: srv.URL, client: srv.Client(),
+			cache: &Auth{AccessToken: "synthetic-access", RefreshToken: "synthetic-refresh", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		_, err := store.Refresh(ctx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("refresh should respect a short parent context: %v", err)
+		}
+	})
+
+	t.Run("refresh timeout", func(t *testing.T) {
+		isolateAuthEnv(t)
+		srv := blockedRefreshServer(t)
+		store := &AuthStore{
+			baseURL: srv.URL, client: srv.Client(), refreshTimeout: 40 * time.Millisecond,
+			cache: &Auth{AccessToken: "synthetic-access", RefreshToken: "synthetic-refresh", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()},
+		}
+		start := time.Now()
+		_, err := store.Refresh(context.Background())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("refresh should time out on its own deadline: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("refresh timeout was not applied promptly: %s", elapsed)
+		}
+	})
+}
+
+func TestRefreshCrossOriginRedirectsDoNotLeakRefreshToken(t *testing.T) {
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+			var targetCalls atomic.Int32
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetCalls.Add(1)
+				_, _ = io.WriteString(w, `{"data":{"accessToken":"redirect-target-access","expiresIn":3600}}`)
+			}))
+			defer target.Close()
+			initial := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+"/steal-refresh-token", status)
+			}))
+			defer initial.Close()
+			isolateAuthEnv(t)
+
+			old := Auth{
+				AccessToken: "old-access-synthetic", RefreshToken: "old-refresh-synthetic",
+				ExpiresAt: time.Now().Add(time.Hour).UnixMilli(), Domain: "cn.example.test", UID: "uid-refresh",
+			}
+			cachePtr := new(Auth)
+			*cachePtr = old
+			cacheDir := t.TempDir()
+			cachePath := authCacheFileIn(cacheDir)
+			writeAuthFile(t, cachePath, old, time.Time{})
+			beforeBytes, err := os.ReadFile(cachePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			callerClient := &http.Client{Timeout: 2 * time.Second}
+			store := &AuthStore{baseURL: initial.URL, client: callerClient, cacheDir: cacheDir, cache: cachePtr}
+			next, refreshErr := store.Refresh(context.Background())
+			if refreshErr == nil {
+				t.Fatal("a cross-origin redirect must be rejected")
+			}
+			if next != nil {
+				t.Fatal("a rejected cross-origin redirect must not return a new credential")
+			}
+			if targetCalls.Load() != 0 {
+				t.Fatal("the cross-origin redirect target received a request")
+			}
+			if callerClient.CheckRedirect != nil {
+				t.Fatal("Refresh must not mutate the caller's http.Client redirect policy")
+			}
+			if store.cache != cachePtr || *store.cache != old {
+				t.Fatal("a rejected redirect must not update in-memory credentials")
+			}
+			afterBytes, readErr := os.ReadFile(cachePath)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if !reflect.DeepEqual(beforeBytes, afterBytes) {
+				t.Fatal("a rejected redirect must not rewrite the cache")
+			}
+			if strings.Contains(refreshErr.Error(), "old-refresh-synthetic") || strings.Contains(refreshErr.Error(), "old-access-synthetic") {
+				t.Fatal("redirect rejection error leaked token material")
+			}
+		})
+	}
+}
+
+func TestRefreshSameOriginRedirectIsAllowedAndCallerClientUnchanged(t *testing.T) {
+	isolateAuthEnv(t)
+	var redirected atomic.Int32
+	var redirectProblems atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/plugin/auth/token/refresh" {
+			http.Redirect(w, r, "/redirected-refresh", http.StatusTemporaryRedirect)
+			return
+		}
+		if r.URL.Path == "/redirected-refresh" {
+			redirected.Add(1)
+			if r.Method != http.MethodPost || r.Header.Get("X-Refresh-Token") != "old-refresh-synthetic" ||
+				r.Header.Get("X-Auth-Refresh-Source") != "workbuddy" {
+				redirectProblems.Add(1)
+			}
+			_, _ = io.WriteString(w, `{"data":{"accessToken":"redirected-access-synthetic","expiresIn":3600}}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	var originalRedirectCalls atomic.Int32
+	originalCheckRedirect := func(req *http.Request, via []*http.Request) error {
+		originalRedirectCalls.Add(1)
+		return nil
+	}
+	callerClient := &http.Client{Timeout: 2 * time.Second, CheckRedirect: originalCheckRedirect}
+	store := &AuthStore{
+		baseURL: srv.URL, client: callerClient,
+		cache: &Auth{
+			AccessToken: "old-access-synthetic", RefreshToken: "old-refresh-synthetic",
+			ExpiresAt: time.Now().Add(time.Hour).UnixMilli(), Domain: "cn.example.test",
+		},
+	}
+	next, err := store.Refresh(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.AccessToken != "redirected-access-synthetic" {
+		t.Fatal("same-origin redirect should be followed and return the redirected response")
+	}
+	if redirected.Load() != 1 {
+		t.Fatalf("same-origin redirected request count = %d, want 1", redirected.Load())
+	}
+	if redirectProblems.Load() != 0 {
+		t.Fatal("same-origin redirect did not preserve the refresh method/headers")
+	}
+	if originalRedirectCalls.Load() != 1 {
+		t.Fatalf("caller CheckRedirect should still be invoked for same-origin redirects, got %d calls", originalRedirectCalls.Load())
+	}
+	if reflect.ValueOf(callerClient.CheckRedirect).Pointer() != reflect.ValueOf(originalCheckRedirect).Pointer() {
+		t.Fatal("Refresh must not replace the caller's CheckRedirect function")
+	}
+	if callerClient.Timeout != 2*time.Second {
+		t.Fatal("Refresh must not mutate the caller's client timeout")
+	}
+}
+
+func TestAutoDetectionActiveFileAnywhereBeatsNewerHistory(t *testing.T) {
+	env := isolateAuthEnv(t)
+	dirs := autoAuthDirs(t, env)
+	if len(dirs) < 2 {
+		t.Skip("requires at least two automatic auth directories on this platform")
+	}
+	now := time.Now()
+	active := filepath.Join(dirs[0], activeAuthFileName)
+	writeAuthFile(t, active, map[string]any{
+		"accessToken": "synthetic-active-old-account", "expiresAt": int64(1900000000000),
+	}, now.Add(-3*time.Hour))
+	history := filepath.Join(dirs[len(dirs)-1], "workbuddy-desktop.1700000002.333.cccc.info")
+	writeAuthFile(t, history, map[string]any{
+		"accessToken": "synthetic-newer-history-account", "expiresAt": int64(1900000000000),
+	}, now)
+
+	got, err := pickAuthFileWithOverride("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != active {
+		t.Fatal("history snapshots must only be used when no active credential file exists in any directory")
+	}
+}
+
+func TestLoadDetectsAtomicReplacementWithSameMtime(t *testing.T) {
+	env := isolateAuthEnv(t)
+	path := filepath.Join(env.Root, "atomic-auth.info")
+	mod := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+	writeAuthFile(t, path, map[string]any{
+		"accessToken": "synthetic-old-account-access", "refreshToken": "synthetic-old-account-refresh",
+		"expiresAt": time.Now().Add(10 * time.Hour).UnixMilli(), "domain": "cn.example.test", "uid": "uid-old-account",
+	}, mod)
+	store := &AuthStore{authFile: path}
+	got, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UID != "uid-old-account" {
+		t.Fatal("initial load should return the old account")
+	}
+
+	tmp := filepath.Join(env.Root, "atomic-replacement.info")
+	writeAuthFile(t, tmp, map[string]any{
+		"accessToken": "synthetic-new-account-access", "refreshToken": "synthetic-new-account-refresh",
+		"expiresAt": time.Now().Add(10 * time.Hour).UnixMilli(), "domain": "cn.example.test", "uid": "uid-new-account",
+	}, mod)
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(mod) {
+		t.Fatal("test setup: atomic replacement should preserve the same mtime")
+	}
+	if store.loadedAuthInfo == nil || os.SameFile(info, store.loadedAuthInfo) {
+		t.Fatal("test setup: atomic replacement should change the file identity")
+	}
+
+	got, err = store.Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UID != "uid-new-account" || got.AccessToken != "synthetic-new-account-access" {
+		t.Fatal("an atomic file replacement with the same mtime must invalidate the in-memory fast path")
+	}
+}
+
+func TestLoadRetriesWhenDesktopFileChangesDuringRead(t *testing.T) {
+	env := isolateAuthEnv(t)
+	path := filepath.Join(env.Root, "changing-mid-read.info")
+	oldMod := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+	writeAuthFile(t, path, map[string]any{
+		"accessToken": "synthetic-mid-read-old", "expiresAt": time.Now().Add(10 * time.Hour).UnixMilli(),
+		"domain": "cn.example.test", "uid": "uid-mid-read-old",
+	}, oldMod)
+	newMod := oldMod.Add(time.Minute)
+	newBytes, err := json.Marshal(map[string]any{
+		"accessToken": "synthetic-mid-read-new", "expiresAt": time.Now().Add(10 * time.Hour).UnixMilli(),
+		"domain": "cn.example.test", "uid": "uid-mid-read-new",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oldHook := authFileReadHook
+	var hookOnce sync.Once
+	var hookErr error
+	authFileReadHook = func(f *os.File) {
+		hookOnce.Do(func() {
+			if err := os.WriteFile(f.Name(), newBytes, 0600); err != nil {
+				hookErr = err
+				return
+			}
+			if err := os.Chtimes(f.Name(), newMod, newMod); err != nil {
+				hookErr = err
+			}
+		})
+	}
+	defer func() { authFileReadHook = oldHook }()
+
+	store := &AuthStore{authFile: path}
+	got, err := store.Load(context.Background())
+	if hookErr != nil {
+		t.Fatal(hookErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UID != "uid-mid-read-new" || got.AccessToken != "synthetic-mid-read-new" {
+		t.Fatal("Load should safely retry when the credential file changes during the read")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.loadedAuthInfo == nil || !os.SameFile(info, store.loadedAuthInfo) || !info.ModTime().Equal(store.loadedAuthInfo.ModTime()) {
+		t.Fatal("Load must record the metadata of the file snapshot it actually read")
+	}
+}
+
+func TestLoadFailsWhenDesktopFileKeepsChanging(t *testing.T) {
+	env := isolateAuthEnv(t)
+	path := filepath.Join(env.Root, "always-changing.info")
+	writeAuthFile(t, path, map[string]any{
+		"accessToken": "synthetic-always-changing", "expiresAt": time.Now().Add(10 * time.Hour).UnixMilli(),
+	}, time.Now().Add(-time.Hour))
+	oldHook := authFileReadHook
+	var attempts atomic.Int32
+	authFileReadHook = func(f *os.File) {
+		n := attempts.Add(1)
+		content := fmt.Sprintf(`{"accessToken":"synthetic-changing-%d","expiresAt":1900000000000}`, n)
+		_ = os.WriteFile(f.Name(), []byte(content), 0600)
+		mod := time.Now().Add(time.Duration(n) * time.Minute)
+		_ = os.Chtimes(f.Name(), mod, mod)
+	}
+	defer func() { authFileReadHook = oldHook }()
+
+	store := &AuthStore{authFile: path}
+	if _, err := store.Load(context.Background()); err == nil {
+		t.Fatal("Load should return an error when the credential file never stabilizes")
+	}
+	if attempts.Load() < 2 {
+		t.Fatal("Load should retry a changing credential file before returning an error")
 	}
 }

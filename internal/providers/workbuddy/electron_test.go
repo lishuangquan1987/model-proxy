@@ -260,6 +260,105 @@ func TestAtRestKeyConcurrentSingleflight(t *testing.T) {
 	}
 }
 
+func TestAtRestKeyCanceledContextDoesNotStartOrJoinFlight(t *testing.T) {
+	t.Run("already canceled context does not start a runner", func(t *testing.T) {
+		started := make(chan struct{})
+		var calls atomic.Int32
+		locator := &ElectronLocator{
+			locate: func(context.Context) (string, error) { return "synthetic-electron", nil },
+			run: func(context.Context, string) ([]byte, error) {
+				if calls.Add(1) == 1 {
+					close(started)
+				}
+				return []byte(`{"version":1,"atRestSecretKey":"` + syntheticAtRestSecret + `"}`), nil
+			},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := locator.AtRestKey(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled AtRestKey should return context.Canceled, got %v", err)
+		}
+		select {
+		case <-started:
+			t.Fatal("AtRestKey started the Electron runner despite a canceled context")
+		case <-time.After(100 * time.Millisecond):
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("canceled AtRestKey invoked the runner %d times", calls.Load())
+		}
+
+		// 取消的调用不能污染 flight；后续有效调用应正常启动并缓存成功结果。
+		key, err := locator.AtRestKey(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(key) == 0 || calls.Load() != 1 {
+			t.Fatal("a valid AtRestKey call after cancellation should start the runner once")
+		}
+		canceledAgain, cancelAgain := context.WithCancel(context.Background())
+		cancelAgain()
+		cached, err := locator.AtRestKey(canceledAgain)
+		if err != nil || !bytes.Equal(cached, key) || calls.Load() != 1 {
+			t.Fatal("a successfully cached key should still be returned without starting another runner")
+		}
+	})
+
+	t.Run("already canceled context does not join an in-flight lookup", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseLookup := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(releaseLookup)
+		var calls atomic.Int32
+		payload, err := json.Marshal(map[string]any{"version": 1, "atRestSecretKey": syntheticAtRestSecret})
+		if err != nil {
+			t.Fatal(err)
+		}
+		locator := &ElectronLocator{
+			locate: func(context.Context) (string, error) { return "synthetic-electron", nil },
+			run: func(context.Context, string) ([]byte, error) {
+				if calls.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				return payload, nil
+			},
+		}
+		type result struct {
+			key []byte
+			err error
+		}
+		firstCh := make(chan result, 1)
+		go func() {
+			key, err := locator.AtRestKey(context.Background())
+			firstCh <- result{key: key, err: err}
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first AtRestKey lookup did not start")
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := locator.AtRestKey(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled AtRestKey should return context.Canceled, got %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("canceled AtRestKey should not join or start another runner, got %d runs", calls.Load())
+		}
+		releaseLookup()
+		select {
+		case res := <-firstCh:
+			if res.err != nil || len(res.key) == 0 {
+				t.Fatalf("first AtRestKey lookup failed: %v", res.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("first AtRestKey lookup did not complete")
+		}
+	})
+}
+
 func TestAtRestKeyTimeoutAndRetryAfterError(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
 		locator := &ElectronLocator{
