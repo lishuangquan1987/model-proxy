@@ -2,7 +2,7 @@
 
 把本机已登录应用的模型，暴露成 **OpenAI / Anthropic 兼容**接口，供其他 Agent 使用。
 
-> 当前处于**设计阶段**：仓库里只有设计文档，还没有实现代码。
+> 当前处于**实现阶段**：M1+M2 数据面（OpenAI/Anthropic 协议、WorkBuddy provider、Gin 服务与消耗统计）和软件更新基础设施（签名更新源、更新 API、发布流水线）已实现；M3 桌面 UI 仍在计划中。
 
 ## 它解决什么问题
 
@@ -10,7 +10,7 @@
 
 1. **读取本机登录态**：直接复用本机客户端的登录凭据，不需要另外申请 API Key；
 2. **协议兼容**：对 Agent 同时提供 OpenAI 与 Anthropic 两种协议；
-3. **可视化管理**：用 Go + Gin + MyGo（`mygo-antdesign v2.0.0`）做一个桌面客户端，布局参考 JetBrains Toolbox App；每个 provider 可单独启用/禁用，点开就能看到状态、模型、接入方式和日志；
+3. **可视化管理**：用 Go + Gin + MyGo（`mygo-antdesign v2.0.0-rc.2`）做一个桌面客户端，布局参考 JetBrains Toolbox App；每个 provider 可单独启用/禁用，点开就能看到状态、模型、接入方式和日志；
 4. **本地发现**：自动探测本机已安装的模型来源（WorkBuddy、coder、codex 等），按状态展示并按需启用；
 5. **消耗统计**：按请求内容和实际输出本地统计输入/输出 token（不读取上游 usage，但对客户端按本地口径合成标准 `usage` 字段），支持按日、provider、模型、协议汇总。
 
@@ -20,7 +20,7 @@
 
 | 主题 | 决策 |
 | --- | --- |
-| 技术栈 | Go 1.27.3；Gin（内嵌 HTTP 服务）；MyGo `v1.0.0-beta.13` + `mygo-antdesign/v2@v2.0.0`（原生桌面 UI）；纯 Go、无 cgo、核心单二进制 |
+| 技术栈 | Go 1.27.3；Gin（内嵌 HTTP 服务）；MyGo `v1.0.0-beta.13` + `mygo-antdesign/v2@v2.0.0-rc.2`（原生桌面 UI；原 `v2.0.0` 模块 zip 因全角文件名不可下载，见设计文档 issue #16）；纯 Go、无 cgo、核心单二进制 |
 | 部署形态 | 一个桌面进程 = 桌面窗口 + 内嵌 Gin 服务，MyGo 窗口启动时同时监听 `127.0.0.1:5678`；`mygo build` 产出各平台安装包 |
 | 传输协议 | **只用 HTTP**，不做 HTTPS / 证书 |
 | 路由策略 | **单端口 + 路径前缀**：`/{provider}/v1/...`；保留“单个 provider 独占端口”的可选逃生口 |

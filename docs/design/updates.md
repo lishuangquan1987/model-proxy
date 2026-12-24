@@ -28,7 +28,7 @@ mygo.json 身份字段已定稿（A31）：`name: "Model Proxy"`、`slug: "model
 }
 ```
 
-- 首版更新源使用 GitHub Releases + `v<version>` tag（同仓库暂不发 CLI Release，不使用 `tagPrefix`）；国内镜像作为 M4+ 可选项，通过切换 `updates.url` 实现。
+- 首版更新源使用 GitHub Releases + `v<version>` tag（同仓库暂不发 CLI Release，不使用 `tagPrefix`）；M4 采用 `mygo.Updater.SetSource` 镜像竞速（复用 TOL 实践），同步启用签名与发布流水线。
 - `mygo keygen` 由项目负责人在本机执行，公钥写入 `mygo.json`，私钥托管于个人密码管理器与 GitHub Actions Secrets `MYGO_UPDATER_PRIVATE_KEY`；私钥丢失即永久断更。
 - `CHANGELOG.md` 在首次发布前创建并维护 `## <version>` 章节；CI 校验 tag 去前缀后与 `mygo.json.version` 一致。
 - 首版跳过 macOS 公证 / Windows 安装包代码签名，安装时需说明系统安全提示；M1–M3 关闭自动更新，M4 启用更新签名。
@@ -134,3 +134,16 @@ go tool mygo build -upload -version "$GITHUB_REF_NAME"
 ```
 
 也可以在 CI 里增加一步，校验 tag 去掉前缀后与配置的 `version` 一致，不一致就让流水线失败。
+
+## 9. TOL 实践落地（镜像更新源）
+
+本项目沿用已实测的 TOL 自动更新方案：
+
+- `internal/updates.Source` 实现 `mygo.UpdateSource`：清单并发 GET 全部镜像，首个 <1MiB、可解析 JSON 且 `version`/`url` 非空的响应获胜；归档/增量按 256 KiB 采样吞吐排名（首个成功后最多再等 2s），`wrapURL(base, raw) = base + raw` 与 ghx 镜像协议一致；`requestStream` 单独限制响应头超时 20s，`stalledBody` 空闲 30s 取消当前请求，`mirrorReader` 按 `Range: bytes=<offset>-` 续传（忽略 Range 返回 200 时丢弃已读前缀），按清单 `size` 识别提前 EOF。另保留 TOL 对门户 HTML、截断响应、`Content-Range` 校验与上下文取消的处理。
+- 镜像列表与 TOL `ghx.Mirrors()` 同源 16 个前缀，维护时同步复测；`url` 仅允许 `https://github.com/` 下 `.tar.gz`/`.delta`，信任来自 MyGo 的 Ed25519 签名验证。错误使用包内英文 error，由 updater 窗口的 `ErrorDetail` 直接展示。
+- `mygo.Updater.SetSource` 必须在 `mygo.App.Run()` 之前调用；`go run`/`go test` 开发构建 `Updater.Enabled()==false` 是预期行为。`cmd/model-proxy/updater_desktop.go` 的 `setupUpdater()` 当前只是可编译接入点（M1–M2 纯 headless `main.go` 不调用、不引入 `mygo.App.Run()`），M3 接入窗口时在 `App.Run` 前调用。
+- macOS 更新目标固定 `darwin-universal`；MVP 打包矩阵 `windows/amd64, darwin/universal, linux/amd64`。发布流水线各平台用 `mygo build`（不传 `-upload`）生成签名清单与归档，`gh release upload` 上传，`checksums` 作业生成唯一 `SHA256SUMS`。
+- 发布流水线（`.github/workflows/release.yml`）以 `release: published` 或 `workflow_dispatch` 触发：`meta` 校验 tag 与 Release 并算出 `version`；`build` 在 ubuntu-latest 交叉构建 linux/amd64、windows/amd64（apt `nsis`）并在 macos-latest 构建 darwin/universal；每个构建作业先上传安装包/归档/脚本，再单独上传 `update-*.json`（`gh release upload` 单条命令内部并发上传，不能靠 glob 参数顺序保证清单最后到达）。`checksums` 仅在 `build` 成功时按版本限定 pattern 下载本次产物（deb/rpm 按 mygo 的 `debVersion`/`rpmVersion` 规则改写预发布版本；`update-*.json` 自带签名、不进入校验和；首次发布无 delta 也能成功），排序后生成唯一 `SHA256SUMS`。与 TOL 的 `always()` best-effort 不同，build 失败时不发布不完整校验和；同一 tag 重跑且部分失败时可能残留上一轮 `SHA256SUMS`，重跑前不要将残缺 Release 当完整发布，修复后 `workflow_dispatch` 重跑并以 `--clobber` 覆盖。
+- 版本以 Release tag 去掉 `v` 为准（tag 白名单形如 `^v[0-9][0-9A-Za-z._+-]*$`，无 `v` 前缀的 tag 会让 `updates.github` 默认地址指向不存在的 `v<version>`，因此拒绝），CI 用 `-version "$VERSION"` 覆盖 `mygo.json.version`；`CHANGELOG.md` 的 `## <version>` 章节由 `mygo build` 作为 Release notes 读取，每次发布（含预发布）都要先补对应章节。`--version` 与 `/healthz` 使用 `server.Version`（`var`），构建作业经 `MYGO_LDFLAGS="-X .../internal/server.Version=$VERSION"` 注入；`/api/updates` 优先读 `mygo.App.Version()`（由 `-version` 注入），开发构建回退 `server.Version`。
+- 应用内入口：`internal/server` 的 `GET /api/updates`（当前版本/可用版本/自动检查开关）与 `POST /api/updates/check`（启用时触发检查）；`Enabled()==false`（开发构建）或 updater 插件尚未注册（M3 接线前）时只返回 `currentVersion` 与 `autoCheck:false`、省略 `availableVersion`，不调用 `updater.*`（未注册时其 `used()` 会 panic）。`setupUpdater()` 成功 `mygo.Use(updater...)` 后调用 `server.MarkUpdaterPluginRegistered()`，端点才读取/触发更新状态。`internal/ui` 的 `UpdatesCard()` 与 `checkForUpdates()` 是可编译接入点，M3 设置页构建处调用 `UpdatesCard()`。`internal/ui` 依赖锁定 `mygo-antdesign/v2@v2.0.0-rc.2`：原定 `v2.0.0` 的模块 zip 因 `samples/testdata` 全角文件名（含 `、`）被 Go 拒绝、goproxy 与本地均无法下载（上游 issue #16），`v2.0.0-rc.2` 是上游修复后的已发布 tag，`go.mod` 同样要求 `mygo v1.0.0-beta.13`，2026-12-25 经用户确认改锁。
+- 前置与验证边界：仓库 Secret `MYGO_UPDATER_PRIVATE_KEY` 已配置（值为本机 `mygo-update.key`，不写入仓库/文档）；本地 `mygo build` 验签可生成含 `version`/`url`/`signature`/`signature2` 的 `update-windows-amd64.json`。真实 Actions 运行、三平台附件齐全性、`SHA256SUMS` 与附件一致、应用端 Check 读到清单需在首个正式 Release 后人工核对；预发布 tag（如 `v0.2.0-rc.1`）发布时必须把 GitHub Release 标为 pre-release，否则默认 `releases/latest` 清单会指向它。真实安装版「下载 → 验签 → 替换 → 重启」端到端验证属 M4，需在首个正式 Release 与安装包上执行，尚未在本轮完成。

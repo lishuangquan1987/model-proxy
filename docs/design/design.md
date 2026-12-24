@@ -53,6 +53,7 @@
 - 桌面 UI 通过 HTTP 调用 `127.0.0.1:5678/api/*`（后台 goroutine 异步请求 + `win.Update` 回写，MyGo 主线程绝不同步发 HTTP）；`/api/*` 是桌面 UI 与外部调用共用的唯一控制面，管理服务同进程直连 gateway/service（见 A4）。
 - 单实例锁基于 MyGo `RequestSingleInstanceLock` / `OnSecondInstance` 聚焦已有窗口（A23）；5678 被非本应用占用时报错退出并提示，不自动顺延端口。
 - 关窗行为（A5）：MVP 采用「关窗隐藏到托盘、Gin 继续服务」，托盘展示网关状态并提供「打开窗口」与「退出」菜单；开机自启灰显「M4 支持」，退出走统一优雅关闭序列。
+- **更新能力落地（2026-12-25）**：`mygo.json`（身份/公钥/仓库）、`CHANGELOG.md`、`internal/updates.Source`（镜像竞速更新源）、`cmd/model-proxy/updater_desktop.go` 的 `setupUpdater()`（M3 接入窗口时在 `mygo.App.Run()` 之前调用；当前 headless 入口不调用）、`GET /api/updates` 与 `POST /api/updates/check`、`internal/ui` 的 `UpdatesCard()/checkForUpdates()` 可编译接入点及 `.github/workflows/release.yml` 已落地；仓库 Secret `MYGO_UPDATER_PRIVATE_KEY` 已配置到 Actions（私钥不写入仓库/文档）。M1–M3 开发构建 `Updater.Enabled()==false` 属预期；M4 需用安装版完成「下载 → 验签 → 替换 → 重启」端到端验证（见 [软件更新](updates.md) §9）。
 
 ## 3. 端口与路由
 
@@ -279,6 +280,8 @@ docs/design/                  本目录
 | M5 扩展验证 | 新增 `coder` provider，验证「只加实现」 | `httptest` 模拟 coder 上游 + 真实发现路径验证；不改协议层/路由/UI 代码 |
 
 后续再加：多账号轮换与额度冷却、签到、Responses API、embeddings、外部网络访问控制。
+
+**更新落地与验收边界（2026-12-25）**：更新计划的任务 1–7 已落地代码（`mygo.json`/`CHANGELOG.md`、镜像更新源、`setupUpdater()` 接入点、`/api/updates*`、更新卡片、发布流水线与 `MYGO_UPDATER_PRIVATE_KEY` Secret）；本地已用 `mygo build` 验证生成含 `signature`/`signature2` 的签名清单与 `SHA256SUMS`，并验证 `MYGO_LDFLAGS` 注入的发布版本号。M4 仍需用真实安装包完成「下载 → 验签 → 替换 → 重启」端到端升级，并在 M3 设置页构建处调用 `UpdatesCard()`、在 `mygo.App.Run()` 之前调用 `setupUpdater()`；开发构建 `Updater.Enabled()==false` 属预期。
 
 ## 12. 风险与边界
 
