@@ -1909,3 +1909,61 @@ func TestConfigPutAppliesUsageRetention(t *testing.T) {
 		t.Fatalf("retention after PUT 0 = %d, want normalized 90", got)
 	}
 }
+
+// PUT /api/config 的 ui 块逐字段合并：设置页只改主题时不能把 autoCheckUpdates 重置；
+// 非法主题返回 400 且内存与磁盘都不变。
+func TestConfigPutUIPartialMergeAndValidation(t *testing.T) {
+	env := newTestEnv(t)
+	if got := env.cfg.Get().UI; got != (gateway.UIConfig{Theme: "system", AutoCheckUpdates: true}) {
+		t.Fatalf("default ui = %+v", got)
+	}
+
+	w := serve(env.router, http.MethodPut, "/api/config", `{"ui":{"theme":"dark"}}`, "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("theme patch: status = %d body = %s", w.Code, w.Body.String())
+	}
+	var view struct {
+		UI gateway.UIConfig `json:"ui"`
+	}
+	decodeJSON(t, w, &view)
+	if view.UI != (gateway.UIConfig{Theme: "dark", AutoCheckUpdates: true}) {
+		t.Fatalf("ui after theme patch = %+v", view.UI)
+	}
+
+	w = serve(env.router, http.MethodPut, "/api/config", `{"ui":{"autoCheckUpdates":false}}`, "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("autoCheck patch: status = %d body = %s", w.Code, w.Body.String())
+	}
+	view.UI = gateway.UIConfig{}
+	decodeJSON(t, w, &view)
+	if view.UI != (gateway.UIConfig{Theme: "dark", AutoCheckUpdates: false}) {
+		t.Fatalf("ui after autoCheck patch = %+v", view.UI)
+	}
+	if onDisk := readConfigFile(t, env.dir); onDisk.UI != (gateway.UIConfig{Theme: "dark", AutoCheckUpdates: false}) {
+		t.Fatalf("persisted ui = %+v", onDisk.UI)
+	}
+
+	for _, body := range []string{
+		`{"ui":{"theme":"neon"}}`,
+		`{"ui":{"theme":""}}`,
+		`{"ui":{"theme":"DARK"}}`,
+		`{"ui":{"autoCheckUpdates":"yes"}}`,
+	} {
+		w = serve(env.router, http.MethodPut, "/api/config", body, "", nil)
+		assertAPIError(t, w, http.StatusBadRequest, "invalid_request")
+	}
+	if got := env.cfg.Get().UI; got != (gateway.UIConfig{Theme: "dark", AutoCheckUpdates: false}) {
+		t.Fatalf("ui changed by rejected request = %+v", got)
+	}
+	if onDisk := readConfigFile(t, env.dir); onDisk.UI != (gateway.UIConfig{Theme: "dark", AutoCheckUpdates: false}) {
+		t.Fatalf("persisted ui changed by rejected request = %+v", onDisk.UI)
+	}
+
+	w = serve(env.router, http.MethodPut, "/api/config", `{"ui":{"theme":"system","autoCheckUpdates":true}}`, "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("restore ui: status = %d body = %s", w.Code, w.Body.String())
+	}
+	if got := env.cfg.Get().UI; got != (gateway.UIConfig{Theme: "system", AutoCheckUpdates: true}) {
+		t.Fatalf("ui after restore = %+v", got)
+	}
+}

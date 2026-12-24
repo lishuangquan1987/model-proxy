@@ -151,6 +151,12 @@ type usagePatch struct {
 	DebugDetails  *bool `json:"debugDetails"`
 }
 
+// uiPatch 用指针区分「未提供」与显式值，允许设置页只保存改动过的界面字段。
+type uiPatch struct {
+	Theme            *string `json:"theme"`
+	AutoCheckUpdates *bool   `json:"autoCheckUpdates"`
+}
+
 func configPutHandler(cfg *gateway.ConfigStore, store *usage.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		body, err := io.ReadAll(c.Request.Body)
@@ -177,6 +183,7 @@ func configPutHandler(cfg *gateway.ConfigStore, store *usage.Store) gin.HandlerF
 		var patch struct {
 			Server *serverPatch `json:"server"`
 			Usage  *usagePatch  `json:"usage"`
+			UI     *uiPatch     `json:"ui"`
 		}
 		if err := json.Unmarshal(trimmed, &patch); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
@@ -217,6 +224,19 @@ func configPutHandler(cfg *gateway.ConfigStore, store *usage.Store) gin.HandlerF
 				}
 				if patch.Usage.DebugDetails != nil {
 					next.Usage.DebugDetails = *patch.Usage.DebugDetails
+				}
+			}
+			if patch.UI != nil {
+				if patch.UI.Theme != nil {
+					switch *patch.UI.Theme {
+					case "system", "light", "dark":
+						next.UI.Theme = *patch.UI.Theme
+					default:
+						return &core.Error{Code: core.CodeInvalidRequest, Message: "ui.theme must be system, light, or dark"}
+					}
+				}
+				if patch.UI.AutoCheckUpdates != nil {
+					next.UI.AutoCheckUpdates = *patch.UI.AutoCheckUpdates
 				}
 			}
 			// 统一按最终值校验：无论本次请求改了哪些字段，都不允许落盘「非回环且无 apiKey」的配置。
