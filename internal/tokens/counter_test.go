@@ -46,13 +46,14 @@ func TestCountInputExactFormula(t *testing.T) {
 func TestCountOutputSeparateRounding(t *testing.T) {
 	idx0 := 0
 	events := []core.StreamEvent{
-		{Kind: core.EventReasoningDelta, Text: "abcd"},                                  // ceil(4/4)=1
-		{Kind: core.EventTextDelta, Text: "abcd"},                                       // ceil(4/4)=1
+		{Kind: core.EventReasoningDelta, Text: "abc"},                                   // ceil(3/4)=1
+		{Kind: core.EventTextDelta, Text: "abcde"},                                      // ceil(5/4)=2
 		{Kind: core.EventToolCallStart, Index: &idx0, ToolName: "go", ToolCallID: "c1"}, // ceil(2/4)=1
 		{Kind: core.EventToolCallDelta, Index: &idx0, ArgsDelta: `{"a":1}`},             // ceil(7/4)=2
 	}
-	if got := CountOutput(events); got != 5 {
-		t.Fatalf("CountOutput: got %d, want 5", got)
+	// reasoning 与 text 分字段取整为 1+2；合并 8 个字符只会计为 2。
+	if got := CountOutput(events); got != 6 {
+		t.Fatalf("CountOutput: got %d, want 6", got)
 	}
 }
 
@@ -112,24 +113,26 @@ func TestCountOutputAccumulatesAcrossDeltas(t *testing.T) {
 	events := []core.StreamEvent{
 		{Kind: core.EventStart},
 		{Kind: core.EventReasoningDelta, Text: "a"},
-		{Kind: core.EventReasoningDelta, Text: "b"},
+		{Kind: core.EventReasoningDelta, Text: "bcde"},
 		{Kind: core.EventSignatureDelta, Text: "zzzz"}, // 不计
-		{Kind: core.EventTextDelta, Text: "c"},
-		{Kind: core.EventTextDelta, Text: "d"},
-		{Kind: core.EventTextDelta, Text: "e"},
-		{Kind: core.EventToolCallStart, ToolCallID: "c1", ToolName: "a"},
-		{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: "b"},
-		{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: "c"},
+		{Kind: core.EventTextDelta, Text: "f"},
+		{Kind: core.EventTextDelta, Text: "ghij"},
+		{Kind: core.EventToolCallStart, ToolCallID: "c1", ToolName: "go"},
+		{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: "k"},
+		{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: "lmno"},
 		{Kind: core.EventFinish},
 	}
-	// ceil(2/4) + ceil(3/4) + ceil(1/4) + ceil(2/4) = 4
-	if got := CountOutput(events); got != 4 {
-		t.Fatalf("CountOutput: got %d, want 4", got)
+	// reasoning、text、args 各累计 5 个非 CJK 字符→2；只保留末个 delta 时各为 1。
+	// 2 + 2 + ceil(2/4) + 2 = 7
+	if got := CountOutput(events); got != 7 {
+		t.Fatalf("CountOutput: got %d, want 7", got)
 	}
 }
 
 func TestCountOutputParallelToolCalls(t *testing.T) {
 	idx0, idx1 := 0, 1
+	// 每个调用的参数累计 5 个非 CJK 字符→2，名称各 1，总计 6；
+	// 若覆盖为末个 delta，则参数各为 1，总计只有 4。
 	tests := []struct {
 		name   string
 		events []core.StreamEvent
@@ -141,11 +144,11 @@ func TestCountOutputParallelToolCalls(t *testing.T) {
 				{Kind: core.EventToolCallStart, Index: &idx0, ToolCallID: "c1", ToolName: "a"},
 				{Kind: core.EventToolCallStart, Index: &idx1, ToolCallID: "c2", ToolName: "b"},
 				{Kind: core.EventToolCallDelta, Index: &idx0, ArgsDelta: "a"},
-				{Kind: core.EventToolCallDelta, Index: &idx1, ArgsDelta: "c"},
-				{Kind: core.EventToolCallDelta, Index: &idx0, ArgsDelta: "b"},
-				{Kind: core.EventToolCallDelta, Index: &idx1, ArgsDelta: "d"},
+				{Kind: core.EventToolCallDelta, Index: &idx1, ArgsDelta: "x"},
+				{Kind: core.EventToolCallDelta, Index: &idx0, ArgsDelta: "bcde"},
+				{Kind: core.EventToolCallDelta, Index: &idx1, ArgsDelta: "yz12"},
 			},
-			want: 4,
+			want: 6,
 		},
 		{
 			name: "deltas keyed by call ID without index",
@@ -153,11 +156,11 @@ func TestCountOutputParallelToolCalls(t *testing.T) {
 				{Kind: core.EventToolCallStart, Index: &idx0, ToolCallID: "c1", ToolName: "a"},
 				{Kind: core.EventToolCallStart, Index: &idx1, ToolCallID: "c2", ToolName: "b"},
 				{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: "a"},
-				{Kind: core.EventToolCallDelta, ToolCallID: "c2", ArgsDelta: "c"},
-				{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: "b"},
-				{Kind: core.EventToolCallDelta, ToolCallID: "c2", ArgsDelta: "d"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c2", ArgsDelta: "x"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: "bcde"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c2", ArgsDelta: "yz12"},
 			},
-			want: 4,
+			want: 6,
 		},
 		{
 			name: "parallel calls without index",
@@ -165,21 +168,23 @@ func TestCountOutputParallelToolCalls(t *testing.T) {
 				{Kind: core.EventToolCallStart, ToolCallID: "c1", ToolName: "a"},
 				{Kind: core.EventToolCallStart, ToolCallID: "c2", ToolName: "b"},
 				{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: "a"},
-				{Kind: core.EventToolCallDelta, ToolCallID: "c2", ArgsDelta: "c"},
-				{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: "b"},
-				{Kind: core.EventToolCallDelta, ToolCallID: "c2", ArgsDelta: "d"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c2", ArgsDelta: "x"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: "bcde"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c2", ArgsDelta: "yz12"},
 			},
-			want: 4,
+			want: 6,
 		},
 		{
 			name: "deltas without index or call ID continue latest call",
 			events: []core.StreamEvent{
 				{Kind: core.EventToolCallStart, ToolCallID: "c1", ToolName: "a"},
-				{Kind: core.EventToolCallDelta, ArgsDelta: "ab"},
+				{Kind: core.EventToolCallDelta, ArgsDelta: "a"},
+				{Kind: core.EventToolCallDelta, ArgsDelta: "bcde"},
 				{Kind: core.EventToolCallStart, ToolCallID: "c2", ToolName: "b"},
-				{Kind: core.EventToolCallDelta, ArgsDelta: "cd"},
+				{Kind: core.EventToolCallDelta, ArgsDelta: "x"},
+				{Kind: core.EventToolCallDelta, ArgsDelta: "yz12"},
 			},
-			want: 4,
+			want: 6,
 		},
 	}
 	for _, tt := range tests {
