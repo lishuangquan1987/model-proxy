@@ -153,6 +153,30 @@ func (p *Provider) statusSnapshot() (authFile, electronBin, lastErr string) {
 	return authFile, electronBin, lastErr
 }
 
+func (p *Provider) observedPaths(authFile, electronBin string) (string, string) {
+	if p.auth != nil {
+		if path := p.auth.loadedSourcePath(); path != "" {
+			authFile = path
+		}
+	}
+	resolved := ""
+	if p.locator != nil {
+		resolved = p.locator.resolvedBinaryPath()
+	}
+	if resolved == "" && p.auth != nil {
+		p.auth.mu.Lock()
+		locator := p.auth.locator
+		p.auth.mu.Unlock()
+		if locator != nil {
+			resolved = locator.resolvedBinaryPath()
+		}
+	}
+	if resolved != "" {
+		electronBin = resolved
+	}
+	return authFile, electronBin
+}
+
 func (p *Provider) setLastErr(message string) {
 	cleaned := truncateSummaryBytes(strings.TrimSpace(sanitizeSummary(message)), maxErrorSummaryByteCount)
 	p.mu.Lock()
@@ -181,6 +205,7 @@ func (p *Provider) logWarn(message string, err error) {
 // Status 只读进程内内存态：不读盘、不发网络、不启动 Electron。
 func (p *Provider) Status(ctx context.Context) core.Status {
 	authFile, electronBin, lastErr := p.statusSnapshot()
+	authFile, electronBin = p.observedPaths(authFile, electronBin)
 	lastErr = truncateSummaryBytes(strings.TrimSpace(sanitizeSummary(lastErr)), maxErrorSummaryByteCount)
 	details := []core.Detail{
 		{Label: "凭据文件", Value: authFile},
@@ -340,6 +365,7 @@ func (p *Provider) Refresh(ctx context.Context) error {
 // Diagnose 只读展示内存中已缓存的诊断信息，不启动 Electron、不请求上游、不包含 token。
 func (p *Provider) Diagnose(ctx context.Context) []core.Detail {
 	authFile, electronBin, lastErr := p.statusSnapshot()
+	authFile, electronBin = p.observedPaths(authFile, electronBin)
 	out := []core.Detail{
 		{Label: "凭据文件", Value: authFile},
 		{Label: "Electron", Value: electronBin},

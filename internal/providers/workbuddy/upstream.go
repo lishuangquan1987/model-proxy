@@ -410,8 +410,23 @@ func (p *Provider) Chat(ctx context.Context, req core.ChatRequest, emit core.Eve
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 		return mapHTTPError(resp.StatusCode, b, resp.Header.Get("Retry-After"))
 	}
-	if err := wire.DecodeSSE(bufio.NewReader(resp.Body), emit); err != nil {
-		return upstreamError("WorkBuddy upstream SSE: ", err)
+	var emitErr error
+	decodeErr := wire.DecodeSSE(bufio.NewReader(resp.Body), func(e core.StreamEvent) error {
+		if emitErr != nil {
+			return emitErr
+		}
+		if err := emit(e); err != nil {
+			emitErr = err
+			return err
+		}
+		return nil
+	})
+	if emitErr != nil {
+		// EventSink 错误是下游/协议层原因，原样返回，不伪装成上游不可用。
+		return emitErr
+	}
+	if decodeErr != nil {
+		return upstreamError("WorkBuddy upstream SSE: ", decodeErr)
 	}
 	return nil
 }

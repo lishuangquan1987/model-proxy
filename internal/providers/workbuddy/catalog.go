@@ -46,13 +46,15 @@ type rawModel struct {
 
 // CatalogStore 负责 WorkBuddy /v3/config 的实时拉取与内存/磁盘缓存。
 type CatalogStore struct {
-	mu       sync.Mutex
-	client   *http.Client
-	baseURL  string
-	cacheDir string
-	mem      *core.Catalog
-	memAt    time.Time
-	now      func() time.Time // 测试可注入；nil 使用 time.Now
+	mu         sync.Mutex // 仅保护短内存快照与最近来源；不在持锁时读盘或等待网络
+	fetchMu    sync.Mutex // 串行化未命中时的磁盘检查与上游拉取
+	client     *http.Client
+	baseURL    string
+	cacheDir   string
+	mem        *core.Catalog
+	memAt      time.Time
+	lastSource core.Source
+	now        func() time.Time // 测试可注入；nil 使用 time.Now
 }
 
 func (c *CatalogStore) currentTime() time.Time {
@@ -213,10 +215,46 @@ func cloneCatalog(c core.Catalog) core.Catalog {
 func (c *CatalogStore) cachedSource() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.lastSource != "" {
+		return string(c.lastSource)
+	}
 	if c.mem == nil {
 		return ""
 	}
 	return string(c.mem.Source)
+}
+
+func (c *CatalogStore) freshMemory(now time.Time) (core.Catalog, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.mem != nil && len(c.mem.Models) > 0 && now.Sub(c.memAt) < catalogMemoryTTL {
+		c.lastSource = c.mem.Source
+		return cloneCatalog(*c.mem), true
+	}
+	return core.Catalog{}, false
+}
+
+func (c *CatalogStore) publishMemory(cat core.Catalog, now time.Time) {
+	c.mu.Lock()
+	c.mem = &cat
+	c.memAt = now
+	c.lastSource = cat.Source
+	c.mu.Unlock()
+}
+
+func (c *CatalogStore) returnStaleOrFallback(stale *core.Catalog, now time.Time) core.Catalog {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if stale != nil && len(stale.Models) > 0 {
+		cached := cloneCatalog(*stale)
+		cached.Source = core.SourceCache
+		c.mem = &cached
+		c.memAt = now
+		c.lastSource = core.SourceCache
+		return cloneCatalog(cached)
+	}
+	c.lastSource = core.SourceFallback
+	return fallbackCatalogAt(now)
 }
 
 func newerStaleCatalog(disk, mem *core.Catalog) *core.Catalog {
@@ -248,12 +286,20 @@ func (c *CatalogStore) get(ctx context.Context, a *Auth, appVersion, cliVersion 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	now := c.currentTime()
-	if !force && c.mem != nil && len(c.mem.Models) > 0 && now.Sub(c.memAt) < catalogMemoryTTL {
-		return cloneCatalog(*c.mem), nil
+	if !force {
+		if cat, ok := c.freshMemory(now); ok {
+			return cat, nil
+		}
+	}
+	c.fetchMu.Lock()
+	defer c.fetchMu.Unlock()
+	now = c.currentTime()
+	if !force {
+		// 等锁期间可能已有另一个调用发布了新缓存，避免重复拉取。
+		if cat, ok := c.freshMemory(now); ok {
+			return cat, nil
+		}
 	}
 
 	var diskCatalog *core.Catalog
@@ -265,8 +311,7 @@ func (c *CatalogStore) get(ctx context.Context, a *Auth, appVersion, cliVersion 
 					cat := core.Catalog{Models: models, Source: core.SourceCache, FetchedAt: st.ModTime().UTC()}
 					diskCatalog = &cat
 					if !force && now.Sub(cat.FetchedAt) < catalogDiskTTL {
-						c.mem = &cat
-						c.memAt = now
+						c.publishMemory(cat, now)
 						return cloneCatalog(cat), nil
 					}
 				}
@@ -274,14 +319,16 @@ func (c *CatalogStore) get(ctx context.Context, a *Auth, appVersion, cliVersion 
 		}
 	}
 
-	stale := newerStaleCatalog(diskCatalog, c.mem)
+	var memSnapshot *core.Catalog
+	c.mu.Lock()
+	if c.mem != nil && len(c.mem.Models) > 0 {
+		snapshot := cloneCatalog(*c.mem)
+		memSnapshot = &snapshot
+	}
+	c.mu.Unlock()
+	stale := newerStaleCatalog(diskCatalog, memSnapshot)
 	fallback := func() core.Catalog {
-		if stale != nil {
-			c.mem = stale
-			c.memAt = now
-			return cloneCatalog(*stale)
-		}
-		return fallbackCatalogAt(now)
+		return c.returnStaleOrFallback(stale, now)
 	}
 	if a == nil || a.AccessToken == "" {
 		return fallback(), nil
@@ -316,8 +363,7 @@ func (c *CatalogStore) get(ctx context.Context, a *Auth, appVersion, cliVersion 
 	}
 
 	cat := core.Catalog{Models: models, Source: core.SourceLive, FetchedAt: now}
-	c.mem = &cat
-	c.memAt = now
+	c.publishMemory(cat, now)
 	if c.cacheDir != "" {
 		// 目录是缓存不是凭据；写盘失败不能影响本次成功返回，也不能阻止内存缓存生效。
 		_ = writeCatalogCache(c.cacheDir, b)

@@ -483,6 +483,19 @@ func (s *AuthStore) setConfig(authFile, electronBin string) {
 	}
 }
 
+// loadedSourcePath 返回最近一次成功加载实际使用的凭据文件路径（仅路径，不含 token）。
+func (s *AuthStore) loadedSourcePath() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadedAuthPath != "" {
+		return s.loadedAuthPath
+	}
+	if s.cache != nil {
+		return s.cache.SourcePath
+	}
+	return ""
+}
+
 type authLoadSnapshot struct {
 	authFile       string
 	cacheDir       string

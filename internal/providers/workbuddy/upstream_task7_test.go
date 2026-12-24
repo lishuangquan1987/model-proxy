@@ -961,3 +961,169 @@ func TestTask7ChatNetworkContextAndDecoderErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestTask7ChatCancelDuringFlushedStreamStopsUpstream(t *testing.T) {
+	isolateAuthEnv(t)
+	var calls atomic.Int32
+	firstSent := make(chan struct{})
+	upstreamClosed := make(chan struct{})
+	release := make(chan struct{})
+	var firstOnce, closedOnce, releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("streaming response is not flushable")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"cancel-stream\",\"model\":\"hy3\",\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n"))
+		flusher.Flush()
+		firstOnce.Do(func() { close(firstSent) })
+		select {
+		case <-r.Context().Done():
+			closedOnce.Do(func() { close(upstreamClosed) })
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() {
+		releaseServer()
+		srv.Close()
+	})
+	p := wbTask7Provider(srv, wbTask7AuthStoreForServer(srv, wbTask7FreshAuth("cancel-stream-token", "")))
+	ctx, cancel := context.WithCancel(context.Background())
+	emitted := make(chan core.StreamEvent, 8)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- p.Chat(ctx, core.ChatRequest{Model: "hy3"}, func(e core.StreamEvent) error {
+			emitted <- e
+			return nil
+		})
+	}()
+	select {
+	case <-firstSent:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first streamed chunk was not sent")
+	}
+	firstTextSeen := false
+	for !firstTextSeen {
+		select {
+		case e := <-emitted:
+			firstTextSeen = e.Kind == core.EventTextDelta && e.Text == "first"
+		case <-time.After(2 * time.Second):
+			t.Fatal("Chat did not emit the first text delta before cancellation")
+		}
+	}
+	start := time.Now()
+	cancel()
+	var err error
+	select {
+	case err = <-errCh:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("Chat took %s to return after cancellation", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Chat did not return after context cancellation")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel err = %#v, want errors.Is(context.Canceled)", err)
+	}
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != core.CodeUpstreamUnavailable {
+		t.Fatalf("canceled stream err = %#v, want upstream_unavailable transport error", err)
+	}
+	select {
+	case <-upstreamClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream connection was not closed after cancellation")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls=%d, cancellation must not retry", calls.Load())
+	}
+}
+
+func TestTask7ChatEventSinkErrorStopsStreamAndPreservesCause(t *testing.T) {
+	isolateAuthEnv(t)
+	var calls atomic.Int32
+	firstSent := make(chan struct{})
+	upstreamClosed := make(chan struct{})
+	release := make(chan struct{})
+	var firstOnce, closedOnce, releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("streaming response is not flushable")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"sink-stream\",\"model\":\"hy3\",\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"id\":\"sink-stream\",\"model\":\"hy3\",\"choices\":[{\"delta\":{\"content\":\"second-after-sink-error\"}}]}\n\n"))
+		flusher.Flush()
+		firstOnce.Do(func() { close(firstSent) })
+		select {
+		case <-r.Context().Done():
+			closedOnce.Do(func() { close(upstreamClosed) })
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() {
+		releaseServer()
+		srv.Close()
+	})
+	p := wbTask7Provider(srv, wbTask7AuthStoreForServer(srv, wbTask7FreshAuth("sink-stream-token", "")))
+	sentinel := errors.New("synthetic sink write failure")
+	var events []core.StreamEvent
+	errCh := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		errCh <- p.Chat(context.Background(), core.ChatRequest{Model: "hy3"}, func(e core.StreamEvent) error {
+			events = append(events, e)
+			if e.Kind == core.EventTextDelta {
+				return sentinel
+			}
+			return nil
+		})
+	}()
+	select {
+	case <-firstSent:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first streamed chunk was not sent")
+	}
+	var err error
+	select {
+	case err = <-errCh:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("Chat took %s to return after EventSink error", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Chat did not return after EventSink error")
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("sink err = %#v, want errors.Is(original sentinel)", err)
+	}
+	var ce *core.Error
+	if errors.As(err, &ce) {
+		t.Fatalf("EventSink error must not be wrapped as core.Error/upstream_unavailable: %#v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events after first sink error = %+v, want only start + first text", events)
+	}
+	for _, e := range events {
+		if strings.Contains(e.Text, "second-after-sink-error") {
+			t.Fatalf("Chat kept reading after EventSink error: %+v", events)
+		}
+	}
+	select {
+	case <-upstreamClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream connection was not closed after EventSink error")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls=%d, EventSink error must not retry", calls.Load())
+	}
+}

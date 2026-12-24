@@ -707,3 +707,330 @@ func TestTask7ProviderDiagnoseAndStatusNeverLeakTokens(t *testing.T) {
 		t.Fatal("Diagnose/Status mutated cached credentials")
 	}
 }
+
+func wbTask7AssertDisplayedDetail(t *testing.T, p *Provider, label, want string) {
+	t.Helper()
+	if got := wbTask7Details(p.Status(context.Background()).Details)[label]; got != want {
+		t.Fatalf("Status detail %q = %q, want %q", label, got, want)
+	}
+	if got := wbTask7Details(p.Diagnose(context.Background()))[label]; got != want {
+		t.Fatalf("Diagnose detail %q = %q, want %q", label, got, want)
+	}
+}
+
+func TestTask7DiagnoseAndStatusDoNotBlockOnCatalogFetch(t *testing.T) {
+	isolateAuthEnv(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	var releaseOnce sync.Once
+	releaseFetch := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseFetch()
+	client := &http.Client{Transport: wbTask7RoundTripFunc(func(*http.Request) (*http.Response, error) {
+		startOnce.Do(func() { close(started) })
+		<-release
+		return nil, errors.New("blocking catalog fetch released")
+	})}
+	store := &CatalogStore{client: client, baseURL: "http://catalog.invalid", cacheDir: t.TempDir()}
+	store.mu.Lock()
+	store.lastSource = core.SourceLive
+	store.mu.Unlock()
+	auth := &AuthStore{cache: wbTask7FreshAuth("blocking-token", "")}
+	p := &Provider{
+		catalog: store, auth: auth,
+		authFile: "configured-auth", electronBin: "configured-electron",
+		logger: wbTask7DiscardLogger(),
+	}
+	getDone := make(chan error, 1)
+	go func() {
+		_, err := store.Get(context.Background(), &Auth{AccessToken: "synthetic-catalog-token"}, "", "")
+		getDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("catalog fetch did not reach blocking transport")
+	}
+
+	start := time.Now()
+	diagnoseDone := make(chan []core.Detail, 1)
+	go func() { diagnoseDone <- p.Diagnose(context.Background()) }()
+	select {
+	case details := <-diagnoseDone:
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("Diagnose took %s while catalog fetch was blocked, want <=200ms", elapsed)
+		}
+		if got := wbTask7Details(details)["目录来源"]; got != "live" {
+			t.Fatalf("Diagnose source while fetch blocked = %q, want live", got)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("Diagnose blocked on catalog network fetch")
+	}
+
+	start = time.Now()
+	statusDone := make(chan core.Status, 1)
+	go func() { statusDone <- p.Status(context.Background()) }()
+	select {
+	case st := <-statusDone:
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("Status took %s while catalog fetch was blocked, want <=200ms", elapsed)
+		}
+		if st.State != core.StateReady {
+			t.Fatalf("Status while fetch blocked = %+v", st)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("Status blocked on catalog network fetch")
+	}
+
+	releaseFetch()
+	select {
+	case err := <-getDone:
+		if err != nil {
+			t.Fatalf("released catalog Get returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("catalog Get did not finish after release")
+	}
+	if got := wbTask7Details(p.Diagnose(context.Background()))["目录来源"]; got != "fallback" {
+		t.Fatalf("Diagnose source after failed fetch = %q, want fallback", got)
+	}
+}
+
+func TestTask7DiagnoseTracksLiveCacheAndFallbackSource(t *testing.T) {
+	t.Run("live", func(t *testing.T) {
+		isolateAuthEnv(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(wbTask7LiveModelJSON("diagnose-live"))
+		}))
+		defer srv.Close()
+		store := &CatalogStore{client: srv.Client(), baseURL: srv.URL, cacheDir: t.TempDir()}
+		p := &Provider{catalog: store, logger: wbTask7DiscardLogger()}
+		cat, err := store.Get(context.Background(), &Auth{AccessToken: "synthetic"}, "", "")
+		if err != nil || cat.Source != core.SourceLive {
+			t.Fatalf("live Get: %+v err=%v", cat, err)
+		}
+		if got := wbTask7Details(p.Diagnose(context.Background()))["目录来源"]; got != "live" {
+			t.Fatalf("Diagnose source = %q, want live", got)
+		}
+	})
+
+	t.Run("cache", func(t *testing.T) {
+		isolateAuthEnv(t)
+		dir := t.TempDir()
+		if err := writeCatalogCache(dir, wbTask7LiveModelJSON("diagnose-cache")); err != nil {
+			t.Fatal(err)
+		}
+		client := &http.Client{Transport: wbTask7RoundTripFunc(func(*http.Request) (*http.Response, error) {
+			t.Error("fresh disk cache must not fetch from network")
+			return nil, errors.New("unexpected network")
+		})}
+		store := &CatalogStore{client: client, baseURL: "http://unused.invalid", cacheDir: dir}
+		p := &Provider{catalog: store, logger: wbTask7DiscardLogger()}
+		cat, err := store.Get(context.Background(), &Auth{AccessToken: "synthetic"}, "", "")
+		if err != nil || cat.Source != core.SourceCache {
+			t.Fatalf("cache Get: %+v err=%v", cat, err)
+		}
+		if got := wbTask7Details(p.Diagnose(context.Background()))["目录来源"]; got != "cache" {
+			t.Fatalf("Diagnose source = %q, want cache", got)
+		}
+	})
+
+	t.Run("fallback is recorded but not stored in TTL memory cache", func(t *testing.T) {
+		isolateAuthEnv(t)
+		var succeed atomic.Bool
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			if !succeed.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write(wbTask7LiveModelJSON("diagnose-recovered"))
+		}))
+		defer srv.Close()
+		store := &CatalogStore{client: srv.Client(), baseURL: srv.URL, cacheDir: t.TempDir()}
+		p := &Provider{catalog: store, logger: wbTask7DiscardLogger()}
+		cat, err := store.Get(context.Background(), &Auth{AccessToken: "synthetic"}, "", "")
+		if err != nil || cat.Source != core.SourceFallback {
+			t.Fatalf("failed Get: %+v err=%v", cat, err)
+		}
+		if got := wbTask7Details(p.Diagnose(context.Background()))["目录来源"]; got != "fallback" {
+			t.Fatalf("Diagnose source = %q, want fallback", got)
+		}
+		store.mu.Lock()
+		mem := store.mem
+		store.mu.Unlock()
+		if mem != nil {
+			t.Fatalf("fallback must not be written to TTL memory cache: %+v", mem)
+		}
+		succeed.Store(true)
+		cat, err = store.Get(context.Background(), &Auth{AccessToken: "synthetic"}, "", "")
+		if err != nil || cat.Source != core.SourceLive || calls.Load() != 2 {
+			t.Fatalf("after recovery: %+v err=%v calls=%d", cat, err, calls.Load())
+		}
+		if got := wbTask7Details(p.Diagnose(context.Background()))["目录来源"]; got != "live" {
+			t.Fatalf("Diagnose source after recovery = %q, want live", got)
+		}
+	})
+}
+
+func TestTask7StatusAndDiagnoseShowObservedAuthPath(t *testing.T) {
+	t.Run("auto detected file", func(t *testing.T) {
+		env := isolateAuthEnv(t)
+		dirs := autoAuthDirs(t, env)
+		authPath := filepath.Join(dirs[0], activeAuthFileName)
+		writeAuthFile(t, authPath, map[string]any{
+			"auth": map[string]any{
+				"accessToken": "auto-access", "refreshToken": "auto-refresh",
+				"expiresAt": time.Now().Add(time.Hour).UnixMilli(),
+			},
+			"account": map[string]any{"uid": "auto-uid"},
+		}, time.Time{})
+		v, err := New(providers.Deps{Logger: wbTask7DiscardLogger(), DataDir: t.TempDir()}, json.RawMessage(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := v.(*Provider)
+		if p.authFile != "" {
+			t.Fatalf("config authFile should be empty for auto detection: %q", p.authFile)
+		}
+		if _, err := p.auth.Load(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.auth.loadedSourcePath(); got != authPath {
+			t.Fatalf("loadedSourcePath = %q, want %q", got, authPath)
+		}
+		wbTask7AssertDisplayedDetail(t, p, "凭据文件", authPath)
+	})
+
+	t.Run("WORKBUDDY_AUTH_FILE override", func(t *testing.T) {
+		isolateAuthEnv(t)
+		envPath := filepath.Join(t.TempDir(), "environment-auth.info")
+		writeAuthFile(t, envPath, map[string]any{
+			"auth": map[string]any{
+				"accessToken": "env-access", "refreshToken": "env-refresh",
+				"expiresAt": time.Now().Add(time.Hour).UnixMilli(),
+			},
+		}, time.Time{})
+		t.Setenv("WORKBUDDY_AUTH_FILE", envPath)
+		v, err := New(providers.Deps{Logger: wbTask7DiscardLogger(), DataDir: t.TempDir()}, json.RawMessage(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := v.(*Provider)
+		if _, err := p.auth.Load(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.auth.loadedSourcePath(); got != envPath {
+			t.Fatalf("loadedSourcePath = %q, want env path %q", got, envPath)
+		}
+		wbTask7AssertDisplayedDetail(t, p, "凭据文件", envPath)
+	})
+
+	t.Run("Auth.SourcePath from own cache fallback", func(t *testing.T) {
+		env := isolateAuthEnv(t)
+		cacheDir := t.TempDir()
+		sourcePath := filepath.Join(env.Home, ".workbuddy", "auth", activeAuthFileName)
+		cached := &Auth{
+			AccessToken: "cache-access", RefreshToken: "cache-refresh",
+			ExpiresAt: time.Now().Add(time.Hour).UnixMilli(), UID: "cache-uid",
+			SourcePath: sourcePath,
+		}
+		if err := writeAuthCache(cacheDir, cached); err != nil {
+			t.Fatal(err)
+		}
+		auth := &AuthStore{cacheDir: cacheDir}
+		if _, err := auth.Load(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := auth.loadedSourcePath(); got != sourcePath {
+			t.Fatalf("loadedSourcePath = %q, want cached SourcePath %q", got, sourcePath)
+		}
+		p := &Provider{
+			auth: auth, authFile: "configured-auth-file-should-not-display",
+			electronBin: "configured-electron", logger: wbTask7DiscardLogger(),
+		}
+		wbTask7AssertDisplayedDetail(t, p, "凭据文件", sourcePath)
+	})
+}
+
+func TestTask7StatusAndDiagnoseShowActuallyResolvedElectronPath(t *testing.T) {
+	payload := []byte(`{"version":1,"atRestSecretKey":"` + syntheticAtRestSecret + `"}`)
+	newProvider := func(locator *ElectronLocator, configured string) *Provider {
+		auth := &AuthStore{cache: wbTask7FreshAuth("electron-path-token", "")}
+		return &Provider{
+			auth: auth, locator: locator, authFile: "configured-auth",
+			electronBin: configured, logger: wbTask7DiscardLogger(),
+		}
+	}
+
+	t.Run("environment override wins over configured path", func(t *testing.T) {
+		isolateAuthEnv(t)
+		envExe := filepath.Join(t.TempDir(), "WorkBuddy-env.exe")
+		configExe := filepath.Join(t.TempDir(), "WorkBuddy-config.exe")
+		writeSyntheticFile(t, envExe)
+		writeSyntheticFile(t, configExe)
+		t.Setenv("WORKBUDDY_ELECTRON_BIN", envExe)
+		seen := make(chan string, 1)
+		locator := &ElectronLocator{run: func(_ context.Context, exe string) ([]byte, error) {
+			seen <- exe
+			return payload, nil
+		}}
+		locator.setExplicitPath(configExe)
+		if _, err := locator.AtRestKey(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-seen; got != envExe {
+			t.Fatalf("runner used %q, want env executable %q", got, envExe)
+		}
+		if got := locator.resolvedBinaryPath(); got != envExe {
+			t.Fatalf("resolvedBinaryPath = %q, want env %q", got, envExe)
+		}
+		wbTask7AssertDisplayedDetail(t, newProvider(locator, configExe), "Electron", envExe)
+	})
+
+	t.Run("configured explicit path", func(t *testing.T) {
+		isolateAuthEnv(t)
+		configExe := filepath.Join(t.TempDir(), "WorkBuddy-config.exe")
+		writeSyntheticFile(t, configExe)
+		seen := make(chan string, 1)
+		locator := &ElectronLocator{run: func(_ context.Context, exe string) ([]byte, error) {
+			seen <- exe
+			return payload, nil
+		}}
+		locator.setExplicitPath(configExe)
+		if _, err := locator.AtRestKey(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-seen; got != configExe {
+			t.Fatalf("runner used %q, want configured %q", got, configExe)
+		}
+		if got := locator.resolvedBinaryPath(); got != configExe {
+			t.Fatalf("resolvedBinaryPath = %q, want %q", got, configExe)
+		}
+		wbTask7AssertDisplayedDetail(t, newProvider(locator, "display-placeholder"), "Electron", configExe)
+	})
+
+	t.Run("auto detected path", func(t *testing.T) {
+		isolateAuthEnv(t)
+		autoExe := filepath.Join(t.TempDir(), "auto", "WorkBuddy.exe")
+		seen := make(chan string, 1)
+		locator := &ElectronLocator{
+			locate: func(context.Context) (string, error) { return autoExe, nil },
+			run: func(_ context.Context, exe string) ([]byte, error) {
+				seen <- exe
+				return payload, nil
+			},
+		}
+		if _, err := locator.AtRestKey(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-seen; got != autoExe {
+			t.Fatalf("runner used %q, want auto detected %q", got, autoExe)
+		}
+		if got := locator.resolvedBinaryPath(); got != autoExe {
+			t.Fatalf("resolvedBinaryPath = %q, want auto %q", got, autoExe)
+		}
+		wbTask7AssertDisplayedDetail(t, newProvider(locator, "display-placeholder"), "Electron", autoExe)
+	})
+}

@@ -35,6 +35,8 @@ type ElectronLocator struct {
 	// explicitPath 只经由 setExplicitPath 修改；变化后递增 configVersion，避免旧查询结果覆盖新配置的 key 缓存。
 	explicitPath  string
 	configVersion uint64
+	// resolvedPath 是最近一次实际成功 resolve 的 Electron 路径（环境变量/配置/自动探测），仅驻留内存。
+	resolvedPath string
 
 	// 仅供测试注入；为 nil 时使用真实定位与 Electron 进程。
 	locate  func(context.Context) (string, error)
@@ -51,6 +53,7 @@ func (l *ElectronLocator) setExplicitPath(path string) {
 	}
 	l.explicitPath = path
 	l.configVersion++
+	l.resolvedPath = ""
 	l.key = nil
 	l.loaded = false
 	// 保留旧 flight 指针让旧等待者仍能收到结果，但新调用必须按新配置重新查询。
@@ -125,8 +128,19 @@ func (l *ElectronLocator) AtRestKey(ctx context.Context) ([]byte, error) {
 	configVersion := l.configVersion
 	l.mu.Unlock()
 
+	resolve := func(ctx context.Context) (string, error) {
+		path, err := locate(ctx)
+		if err == nil && path != "" {
+			l.mu.Lock()
+			if l.configVersion == configVersion {
+				l.resolvedPath = path
+			}
+			l.mu.Unlock()
+		}
+		return path, err
+	}
 	go func() {
-		key, err := fetchAtRestKey(locate, run, timeout)
+		key, err := fetchAtRestKey(resolve, run, timeout)
 		l.mu.Lock()
 		flight.key, flight.err = key, err
 		if l.configVersion == configVersion {
@@ -143,6 +157,13 @@ func (l *ElectronLocator) AtRestKey(ctx context.Context) ([]byte, error) {
 	}()
 
 	return waitAtRestKey(ctx, flight)
+}
+
+// resolvedBinaryPath 返回最近一次实际成功解析到的 Electron 路径；尚未解析时为空。
+func (l *ElectronLocator) resolvedBinaryPath() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.resolvedPath
 }
 
 func fetchAtRestKey(locate func(context.Context) (string, error), run func(context.Context, string) ([]byte, error), timeout time.Duration) ([]byte, error) {
