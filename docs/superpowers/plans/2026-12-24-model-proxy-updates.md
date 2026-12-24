@@ -10,7 +10,7 @@
 
 **规格依据：** `docs/design/updates.md`、`docs/design/api.md`（`/api/updates`、`/api/updates/check`）、`docs/design/ui.md`（设置页软件更新）、`docs/design/design.md`（版本锁定与打包矩阵）、`agents.md`、`docs/clarifications.md` A2/A31。
 
-**范围边界：** MVP 打包矩阵 `windows/amd64, darwin/universal, linux/amd64`；本计划首次启用镜像竞速更新源（同步修订 `docs/design/updates.md:31` 原「M4+ 可选」口径）。M1–M3 的数据面与桌面 UI 主体由各自计划实现；本计划中任务 5 的 `setupUpdater()` 与任务 6 的 `UpdatesCard()` 以可编译接入点给出，在 `cmd/model-proxy/main.go` 引入 `mygo.App.Run()` 时调用。M1–M3 开发构建 `Updater.Enabled()==false` 属预期，M4 用安装版验证签名与更新。
+**范围边界：** MVP 打包矩阵 `windows/amd64, darwin/universal, linux/amd64`；本计划首次启用镜像竞速更新源（同步修订 `docs/design/updates.md:31` 原「M4+ 可选」口径）。M1–M3 的数据面与桌面 UI 主体由各自计划实现；本计划中任务 4 的 `setupUpdater()` 与任务 6 的 `UpdatesCard()` 以可编译接入点给出，在 `cmd/model-proxy/main.go` 引入 `mygo.App.Run()` 时调用。M1–M3 开发构建 `Updater.Enabled()==false` 属预期，M4 用安装版验证签名与更新。
 
 ---
 

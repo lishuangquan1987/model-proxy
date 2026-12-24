@@ -291,3 +291,4 @@ docs/design/                  本目录
 - 流式代理要处理客户端提前断开、上游挂起超时、服务关闭时的 goroutine 清理；不记录 prompt 内容以降低隐私风险。
 - 本地 token 计数是统一口径的近似值（`heuristic-v1`），不声称与各厂商 tokenizer 完全一致；切换计数方法必须更换 `Counter` 名称。
 - MyGo / mygo-antdesign 已锁定 `v1.0.0-beta.13` + `v2.0.0-rc.2` + Go 1.27.3（原 `v2.0.0` 模块 zip 因全角文件名不可下载，见上游 issue #16）；CI 固定版本并禁用 toolchain 自动下载。
+- 数据面协议层（OpenAI/Anthropic）与 workbuddy 上游层已有错误摘要脱敏/截断；`/models` 与管理 API 的边界错误消息当前直接透传 `core.Error.Message`（不额外截断/脱敏，现阶段 workbuddy 已在上游层处理，风险低）。新增 provider 或开放 LAN 访问时应在 server 边界统一收口路径/长度限制；`PUT /api/config` 当前只接受 `server`/`usage` 字段（见 [管理 API 契约](api.md)）。
