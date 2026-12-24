@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
+	"regexp"
 	"testing"
 )
 
@@ -21,7 +21,9 @@ func TestMygoJSONUpdatesIdentity(t *testing.T) {
 		Main       string `json:"main"`
 		Icon       string `json:"icon"`
 		Linux      struct {
-			Webview    bool   `json:"webview"`
+			// MyGo 的 linux.webview 是 *bool：缺省（nil）等价 true，必须显式写 false
+			// 才能让 Linux 包不依赖 WebKitGTK，所以这里也按指针判断是否显式关闭。
+			Webview    *bool  `json:"webview"`
 			Maintainer string `json:"maintainer"`
 		} `json:"linux"`
 		Updates struct {
@@ -49,12 +51,16 @@ func TestMygoJSONUpdatesIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(changelog), "## "+cfg.Version) {
+	// 与 mygo 的解析规则保持一致：只认 `## ` 二级标题，版本可写成 `## 0.1.0` 或
+	// `## [0.1.0]`，版本后必须是行尾或空白；避免 `### 0.1.0`、`## 0.1.0-rc.1`
+	// 这类子串误通过。
+	heading := regexp.MustCompile(`(?m)^##\s+\[?` + regexp.QuoteMeta(cfg.Version) + `\]?(?:\s|$)`)
+	if !heading.MatchString(string(changelog)) {
 		t.Fatalf("CHANGELOG.md missing section for version %q", cfg.Version)
 	}
 	// 桌面 UI 是原生 MyGo 控件而非 WebView；Linux 打包必须显式关闭 webview。
-	if cfg.Linux.Webview {
-		t.Fatal("linux.webview must be false")
+	if cfg.Linux.Webview == nil || *cfg.Linux.Webview {
+		t.Fatal("linux.webview must be explicitly false")
 	}
 	if cfg.Linux.Maintainer != "lishuangquan1987 <lishuangquan1987@users.noreply.github.com>" {
 		t.Fatalf("unexpected linux.maintainer: %q", cfg.Linux.Maintainer)
