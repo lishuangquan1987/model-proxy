@@ -14,6 +14,12 @@ import (
 	"time"
 )
 
+// TestMain 隔离开发机或 CI 上真实设置的 Electron 覆盖路径，避免合成定位器被宿主机环境抢先生效。
+func TestMain(m *testing.M) {
+	_ = os.Unsetenv("WORKBUDDY_ELECTRON_BIN")
+	os.Exit(m.Run())
+}
+
 func writeSyntheticFile(t *testing.T, path string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
