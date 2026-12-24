@@ -291,6 +291,53 @@ func TestElectronLocatorExplicitPathChangeInvalidatesCachedKey(t *testing.T) {
 	}
 }
 
+func TestElectronLocatorEnvPathOverridesConfiguredPath(t *testing.T) {
+	dir := t.TempDir()
+	configExe := filepath.Join(dir, "WorkBuddy-config.exe")
+	envExe := filepath.Join(dir, "WorkBuddy-env.exe")
+	writeSyntheticFile(t, configExe)
+	writeSyntheticFile(t, envExe)
+	payload := []byte(`{"version":1,"atRestSecretKey":"` + syntheticAtRestSecret + `"}`)
+
+	var envCalls atomic.Int32
+	envSeen := make(chan string, 1)
+	locator := &ElectronLocator{run: func(ctx context.Context, exe string) ([]byte, error) {
+		envCalls.Add(1)
+		envSeen <- exe
+		return payload, nil
+	}}
+	locator.setExplicitPath(configExe)
+	t.Setenv("WORKBUDDY_ELECTRON_BIN", envExe)
+	if _, err := locator.AtRestKey(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-envSeen; got != envExe {
+		t.Fatalf("runner used %q while WORKBUDDY_ELECTRON_BIN was set, want %q", got, envExe)
+	}
+	if envCalls.Load() != 1 {
+		t.Fatalf("env+config should run the locator once, got %d", envCalls.Load())
+	}
+
+	t.Setenv("WORKBUDDY_ELECTRON_BIN", "")
+	var configCalls atomic.Int32
+	configSeen := make(chan string, 1)
+	configured := &ElectronLocator{run: func(ctx context.Context, exe string) ([]byte, error) {
+		configCalls.Add(1)
+		configSeen <- exe
+		return payload, nil
+	}}
+	configured.setExplicitPath(configExe)
+	if _, err := configured.AtRestKey(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-configSeen; got != configExe {
+		t.Fatalf("runner used %q after WORKBUDDY_ELECTRON_BIN was cleared, want configured %q", got, configExe)
+	}
+	if configCalls.Load() != 1 {
+		t.Fatalf("configured locator after env clear should run once, got %d", configCalls.Load())
+	}
+}
+
 func TestAtRestKeyConcurrentSingleflight(t *testing.T) {
 	expected, err := deriveKey(syntheticAtRestSecret)
 	if err != nil {

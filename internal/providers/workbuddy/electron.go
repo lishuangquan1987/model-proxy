@@ -88,7 +88,18 @@ func (l *ElectronLocator) AtRestKey(ctx context.Context) ([]byte, error) {
 	}
 	explicitPath := l.explicitPath
 	locate := l.locate
-	if explicitPath != "" {
+	// 优先级：CLI/环境 WORKBUDDY_ELECTRON_BIN > electronBin 配置 > 自动探测。
+	if envPath := os.Getenv("WORKBUDDY_ELECTRON_BIN"); envPath != "" {
+		locate = func(ctx context.Context) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			if !isRegularFile(envPath) {
+				return "", fmt.Errorf("WORKBUDDY_ELECTRON_BIN points to %q, which is not a readable regular file; point it at the WorkBuddy desktop executable", envPath)
+			}
+			return envPath, nil
+		}
+	} else if explicitPath != "" {
 		locate = func(ctx context.Context) (string, error) {
 			if err := ctx.Err(); err != nil {
 				return "", err

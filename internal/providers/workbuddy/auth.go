@@ -474,7 +474,8 @@ func (s *AuthStore) setConfig(authFile, electronBin string) {
 		s.loadedAuthPath = ""
 		s.loadedAuthInfo = nil
 		s.generation++
-		s.refreshFlight = nil
+		// 保留 refreshFlight 作为在途请求屏障：它完成后由 finishRefreshLocked 清理；
+		// 期间新的 Refresh 继续等待同一 flight，并因 generation 变化收到 stale 冲突。
 	}
 	s.mu.Unlock()
 	if locator != nil {

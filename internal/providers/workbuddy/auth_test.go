@@ -2249,3 +2249,107 @@ func TestSetConfigInvalidatesInFlightRefresh(t *testing.T) {
 		t.Fatal("Load after config-invalidated refresh returned unexpected credential")
 	}
 }
+
+func TestSetConfigKeepsRefreshFlightBarrier(t *testing.T) {
+	env := isolateAuthEnv(t)
+	oldDesktop := filepath.Join(env.Root, "barrier-old-auth.info")
+	newDesktop := filepath.Join(env.Root, "barrier-new-auth.info")
+	writeAuthFile(t, oldDesktop, map[string]any{
+		"accessToken": "barrier-old-access-synthetic", "refreshToken": "barrier-old-refresh-synthetic",
+		"expiresAt": time.Now().Add(10 * time.Hour).UnixMilli(), "domain": "cn.example.test", "uid": "uid-barrier-old",
+	}, time.Time{})
+	writeAuthFile(t, newDesktop, map[string]any{
+		"accessToken": "barrier-new-access-synthetic", "refreshToken": "barrier-new-refresh-synthetic",
+		"expiresAt": time.Now().Add(10 * time.Hour).UnixMilli(), "domain": "cn.example.test", "uid": "uid-barrier-new",
+	}, time.Time{})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			startedOnce.Do(func() { close(started) })
+			<-release
+			_, _ = io.WriteString(w, `{"data":{"accessToken":"barrier-stale-access","refreshToken":"barrier-stale-refresh","expiresIn":3600}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":{"accessToken":"barrier-refreshed-access-synthetic","refreshToken":"barrier-refreshed-refresh-synthetic","expiresIn":3600}}`)
+	}))
+	t.Cleanup(func() {
+		releaseServer()
+		srv.Close()
+	})
+
+	cacheDir := filepath.Join(env.Root, "barrier-cache")
+	store := &AuthStore{authFile: oldDesktop, cacheDir: cacheDir, baseURL: srv.URL, client: srv.Client()}
+	if _, err := store.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	type refreshResult struct {
+		auth *Auth
+		err  error
+	}
+	oldCh := make(chan refreshResult, 1)
+	go func() {
+		auth, err := store.Refresh(context.Background())
+		oldCh <- refreshResult{auth: auth, err: err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("barrier refresh did not start")
+	}
+
+	store.setConfig(newDesktop, "synthetic-electron-barrier")
+	newCh := make(chan refreshResult, 1)
+	go func() {
+		auth, err := store.Refresh(context.Background())
+		newCh <- refreshResult{auth: auth, err: err}
+	}()
+	select {
+	case res := <-newCh:
+		t.Fatalf("Refresh during config-invalidated flight should wait for the old flight, got auth=%v err=%v", res.auth, res.err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("Refresh during config-invalidated flight started a second HTTP request: calls=%d", calls.Load())
+	}
+
+	releaseServer()
+	var oldResult refreshResult
+	select {
+	case oldResult = <-oldCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("old barrier refresh did not finish after release")
+	}
+	if oldResult.auth != nil || !errors.Is(oldResult.err, errRefreshCredentialChanged) {
+		t.Fatalf("old barrier refresh should end with stale conflict: auth=%v err=%v", oldResult.auth, oldResult.err)
+	}
+	var newResult refreshResult
+	select {
+	case newResult = <-newCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Refresh waiter did not return after the old barrier flight finished")
+	}
+	if newResult.auth != nil || !errors.Is(newResult.err, errRefreshCredentialChanged) {
+		t.Fatalf("Refresh waiter should observe the old flight's stale conflict: auth=%v err=%v", newResult.auth, newResult.err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("waiting for the old flight must not issue another HTTP request: calls=%d", calls.Load())
+	}
+
+	refreshed, err := store.Refresh(context.Background())
+	if err != nil {
+		t.Fatalf("refresh after old barrier flight completed should succeed: %v", err)
+	}
+	if refreshed == nil || refreshed.AccessToken != "barrier-refreshed-access-synthetic" ||
+		refreshed.RefreshToken != "barrier-refreshed-refresh-synthetic" {
+		t.Fatal("refresh after the barrier did not use the new config and commit new tokens")
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("refresh after the barrier should issue exactly one new request, calls=%d", calls.Load())
+	}
+}
