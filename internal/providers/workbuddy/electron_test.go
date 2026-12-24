@@ -194,6 +194,103 @@ func TestAtRestKeyParsesPayloadAndCaches(t *testing.T) {
 	}
 }
 
+func TestElectronLocatorExplicitPathChangeInvalidatesCachedKey(t *testing.T) {
+	dir := t.TempDir()
+	firstExe := filepath.Join(dir, "WorkBuddy-first.exe")
+	secondExe := filepath.Join(dir, "WorkBuddy-second.exe")
+	writeSyntheticFile(t, firstExe)
+	writeSyntheticFile(t, secondExe)
+	firstSecret := "synthetic-first-explicit-secret"
+	secondSecret := "synthetic-second-explicit-secret"
+	firstPayload, err := json.Marshal(map[string]any{"version": 1, "atRestSecretKey": firstSecret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondPayload, err := json.Marshal(map[string]any{"version": 1, "atRestSecretKey": secondSecret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstKey, err := deriveKey(firstSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondKey, err := deriveKey(secondSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseRun := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseRun)
+	var calls atomic.Int32
+	seen := make(chan string, 4)
+	locator := &ElectronLocator{run: func(ctx context.Context, exe string) ([]byte, error) {
+		calls.Add(1)
+		seen <- exe
+		if exe == firstExe {
+			close(started)
+			<-release
+			return firstPayload, nil
+		}
+		return secondPayload, nil
+	}}
+	locator.setExplicitPath(firstExe)
+	type result struct {
+		key []byte
+		err error
+	}
+	firstCh := make(chan result, 1)
+	go func() {
+		key, err := locator.AtRestKey(context.Background())
+		firstCh <- result{key: key, err: err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("explicit-path at-rest key lookup did not start")
+	}
+	if got := <-seen; got != firstExe {
+		t.Fatalf("first explicit executable = %q, want %q", got, firstExe)
+	}
+
+	locator.setExplicitPath(secondExe)
+	key, err := locator.AtRestKey(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(key, secondKey) {
+		t.Fatal("new explicit executable did not produce the new at-rest key")
+	}
+	if got := <-seen; got != secondExe {
+		t.Fatalf("second explicit executable = %q, want %q", got, secondExe)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("configured executable change should run one new lookup, got %d total", calls.Load())
+	}
+
+	releaseRun()
+	select {
+	case res := <-firstCh:
+		if res.err != nil || !bytes.Equal(res.key, firstKey) {
+			t.Fatal("lookup started before the config change did not finish for its original caller")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("old lookup did not finish after release")
+	}
+	// 旧查询完成后不能把新配置的缓存 key 覆盖回旧值。
+	cached, err := locator.AtRestKey(context.Background())
+	if err != nil || !bytes.Equal(cached, secondKey) || calls.Load() != 2 {
+		t.Fatalf("stale lookup published its key after an explicit-path change: calls=%d err=%v", calls.Load(), err)
+	}
+
+	locator.setExplicitPath(filepath.Join(dir, "missing-WorkBuddy.exe"))
+	if _, err := locator.AtRestKey(context.Background()); err == nil || calls.Load() != 2 {
+		t.Fatal("missing configured Electron executable should fail without invoking the runner")
+	}
+}
+
 func TestAtRestKeyConcurrentSingleflight(t *testing.T) {
 	expected, err := deriveKey(syntheticAtRestSecret)
 	if err != nil {

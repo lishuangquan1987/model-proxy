@@ -32,11 +32,29 @@ type ElectronLocator struct {
 	key    []byte
 	loaded bool
 	flight *atRestFlight
+	// explicitPath 只经由 setExplicitPath 修改；变化后递增 configVersion，避免旧查询结果覆盖新配置的 key 缓存。
+	explicitPath  string
+	configVersion uint64
 
 	// 仅供测试注入；为 nil 时使用真实定位与 Electron 进程。
 	locate  func(context.Context) (string, error)
 	run     func(context.Context, string) ([]byte, error)
 	timeout time.Duration
+}
+
+// setExplicitPath 更新 Task 7 配置的 Electron 可执行文件路径，并使已缓存 key 与在途查询失效。
+func (l *ElectronLocator) setExplicitPath(path string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.explicitPath == path {
+		return
+	}
+	l.explicitPath = path
+	l.configVersion++
+	l.key = nil
+	l.loaded = false
+	// 保留旧 flight 指针让旧等待者仍能收到结果，但新调用必须按新配置重新查询。
+	l.flight = nil
 }
 
 func waitAtRestKey(ctx context.Context, flight *atRestFlight) ([]byte, error) {
@@ -68,8 +86,19 @@ func (l *ElectronLocator) AtRestKey(ctx context.Context) ([]byte, error) {
 		l.mu.Unlock()
 		return waitAtRestKey(ctx, flight)
 	}
+	explicitPath := l.explicitPath
 	locate := l.locate
-	if locate == nil {
+	if explicitPath != "" {
+		locate = func(ctx context.Context) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			if !isRegularFile(explicitPath) {
+				return "", fmt.Errorf("configured WorkBuddy Electron executable %q is not a readable regular file", explicitPath)
+			}
+			return explicitPath, nil
+		}
+	} else if locate == nil {
 		locate = findExe
 	}
 	run := l.run
@@ -82,17 +111,22 @@ func (l *ElectronLocator) AtRestKey(ctx context.Context) ([]byte, error) {
 	}
 	flight := &atRestFlight{done: make(chan struct{})}
 	l.flight = flight
+	configVersion := l.configVersion
 	l.mu.Unlock()
 
 	go func() {
 		key, err := fetchAtRestKey(locate, run, timeout)
 		l.mu.Lock()
 		flight.key, flight.err = key, err
-		if err == nil {
-			l.key = key
-			l.loaded = true
+		if l.configVersion == configVersion {
+			if err == nil {
+				l.key = key
+				l.loaded = true
+			}
+			if l.flight == flight {
+				l.flight = nil
+			}
 		}
-		l.flight = nil
 		close(flight.done)
 		l.mu.Unlock()
 	}()

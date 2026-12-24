@@ -47,16 +47,17 @@ type Auth struct {
 
 // AuthStore 只读 WorkBuddy 桌面端凭据，按需解密并刷新令牌；刷新结果只写自有缓存。
 type AuthStore struct {
-	mu         sync.Mutex
-	commitMu   sync.Mutex
-	locator    *ElectronLocator
-	client     *http.Client
-	cache      *Auth
-	authFile   string
-	cacheDir   string
-	baseURL    string // 测试可覆盖；默认 https://copilot.tencent.com
-	appVersion string
-	cliVersion string
+	mu          sync.Mutex
+	commitMu    sync.Mutex
+	locator     *ElectronLocator
+	client      *http.Client
+	cache       *Auth
+	authFile    string // 配置；仅通过 setConfig 修改
+	cacheDir    string
+	electronBin string // 仅通过 setConfig 修改，配置变化需递增 generation 并清空 locator 的 key 缓存
+	baseURL     string // 测试可覆盖；默认 https://copilot.tencent.com
+	appVersion  string
+	cliVersion  string
 
 	cacheFromLoad  bool
 	loadedAuthPath string
@@ -444,9 +445,47 @@ func chooseAuth(desktop, cached *Auth, desktopMod, cacheMod time.Time) *Auth {
 	return desktop
 }
 
+// authSubstantivelyEqual 仅比较凭据实质内容；路径、mtime、加密形态等元数据变化不参与 generation 判定。
+func authSubstantivelyEqual(a, b *Auth) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.UID == b.UID &&
+		a.AccessToken == b.AccessToken &&
+		a.RefreshToken == b.RefreshToken &&
+		a.ExpiresAt == b.ExpiresAt &&
+		a.RefreshExpiresAt == b.RefreshExpiresAt &&
+		a.Domain == b.Domain &&
+		a.EnterpriseID == b.EnterpriseID
+}
+
+// setConfig 是 Task 7 更新 authFile/electronBin 的唯一入口；配置变化必须递增 generation 并丢弃旧状态，
+// 使在途 Load/Refresh 的提交按 generation 失败重试或被拒绝，不能绕过 CAS。
+func (s *AuthStore) setConfig(authFile, electronBin string) {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	s.mu.Lock()
+	changed := s.authFile != authFile || s.electronBin != electronBin
+	s.authFile, s.electronBin = authFile, electronBin
+	locator := s.locator
+	if changed {
+		s.cache = nil
+		s.cacheFromLoad = false
+		s.loadedAuthPath = ""
+		s.loadedAuthInfo = nil
+		s.generation++
+		s.refreshFlight = nil
+	}
+	s.mu.Unlock()
+	if locator != nil {
+		locator.setExplicitPath(electronBin)
+	}
+}
+
 type authLoadSnapshot struct {
 	authFile       string
 	cacheDir       string
+	electronBin    string
 	generation     uint64
 	cache          *Auth
 	cacheFromLoad  bool
@@ -513,20 +552,22 @@ func loadAuthFromSources(ctx context.Context, snap authLoadSnapshot, path string
 	return &loadedAuthResult{auth: chosen, loadedPath: path, loadedInfo: snapshot.info}, nil
 }
 
-// commitLoaded 在提交锁内核对 generation 与配置，再替换内存并递增 generation。
+// commitLoaded 在提交锁内核对 generation 与配置，再替换内存；仅实质凭据变化才递增 generation。
 func (s *AuthStore) commitLoaded(snap authLoadSnapshot, result *loadedAuthResult) bool {
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.generation != snap.generation || s.authFile != snap.authFile || s.cacheDir != snap.cacheDir {
+	if s.generation != snap.generation || s.authFile != snap.authFile || s.cacheDir != snap.cacheDir || s.electronBin != snap.electronBin {
 		return false
+	}
+	if !authSubstantivelyEqual(s.cache, result.auth) {
+		s.generation++
 	}
 	s.cache = result.auth
 	s.cacheFromLoad = true
 	s.loadedAuthPath = result.loadedPath
 	s.loadedAuthInfo = result.loadedInfo
-	s.generation++
 	return true
 }
 
@@ -571,7 +612,7 @@ func (s *AuthStore) Load(ctx context.Context) (*Auth, error) {
 			}
 		}
 		snap := authLoadSnapshot{
-			authFile: s.authFile, cacheDir: s.cacheDir, generation: s.generation,
+			authFile: s.authFile, cacheDir: s.cacheDir, electronBin: s.electronBin, generation: s.generation,
 			cache: s.cache, cacheFromLoad: s.cacheFromLoad,
 			loadedAuthPath: s.loadedAuthPath, loadedAuthInfo: s.loadedAuthInfo, locator: s.locator,
 		}
@@ -579,6 +620,7 @@ func (s *AuthStore) Load(ctx context.Context) (*Auth, error) {
 			snap.locator = &ElectronLocator{}
 			s.locator = snap.locator
 		}
+		snap.locator.setExplicitPath(snap.electronBin)
 		s.mu.Unlock()
 
 		result, err := loadAuthFromSources(ctx, snap, path, pathErr)
@@ -798,12 +840,12 @@ func (s *AuthStore) finishRefreshLocked(flight *refreshFlight, auth *Auth, err e
 // commitRefresh 在提交锁内再次确认 generation（以及来源配置）未变后才落盘并提交内存。
 // 写盘期间只释放状态锁，因此读取方仍可继续；但任何 Load/Refresh 提交都必须等待本提交锁，
 // 不会在写盘期间切账号并让旧响应写回。
-func (s *AuthStore) commitRefresh(flight *refreshFlight, next *Auth, baseGen uint64, baseCache *Auth, baseAuthFile, cacheDir string) {
+func (s *AuthStore) commitRefresh(flight *refreshFlight, next *Auth, baseGen uint64, baseAuth *Auth, baseAuthFile, cacheDir, baseElectronBin string) {
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
 
 	s.mu.Lock()
-	if s.generation != baseGen || s.cache != baseCache || s.authFile != baseAuthFile || s.cacheDir != cacheDir {
+	if s.generation != baseGen || !authSubstantivelyEqual(s.cache, baseAuth) || s.authFile != baseAuthFile || s.cacheDir != cacheDir || s.electronBin != baseElectronBin {
 		s.finishRefreshLocked(flight, nil, errRefreshCredentialChanged)
 		s.mu.Unlock()
 		return
@@ -818,7 +860,7 @@ func (s *AuthStore) commitRefresh(flight *refreshFlight, next *Auth, baseGen uin
 	}
 
 	s.mu.Lock()
-	if s.generation != baseGen || s.cache != baseCache || s.authFile != baseAuthFile || s.cacheDir != cacheDir {
+	if s.generation != baseGen || !authSubstantivelyEqual(s.cache, baseAuth) || s.authFile != baseAuthFile || s.cacheDir != cacheDir || s.electronBin != baseElectronBin {
 		s.finishRefreshLocked(flight, nil, errRefreshCredentialChanged)
 		s.mu.Unlock()
 		return
@@ -829,7 +871,7 @@ func (s *AuthStore) commitRefresh(flight *refreshFlight, next *Auth, baseGen uin
 	s.mu.Unlock()
 }
 
-func (s *AuthStore) runRefreshFlight(flight *refreshFlight, callerCtx context.Context, auth *Auth, baseGen uint64, baseCache *Auth, baseAuthFile, cacheDir, baseURL, appVersion, cliVersion string, client *http.Client, timeout time.Duration) {
+func (s *AuthStore) runRefreshFlight(flight *refreshFlight, callerCtx context.Context, auth *Auth, baseGen uint64, baseAuthFile, cacheDir, baseElectronBin, baseURL, appVersion, cliVersion string, client *http.Client, timeout time.Duration) {
 	// 共享 flight 不绑定首个调用者的取消/截止时间；使用独立 10s 超时，单个调用者的 ctx 只取消自己的等待。
 	flightCtx, cancel := context.WithTimeout(context.WithoutCancel(callerCtx), timeout)
 	defer cancel()
@@ -840,7 +882,7 @@ func (s *AuthStore) runRefreshFlight(flight *refreshFlight, callerCtx context.Co
 		s.mu.Unlock()
 		return
 	}
-	s.commitRefresh(flight, next, baseGen, baseCache, baseAuthFile, cacheDir)
+	s.commitRefresh(flight, next, baseGen, auth, baseAuthFile, cacheDir, baseElectronBin)
 }
 
 // Refresh 用当前 refreshToken 换取新令牌，只写自有 auth-cache，绝不回写桌面端文件。
@@ -869,8 +911,7 @@ func (s *AuthStore) Refresh(ctx context.Context) (*Auth, error) {
 			s.mu.Unlock()
 			return nil, err
 		}
-		baseCache := s.cache
-		base := *baseCache
+		base := *s.cache
 		if base.RefreshToken == "" {
 			s.mu.Unlock()
 			return nil, errors.New("no WorkBuddy refresh token available; log in to the WorkBuddy desktop app")
@@ -880,6 +921,7 @@ func (s *AuthStore) Refresh(ctx context.Context) (*Auth, error) {
 		baseGen := s.generation
 		baseAuthFile := s.authFile
 		cacheDir := s.cacheDir
+		baseElectronBin := s.electronBin
 		baseURL := s.baseURL
 		appVersion := s.appVersion
 		cliVersion := s.cliVersion
@@ -890,7 +932,7 @@ func (s *AuthStore) Refresh(ctx context.Context) (*Auth, error) {
 		}
 		s.mu.Unlock()
 
-		go s.runRefreshFlight(flight, ctx, &base, baseGen, baseCache, baseAuthFile, cacheDir, baseURL, appVersion, cliVersion, client, timeout)
+		go s.runRefreshFlight(flight, ctx, &base, baseGen, baseAuthFile, cacheDir, baseElectronBin, baseURL, appVersion, cliVersion, client, timeout)
 		return waitRefreshFlight(ctx, flight)
 	}
 }

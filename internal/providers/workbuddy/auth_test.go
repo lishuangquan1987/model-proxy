@@ -1999,3 +1999,253 @@ func TestRefreshLeaderCancellationDoesNotCancelFollower(t *testing.T) {
 		t.Fatal("shared refresh result was not committed to memory")
 	}
 }
+
+func TestRefreshSurvivesRepeatedUnchangedLoadsNearExpiry(t *testing.T) {
+	env := isolateAuthEnv(t)
+	desktop := filepath.Join(env.Root, "near-expiry-auth.info")
+	writeAuthFile(t, desktop, map[string]any{
+		"accessToken": "near-expiry-old-access-synthetic", "refreshToken": "near-expiry-old-refresh-synthetic",
+		"expiresAt":        time.Now().Add(4 * time.Minute).UnixMilli(),
+		"refreshExpiresAt": time.Now().Add(24 * time.Hour).UnixMilli(),
+		"domain":           "cn.example.test", "uid": "uid-near-expiry",
+	}, time.Time{})
+	cacheDir := filepath.Join(env.Root, "provider-cache")
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startedOnce.Do(func() { close(started) })
+		<-release
+		_, _ = io.WriteString(w, `{"data":{"accessToken":"near-expiry-new-access-synthetic","refreshToken":"near-expiry-new-refresh-synthetic","expiresIn":3600,"domain":"cn.example.test"}}`)
+	}))
+	t.Cleanup(func() {
+		releaseServer()
+		srv.Close()
+	})
+
+	store := &AuthStore{authFile: desktop, cacheDir: cacheDir, baseURL: srv.URL, client: srv.Client()}
+	if _, err := store.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	type refreshResult struct {
+		auth *Auth
+		err  error
+	}
+	refreshCh := make(chan refreshResult, 1)
+	go func() {
+		auth, err := store.Refresh(context.Background())
+		refreshCh <- refreshResult{auth: auth, err: err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh request did not start")
+	}
+
+	for i := 0; i < 3; i++ {
+		got, err := store.Load(context.Background())
+		if err != nil {
+			t.Fatalf("repeated Load %d failed: %v", i, err)
+		}
+		if got.AccessToken != "near-expiry-old-access-synthetic" {
+			t.Fatalf("repeated Load %d returned unexpected token", i)
+		}
+	}
+
+	releaseServer()
+	var result refreshResult
+	select {
+	case result = <-refreshCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh did not complete after unchanged repeated Loads")
+	}
+	if result.err != nil {
+		t.Fatalf("unchanged repeated Loads wrongly invalidated refresh: %v", result.err)
+	}
+	if result.auth == nil || result.auth.AccessToken != "near-expiry-new-access-synthetic" ||
+		result.auth.RefreshToken != "near-expiry-new-refresh-synthetic" {
+		t.Fatal("refresh did not return the rotated tokens")
+	}
+	store.mu.Lock()
+	inMemory := store.cache
+	store.mu.Unlock()
+	if inMemory == nil || inMemory.AccessToken != "near-expiry-new-access-synthetic" ||
+		inMemory.RefreshToken != "near-expiry-new-refresh-synthetic" {
+		t.Fatal("refresh result was not committed to memory after unchanged Loads")
+	}
+	raw, err := os.ReadFile(authCacheFileIn(cacheDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk Auth
+	if err := json.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatal(err)
+	}
+	if onDisk.AccessToken != "near-expiry-new-access-synthetic" || onDisk.RefreshToken != "near-expiry-new-refresh-synthetic" {
+		t.Fatal("refresh result was not persisted after unchanged repeated Loads")
+	}
+}
+
+func TestConcurrentSlowLoadsOfUnchangedCredentialSucceed(t *testing.T) {
+	env := isolateAuthEnv(t)
+	desktop := filepath.Join(env.Root, "concurrent-near-expiry-auth.info")
+	writeAuthFile(t, desktop, map[string]any{
+		"accessToken": "concurrent-near-expiry-access-synthetic", "refreshToken": "concurrent-near-expiry-refresh-synthetic",
+		"expiresAt": time.Now().Add(4 * time.Minute).UnixMilli(),
+		"domain":    "cn.example.test", "uid": "uid-concurrent-near-expiry",
+	}, time.Time{})
+
+	const iterations = 20
+	const workers = 8
+	for iteration := 0; iteration < iterations; iteration++ {
+		store := &AuthStore{authFile: desktop}
+		type result struct {
+			auth *Auth
+			err  error
+		}
+		start := make(chan struct{})
+		results := make(chan result, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				auth, err := store.Load(context.Background())
+				results <- result{auth: auth, err: err}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(results)
+		for r := range results {
+			if r.err != nil {
+				t.Fatalf("iteration %d concurrent Load failed: %v", iteration, r.err)
+			}
+			if r.auth == nil || r.auth.AccessToken != "concurrent-near-expiry-access-synthetic" {
+				t.Fatalf("iteration %d concurrent Load returned wrong credential", iteration)
+			}
+		}
+	}
+}
+
+func TestSetConfigBumpsGenerationAndClearsState(t *testing.T) {
+	env := isolateAuthEnv(t)
+	oldPath := filepath.Join(env.Root, "config-old.info")
+	newPath := filepath.Join(env.Root, "config-new.info")
+	writeAuthFile(t, oldPath, map[string]any{
+		"accessToken": "config-old-access-synthetic", "expiresAt": time.Now().Add(10 * time.Hour).UnixMilli(),
+		"domain": "cn.example.test", "uid": "uid-config-old",
+	}, time.Time{})
+	writeAuthFile(t, newPath, map[string]any{
+		"accessToken": "config-new-access-synthetic", "expiresAt": time.Now().Add(10 * time.Hour).UnixMilli(),
+		"domain": "cn.example.test", "uid": "uid-config-new",
+	}, time.Time{})
+
+	store := &AuthStore{authFile: oldPath, locator: &ElectronLocator{}}
+	if got, err := store.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	} else if got.UID != "uid-config-old" {
+		t.Fatal("initial Load did not return the old config credential")
+	}
+	store.mu.Lock()
+	before := store.generation
+	store.mu.Unlock()
+
+	store.setConfig(newPath, "synthetic-electron-config-path")
+	store.mu.Lock()
+	generation := store.generation
+	cache := store.cache
+	authFile := store.authFile
+	electronBin := store.electronBin
+	store.mu.Unlock()
+	if generation <= before {
+		t.Fatal("setConfig must increment generation")
+	}
+	if cache != nil {
+		t.Fatal("setConfig must clear cached credentials")
+	}
+	if authFile != newPath || electronBin != "synthetic-electron-config-path" {
+		t.Fatal("setConfig did not store authFile/electronBin")
+	}
+	store.locator.mu.Lock()
+	explicitPath := store.locator.explicitPath
+	store.locator.mu.Unlock()
+	if explicitPath != "synthetic-electron-config-path" {
+		t.Fatal("setConfig did not propagate electronBin to the locator")
+	}
+	if got, err := store.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	} else if got.UID != "uid-config-new" {
+		t.Fatal("Load after setConfig did not use the new authFile")
+	}
+}
+
+func TestSetConfigInvalidatesInFlightRefresh(t *testing.T) {
+	env := isolateAuthEnv(t)
+	desktop := filepath.Join(env.Root, "config-refresh-auth.info")
+	writeAuthFile(t, desktop, map[string]any{
+		"accessToken": "config-refresh-old-access-synthetic", "refreshToken": "config-refresh-old-refresh-synthetic",
+		"expiresAt": time.Now().Add(10 * time.Hour).UnixMilli(), "domain": "cn.example.test", "uid": "uid-config-refresh",
+	}, time.Time{})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startedOnce sync.Once
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startedOnce.Do(func() { close(started) })
+		<-release
+		_, _ = io.WriteString(w, `{"data":{"accessToken":"config-refresh-stale-access","refreshToken":"config-refresh-stale-refresh","expiresIn":3600}}`)
+	}))
+	t.Cleanup(func() {
+		releaseServer()
+		srv.Close()
+	})
+
+	cacheDir := filepath.Join(env.Root, "config-refresh-cache")
+	store := &AuthStore{authFile: desktop, cacheDir: cacheDir, baseURL: srv.URL, client: srv.Client()}
+	if _, err := store.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	type refreshResult struct {
+		auth *Auth
+		err  error
+	}
+	refreshCh := make(chan refreshResult, 1)
+	go func() {
+		auth, err := store.Refresh(context.Background())
+		refreshCh <- refreshResult{auth: auth, err: err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("config refresh request did not start")
+	}
+	store.setConfig(desktop, "synthetic-electron-after-config")
+
+	releaseServer()
+	var result refreshResult
+	select {
+	case result = <-refreshCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("config refresh did not complete after release")
+	}
+	if result.err == nil || result.auth != nil {
+		t.Fatalf("config change should invalidate in-flight refresh: auth=%v err=%v", result.auth, result.err)
+	}
+	if !strings.Contains(result.err.Error(), "changed") {
+		t.Fatalf("config change conflict should be explicit: %v", result.err)
+	}
+	if _, err := os.Stat(authCacheFileIn(cacheDir)); !os.IsNotExist(err) {
+		t.Fatal("invalidated refresh after setConfig wrote cache")
+	}
+	if got, err := store.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	} else if got.AccessToken != "config-refresh-old-access-synthetic" {
+		t.Fatal("Load after config-invalidated refresh returned unexpected credential")
+	}
+}
