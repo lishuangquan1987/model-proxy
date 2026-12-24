@@ -59,6 +59,7 @@ func NewRouter(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service, p
 	r.GET("/api/usage", usageHandler(store))
 	r.POST("/api/usage/reload", usageReloadHandler(store))
 	r.GET("/api/usage/export", usageExportHandler(store))
+	registerUpdatesRoutes(r)
 
 	for _, id := range available {
 		base := "/" + id + "/v1"
