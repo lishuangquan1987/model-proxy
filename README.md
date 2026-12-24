@@ -2,7 +2,7 @@
 
 把本机已登录应用的模型，暴露成 **OpenAI / Anthropic 兼容**接口，供其他 Agent 使用。
 
-> 当前处于**实现阶段**：M1+M2 数据面（OpenAI/Anthropic 协议、WorkBuddy provider、Gin 服务与消耗统计）和软件更新基础设施（签名更新源、更新 API、发布流水线）已实现；M3 桌面 UI 与 M4 安装版升级验证仍在计划中。
+> 当前处于**实现阶段**：M1+M2 数据面（OpenAI/Anthropic 协议、WorkBuddy provider、Gin 服务与消耗统计）和软件更新基础设施（签名更新源、更新 API、发布流水线）已实现，首个正式 Release `v0.1.0` 已发布并完成三平台产物/校验和/公钥独立验签；M3 桌面 UI 与 M4 安装版升级验证仍在计划中。
 
 ## 它解决什么问题
 

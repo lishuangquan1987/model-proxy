@@ -281,7 +281,7 @@ docs/design/                  本目录
 
 后续再加：多账号轮换与额度冷却、签到、Responses API、embeddings、外部网络访问控制。
 
-**更新落地与验收边界（2026-12-25）**：更新计划的任务 1–7 已落地代码（`mygo.json`/`CHANGELOG.md`、镜像更新源、`setupUpdater()` 接入点、`/api/updates*`、更新卡片、发布流水线与 `MYGO_UPDATER_PRIVATE_KEY` Secret）；本地已用 `mygo build` 验证生成含 `signature`/`signature2` 的签名清单与 `SHA256SUMS`，并验证 `MYGO_LDFLAGS` 注入的发布版本号。M4 仍需用真实安装包完成「下载 → 验签 → 替换 → 重启」端到端升级，并在 M3 设置页构建处调用 `UpdatesCard()`、在 `mygo.App.Run()` 之前调用 `setupUpdater()`；开发构建 `Updater.Enabled()==false` 属预期。
+**更新落地与验收边界（2026-12-25）**：更新计划的任务 1–7 已落地代码（`mygo.json`/`CHANGELOG.md`、镜像更新源、`setupUpdater()` 接入点、`/api/updates*`、更新卡片、发布流水线与 `MYGO_UPDATER_PRIVATE_KEY` Secret）；首个正式 Release **`v0.1.0`** 已发布并验证：Actions 三平台产物与 `SHA256SUMS` 齐全、`sha256sum -c` 通过、用 `mygo.json` 公钥独立验证三平台清单 Ed25519 签名（`signature`/`signature2`）通过、真实镜像源下载测试通过；Windows 安装包已完成静默安装/启动/版本与更新端点/卸载冒烟（详见 [软件更新](updates.md) §10）。M4 仍需用安装版完成「下载 → 验签 → 替换 → 重启」端到端升级，并在 M3 设置页构建处调用 `UpdatesCard()`、在 `mygo.App.Run()` 之前调用 `setupUpdater()`；开发构建 `Updater.Enabled()==false` 属预期。
 
 ## 12. 风险与边界
 

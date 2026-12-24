@@ -22,6 +22,8 @@
 # 任务排队 15 分钟后报 "The job was not acquired by Runner of type hosted even after multiple
 # attempts"；darwin/universal 在 Intel runner 上交叉编译两个架构（CGO_ENABLED=0），不依赖 ARM
 # runner，因此改用 macos-15-intel 规避 arm64 队列。
+# 注：`v0.1.0` tag（70e8ca3）内的 workflow 仍是旧的 macos-latest 配置；对 v0.1.0 重跑请用
+# `gh workflow run release.yml -f tag=v0.1.0 --ref main`；后续版本 tag 自带本配置。
 # 产物（以 v0.1.0 为例）：
 #   - model-proxy-0.1.0-{linux-amd64,windows-amd64,darwin-universal}.tar.gz（更新归档）
 #   - model-proxy-setup-0.1.0-amd64.exe、model-proxy_0.1.0_amd64.deb、
