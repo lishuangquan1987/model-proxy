@@ -2,11 +2,13 @@ package workbuddy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -471,5 +473,93 @@ func TestTask7CatalogStoreNilClientUsesDefault(t *testing.T) {
 	cat, err := store.Get(context.Background(), &Auth{AccessToken: "synthetic"}, "", "")
 	if err != nil || cat.Source != core.SourceLive || len(cat.Models) != 1 || cat.Models[0].ID != "nil-client-live" {
 		t.Fatalf("nil HTTP client default: %+v err=%v", cat, err)
+	}
+}
+
+func TestTask7CatalogStoreWaiterRespectsContextDeadline(t *testing.T) {
+	isolateAuthEnv(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFetch := func() { releaseOnce.Do(func() { close(release) }) }
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(started)
+			<-release
+		}
+		_, _ = w.Write(wbTask7LiveModelJSON("catalog-after-wait"))
+	}))
+	t.Cleanup(func() {
+		releaseFetch()
+		srv.Close()
+	})
+	store := &CatalogStore{
+		client: srv.Client(), baseURL: srv.URL, cacheDir: t.TempDir(),
+	}
+	type result struct {
+		cat core.Catalog
+		err error
+	}
+	firstDone := make(chan result, 1)
+	go func() {
+		cat, err := store.Get(context.Background(), &Auth{AccessToken: "first-token"}, "", "")
+		firstDone <- result{cat: cat, err: err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first catalog Get did not reach upstream")
+	}
+
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelWait()
+	start := time.Now()
+	_, err := store.Get(waitCtx, &Auth{AccessToken: "second-token"}, "", "")
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting Get err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("waiting Get took %s, want <=200ms", elapsed)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("waiting Get started extra upstream request: calls=%d", calls.Load())
+	}
+
+	waiterDone := make(chan result, 1)
+	go func() {
+		cat, err := store.Get(context.Background(), &Auth{AccessToken: "waiter-token"}, "", "")
+		waiterDone <- result{cat: cat, err: err}
+	}()
+	select {
+	case got := <-waiterDone:
+		t.Fatalf("waiter returned before first fetch released: %+v", got)
+	case <-time.After(20 * time.Millisecond):
+	}
+	releaseFetch()
+	select {
+	case got := <-firstDone:
+		if got.err != nil || got.cat.Source != core.SourceLive || len(got.cat.Models) != 1 || got.cat.Models[0].ID != "catalog-after-wait" {
+			t.Fatalf("first Get after release: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first catalog Get did not finish after release")
+	}
+	select {
+	case got := <-waiterDone:
+		if got.err != nil || got.cat.Source != core.SourceLive || len(got.cat.Models) != 1 || got.cat.Models[0].ID != "catalog-after-wait" {
+			t.Fatalf("queued Get should reuse fresh memory: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued catalog Get did not finish")
+	}
+	cat, err := store.Get(context.Background(), &Auth{AccessToken: "later-token"}, "", "")
+	if err != nil || cat.Source != core.SourceLive || len(cat.Models) != 1 || cat.Models[0].ID != "catalog-after-wait" {
+		t.Fatalf("subsequent Get from cache: %+v err=%v", cat, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("released/follow-up Gets should reuse cache, calls=%d", calls.Load())
 	}
 }

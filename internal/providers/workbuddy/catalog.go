@@ -47,7 +47,8 @@ type rawModel struct {
 // CatalogStore 负责 WorkBuddy /v3/config 的实时拉取与内存/磁盘缓存。
 type CatalogStore struct {
 	mu         sync.Mutex // 仅保护短内存快照与最近来源；不在持锁时读盘或等待网络
-	fetchMu    sync.Mutex // 串行化未命中时的磁盘检查与上游拉取
+	fetchOnce  sync.Once
+	fetchGate  chan struct{} // 零值可用的单槽信号量；等待时可由 ctx.Done 取消
 	client     *http.Client
 	baseURL    string
 	cacheDir   string
@@ -242,6 +243,23 @@ func (c *CatalogStore) publishMemory(cat core.Catalog, now time.Time) {
 	c.mu.Unlock()
 }
 
+func (c *CatalogStore) acquireFetch(ctx context.Context) error {
+	c.fetchOnce.Do(func() { c.fetchGate = make(chan struct{}, 1) })
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case c.fetchGate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *CatalogStore) releaseFetch() {
+	<-c.fetchGate
+}
+
 func (c *CatalogStore) returnStaleOrFallback(stale *core.Catalog, now time.Time) core.Catalog {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -292,8 +310,13 @@ func (c *CatalogStore) get(ctx context.Context, a *Auth, appVersion, cliVersion 
 			return cat, nil
 		}
 	}
-	c.fetchMu.Lock()
-	defer c.fetchMu.Unlock()
+	if err := c.acquireFetch(ctx); err != nil {
+		return core.Catalog{}, err
+	}
+	defer c.releaseFetch()
+	if err := ctx.Err(); err != nil {
+		return core.Catalog{}, err
+	}
 	now = c.currentTime()
 	if !force {
 		// 等锁期间可能已有另一个调用发布了新缓存，避免重复拉取。
