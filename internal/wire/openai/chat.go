@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/lishuangquan/model-proxy/internal/core"
 )
 
@@ -25,7 +27,7 @@ type ToolCall struct {
 	Type     string `json:"type,omitempty"`
 	Function struct {
 		Name      string `json:"name,omitempty"`
-		Arguments string `json:"arguments,omitempty"`
+		Arguments string `json:"arguments"`
 	} `json:"function"`
 }
 
@@ -109,7 +111,9 @@ func encodeMessage(m core.Message) []Message {
 		if len(normal) == 0 {
 			return
 		}
-		out = append(out, encodeMessageParts(role, normal))
+		if msg, ok := encodeMessageParts(role, normal); ok {
+			out = append(out, msg)
+		}
 		normal = nil
 	}
 	for _, p := range m.Parts {
@@ -130,15 +134,11 @@ func encodeMessage(m core.Message) []Message {
 			normal = append(normal, p)
 		}
 	}
-	if len(normal) > 0 {
-		flush()
-	} else if len(out) == 0 {
-		out = append(out, encodeMessageParts(role, nil))
-	}
+	flush()
 	return out
 }
 
-func encodeMessageParts(role string, parts []core.Part) Message {
+func encodeMessageParts(role string, parts []core.Part) (Message, bool) {
 	out := Message{Role: role}
 	var plain strings.Builder
 	var contentParts []any
@@ -176,7 +176,7 @@ func encodeMessageParts(role string, parts []core.Part) Message {
 	case hasText:
 		out.Content = plain.String()
 	}
-	return out
+	return out, hasText || hasImage || len(out.ToolCalls) > 0
 }
 
 type sseChunk struct {
@@ -193,12 +193,200 @@ type sseChunk struct {
 	} `json:"choices"`
 }
 
+type toolCallState struct {
+	index       int
+	id          string
+	idGenerated bool
+	name        string
+	started     bool
+	pendingArgs []string
+}
+
+type toolCallTracker struct {
+	byIndex     map[int]*toolCallState
+	order       []*toolCallState
+	indexByID   map[string]int
+	indexByName map[string]int
+	nextIndex   int
+	current     int
+	hasCurrent  bool
+	emit        func(core.StreamEvent) error
+}
+
+func newToolCallTracker(emit func(core.StreamEvent) error) *toolCallTracker {
+	return &toolCallTracker{
+		byIndex:     map[int]*toolCallState{},
+		indexByID:   map[string]int{},
+		indexByName: map[string]int{},
+		emit:        emit,
+	}
+}
+
+func (t *toolCallTracker) create(index int, tc ToolCall) *toolCallState {
+	id := tc.ID
+	generated := id == ""
+	if generated {
+		id = "call_" + uuid.NewString()
+	}
+	s := &toolCallState{index: index, id: id, idGenerated: generated}
+	t.byIndex[index] = s
+	t.order = append(t.order, s)
+	if index >= t.nextIndex {
+		t.nextIndex = index + 1
+	}
+	return s
+}
+
+func (t *toolCallTracker) allocate(tc ToolCall) *toolCallState {
+	idx := t.nextIndex
+	for t.byIndex[idx] != nil {
+		idx++
+	}
+	t.nextIndex = idx + 1
+	return t.create(idx, tc)
+}
+
+func (t *toolCallTracker) resolve(tc ToolCall) *toolCallState {
+	if tc.Index != nil {
+		idx := *tc.Index
+		if s := t.byIndex[idx]; s != nil {
+			return s
+		}
+		if tc.ID == "" && tc.Function.Name == "" && tc.Function.Arguments == "" {
+			return nil
+		}
+		return t.create(idx, tc)
+	}
+	if tc.ID != "" {
+		if idx, ok := t.indexByID[tc.ID]; ok {
+			if s := t.byIndex[idx]; s != nil {
+				return s
+			}
+		}
+		if t.hasCurrent {
+			if cur := t.byIndex[t.current]; cur != nil && cur.idGenerated && !cur.started {
+				return cur
+			}
+		}
+		return t.allocate(tc)
+	}
+	if tc.Function.Name != "" {
+		if t.hasCurrent {
+			if cur := t.byIndex[t.current]; cur != nil && cur.name == tc.Function.Name {
+				return cur
+			}
+		}
+		for _, s := range t.order {
+			if !s.started && s.name == "" {
+				return s
+			}
+		}
+		if idx, ok := t.indexByName[tc.Function.Name]; ok {
+			if s := t.byIndex[idx]; s != nil {
+				return s
+			}
+		}
+		return t.allocate(tc)
+	}
+	if tc.Function.Arguments == "" {
+		return nil
+	}
+	if t.hasCurrent {
+		if cur := t.byIndex[t.current]; cur != nil {
+			return cur
+		}
+	}
+	return t.allocate(tc)
+}
+
+func (t *toolCallTracker) bind(s *toolCallState, tc ToolCall) {
+	if tc.ID != "" {
+		if s.idGenerated && !s.started {
+			s.id = tc.ID
+			s.idGenerated = false
+		}
+		t.indexByID[tc.ID] = s.index
+		t.indexByID[s.id] = s.index
+	}
+	if tc.Function.Name != "" && s.name == "" {
+		s.name = tc.Function.Name
+		if _, ok := t.indexByName[s.name]; !ok {
+			t.indexByName[s.name] = s.index
+		}
+	}
+}
+
+func (t *toolCallTracker) process(tc ToolCall) error {
+	s := t.resolve(tc)
+	if s == nil {
+		return nil
+	}
+	t.bind(s, tc)
+	t.current = s.index
+	t.hasCurrent = true
+	if err := t.activate(s); err != nil {
+		return err
+	}
+	if tc.Function.Arguments == "" {
+		return nil
+	}
+	if !s.started {
+		s.pendingArgs = append(s.pendingArgs, tc.Function.Arguments)
+		return nil
+	}
+	return t.emitDelta(s, tc.Function.Arguments)
+}
+
+func (t *toolCallTracker) activate(s *toolCallState) error {
+	if s.started || s.name == "" {
+		return nil
+	}
+	s.started = true
+	if err := t.emit(core.StreamEvent{
+		Kind:       core.EventToolCallStart,
+		Index:      intPtr(s.index),
+		ToolCallID: s.id,
+		ToolName:   s.name,
+	}); err != nil {
+		return err
+	}
+	for _, fragment := range s.pendingArgs {
+		if err := t.emitDelta(s, fragment); err != nil {
+			return err
+		}
+	}
+	s.pendingArgs = nil
+	return nil
+}
+
+func (t *toolCallTracker) emitDelta(s *toolCallState, fragment string) error {
+	return t.emit(core.StreamEvent{
+		Kind:       core.EventToolCallDelta,
+		Index:      intPtr(s.index),
+		ToolCallID: s.id,
+		ArgsDelta:  fragment,
+	})
+}
+
+func (t *toolCallTracker) finalize() error {
+	for _, s := range t.order {
+		if !s.started && s.name == "" {
+			return fmt.Errorf("openai SSE: tool call index %d has no function name", s.index)
+		}
+	}
+	for _, s := range t.order {
+		if err := t.activate(s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // DecodeSSE 读取上游 OpenAI SSE，并把增量解码为统一的流式事件。
 func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 	started := false
 	finished := false
-	callIDByIndex := map[int]string{}
-	startedCalls := map[int]bool{}
+	calls := newToolCallTracker(emit)
 
 	start := func(id, model string) error {
 		if started {
@@ -213,6 +401,9 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 		}
 		// 空流或只有 [DONE] 时也不能发出孤立的 finish。
 		if err := start("", ""); err != nil {
+			return err
+		}
+		if err := calls.finalize(); err != nil {
 			return err
 		}
 		finished = true
@@ -252,35 +443,8 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 					}
 				}
 				for _, tc := range c.Delta.ToolCalls {
-					idx := 0
-					if tc.Index != nil {
-						idx = *tc.Index
-					}
-					if tc.ID != "" {
-						callIDByIndex[idx] = tc.ID
-					}
-					if !startedCalls[idx] && (tc.ID != "" || tc.Function.Name != "") {
-						startedCalls[idx] = true
-						e := core.StreamEvent{
-							Kind:       core.EventToolCallStart,
-							Index:      intPtr(idx),
-							ToolCallID: callIDByIndex[idx],
-							ToolName:   tc.Function.Name,
-						}
-						if err := emit(e); err != nil {
-							return err
-						}
-					}
-					if tc.Function.Arguments != "" {
-						e := core.StreamEvent{
-							Kind:       core.EventToolCallDelta,
-							Index:      intPtr(idx),
-							ToolCallID: callIDByIndex[idx],
-							ArgsDelta:  tc.Function.Arguments,
-						}
-						if err := emit(e); err != nil {
-							return err
-						}
+					if err := calls.process(tc); err != nil {
+						return err
 					}
 				}
 				if c.FinishReason != "" {

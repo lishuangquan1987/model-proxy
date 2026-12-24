@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -255,6 +256,11 @@ func TestEncodeChatRequestTextUsesStringContent(t *testing.T) {
 			},
 			want: "ab",
 		},
+		{
+			name:  "explicit empty text",
+			parts: []core.Part{{Type: core.PartText, Text: ""}},
+			want:  "",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -267,6 +273,22 @@ func TestEncodeChatRequestTextUsesStringContent(t *testing.T) {
 				t.Fatalf("content = %#v, want string %q", messages[0]["content"], tt.want)
 			}
 		})
+	}
+}
+
+func TestEncodeChatRequestDropsMessagesWithoutEncodableContent(t *testing.T) {
+	messages := encodeMessages(t, []core.Message{
+		{Role: core.RoleUser},
+		{Role: core.RoleAssistant, Parts: []core.Part{{Type: core.PartThinking, Text: "history"}}},
+		{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartImage, Image: nil}}},
+		{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartToolCall, ToolCall: nil}}},
+		{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: "kept"}}},
+	})
+	if len(messages) != 1 {
+		t.Fatalf("got %d messages, want only the non-empty one: %+v", len(messages), messages)
+	}
+	if messages[0]["role"] != "user" || messages[0]["content"] != "kept" {
+		t.Fatalf("unexpected message: %+v", messages[0])
 	}
 }
 
@@ -326,6 +348,68 @@ func TestEncodeChatRequestMultimodalContentParts(t *testing.T) {
 		} else if !hasDetail || detail != w.detail {
 			t.Fatalf("content part %d detail = %v, want %q", i, detail, w.detail)
 		}
+	}
+}
+
+func TestEncodeDecodeEmptyToolCallArgumentsRoundTrip(t *testing.T) {
+	b, err := EncodeChatRequest(core.ChatRequest{
+		Model: "hy3",
+		Messages: []core.Message{{
+			Role: core.RoleAssistant,
+			Parts: []core.Part{{
+				Type:     core.PartToolCall,
+				ToolCall: &core.ToolCall{ID: "call_empty", Name: "noop", Arguments: json.RawMessage("")},
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var generic struct {
+		Messages []struct {
+			ToolCalls []map[string]any `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(b, &generic); err != nil {
+		t.Fatal(err)
+	}
+	if len(generic.Messages) != 1 || len(generic.Messages[0].ToolCalls) != 1 {
+		t.Fatalf("encoded tool calls: %s", b)
+	}
+	fn, ok := generic.Messages[0].ToolCalls[0]["function"].(map[string]any)
+	if !ok {
+		t.Fatalf("encoded function: %s", b)
+	}
+	args, ok := fn["arguments"].(string)
+	if !ok || args != "" {
+		t.Fatalf("arguments field = %#v, want explicit empty string; body: %s", fn["arguments"], b)
+	}
+
+	var body struct {
+		Messages []Message `json:"messages"`
+	}
+	if err := json.Unmarshal(b, &body); err != nil {
+		t.Fatal(err)
+	}
+	tc := body.Messages[0].ToolCalls[0]
+	idx := 0
+	tc.Index = &idx
+	chunk, err := json.Marshal(map[string]any{
+		"id":    "cmpl-empty",
+		"model": "hy3",
+		"choices": []any{map[string]any{
+			"delta": map[string]any{"tool_calls": []any{tc}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := decodeAll(t, sse(string(chunk), `[DONE]`))
+	if len(events) != 3 || events[0].Kind != core.EventStart ||
+		events[1].Kind != core.EventToolCallStart || events[1].Index == nil || *events[1].Index != 0 ||
+		events[1].ToolCallID != "call_empty" || events[1].ToolName != "noop" ||
+		events[2].Kind != core.EventFinish || events[2].FinishReason != core.FinishStop {
+		t.Fatalf("round-trip events: %+v", events)
 	}
 }
 
@@ -489,6 +573,234 @@ func TestDecodeSSEIgnoresUsage(t *testing.T) {
 	}
 }
 
+func TestDecodeSSEMissingToolCallIDAndNameFragments(t *testing.T) {
+	stream := sse(
+		`{"id":"cmpl-p","model":"hy3","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"calc","arguments":"}"}}]}}]}`,
+		`[DONE]`,
+	)
+	events := decodeAll(t, stream)
+	if len(events) != 6 || events[0].Kind != core.EventStart ||
+		events[1].Kind != core.EventToolCallStart || events[1].Index == nil || *events[1].Index != 0 ||
+		events[1].ToolName != "calc" {
+		t.Fatalf("events: %+v", events)
+	}
+	generatedID := events[1].ToolCallID
+	if !strings.HasPrefix(generatedID, "call_") || len(generatedID) != len("call_")+36 {
+		t.Fatalf("generated tool call ID = %q, want call_<uuid>", generatedID)
+	}
+	wantDeltas := []string{`{"a":`, `1`, `}`}
+	for i, want := range wantDeltas {
+		d := events[2+i]
+		if d.Kind != core.EventToolCallDelta || d.ArgsDelta != want || d.ToolCallID != generatedID ||
+			d.Index == nil || *d.Index != 0 {
+			t.Fatalf("tool delta %d = %+v, want args %q", i, d, want)
+		}
+	}
+	if events[5].Kind != core.EventFinish || events[5].FinishReason != core.FinishStop {
+		t.Fatalf("finish: %+v", events[5])
+	}
+}
+
+func TestDecodeSSEStoresIDUntilToolNameArrives(t *testing.T) {
+	stream := sse(
+		`{"id":"cmpl-id","model":"hy3","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_real","function":{"arguments":"{\"a\":"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"calc","arguments":"1}"}}]}}]}`,
+		`[DONE]`,
+	)
+	events := decodeAll(t, stream)
+	if len(events) != 5 || events[0].Kind != core.EventStart ||
+		events[1].Kind != core.EventToolCallStart || events[1].Index == nil || *events[1].Index != 0 ||
+		events[1].ToolCallID != "call_real" || events[1].ToolName != "calc" {
+		t.Fatalf("events: %+v", events)
+	}
+	for i, want := range []string{`{"a":`, `1}`} {
+		d := events[2+i]
+		if d.Kind != core.EventToolCallDelta || d.ToolCallID != "call_real" || d.ArgsDelta != want {
+			t.Fatalf("tool delta %d = %+v, want args %q", i, d, want)
+		}
+	}
+	if events[4].Kind != core.EventFinish || events[4].FinishReason != core.FinishStop {
+		t.Fatalf("finish: %+v", events[4])
+	}
+}
+
+func TestDecodeSSERejectsPendingToolCallWithoutName(t *testing.T) {
+	tests := []struct {
+		name   string
+		stream string
+	}{
+		{
+			name:   "ID only before DONE",
+			stream: sse(`{"id":"cmpl-bad","model":"hy3","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{}"}}]}}]}`, `[DONE]`),
+		},
+		{
+			name:   "arguments only before DONE",
+			stream: sse(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":1}"}}]}}]}`, `[DONE]`),
+		},
+		{
+			name:   "pending before EOF",
+			stream: sse(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{}"}}]}}]}`),
+		},
+		{
+			name:   "pending before finish_reason",
+			stream: sse(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var events []core.StreamEvent
+			err := DecodeSSE(bufio.NewReader(strings.NewReader(tt.stream)), func(e core.StreamEvent) error {
+				events = append(events, e)
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "name") {
+				t.Fatalf("DecodeSSE error = %v, want missing function name error", err)
+			}
+			if len(events) != 1 || events[0].Kind != core.EventStart {
+				t.Fatalf("events: %+v", events)
+			}
+		})
+	}
+}
+
+func TestDecodeSSEParallelCallsWithoutIndex(t *testing.T) {
+	stream := sse(
+		`{"id":"cmpl-auto","model":"hy3","choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"alpha","arguments":"{\"a\":"}},{"id":"call_b","function":{"name":"beta","arguments":"{\"b\":"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"arguments":"1}"}},{"id":"call_b","function":{"arguments":"2}"}}]}}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`[DONE]`,
+	)
+	events := decodeAll(t, stream)
+	if len(events) != 8 || events[0].Kind != core.EventStart || events[7].Kind != core.EventFinish ||
+		events[7].FinishReason != core.FinishToolCalls {
+		t.Fatalf("events: %+v", events)
+	}
+	want := []struct {
+		kind  core.EventKind
+		index int
+		id    string
+		name  string
+		args  string
+	}{
+		{kind: core.EventToolCallStart, index: 0, id: "call_a", name: "alpha"},
+		{kind: core.EventToolCallDelta, index: 0, id: "call_a", args: `{"a":`},
+		{kind: core.EventToolCallStart, index: 1, id: "call_b", name: "beta"},
+		{kind: core.EventToolCallDelta, index: 1, id: "call_b", args: `{"b":`},
+		{kind: core.EventToolCallDelta, index: 0, id: "call_a", args: `1}`},
+		{kind: core.EventToolCallDelta, index: 1, id: "call_b", args: `2}`},
+	}
+	for i, w := range want {
+		e := events[1+i]
+		if e.Kind != w.kind || e.Index == nil || *e.Index != w.index || e.ToolCallID != w.id ||
+			e.ToolName != w.name || e.ArgsDelta != w.args {
+			t.Fatalf("event %d = %+v, want %+v", 1+i, e, w)
+		}
+	}
+}
+
+func TestDecodeSSENameFragmentsFillPendingCallsInOrderWithoutIndex(t *testing.T) {
+	stream := sse(
+		`{"id":"cmpl-pending-pair","model":"hy3","choices":[{"delta":{"tool_calls":[{"id":"call_a"},{"id":"call_b"}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"function":{"name":"alpha","arguments":"{\"a\":1}"}},{"function":{"name":"beta","arguments":"{\"b\":2}"}}]}}]}`,
+		`[DONE]`,
+	)
+	events := decodeAll(t, stream)
+	if len(events) != 6 || events[0].Kind != core.EventStart || events[5].Kind != core.EventFinish ||
+		events[5].FinishReason != core.FinishStop {
+		t.Fatalf("events: %+v", events)
+	}
+	want := []struct {
+		kind core.EventKind
+		id   string
+		name string
+		args string
+	}{
+		{kind: core.EventToolCallStart, id: "call_a", name: "alpha"},
+		{kind: core.EventToolCallDelta, id: "call_a", args: `{"a":1}`},
+		{kind: core.EventToolCallStart, id: "call_b", name: "beta"},
+		{kind: core.EventToolCallDelta, id: "call_b", args: `{"b":2}`},
+	}
+	for i, w := range want {
+		e := events[1+i]
+		if e.Kind != w.kind || e.ToolCallID != w.id || e.ToolName != w.name || e.ArgsDelta != w.args {
+			t.Fatalf("event %d = %+v, want %+v", 1+i, e, w)
+		}
+		wantIndex := 0
+		if w.id == "call_b" {
+			wantIndex = 1
+		}
+		if e.Index == nil || *e.Index != wantIndex {
+			t.Fatalf("event %d index = %v, want %d", 1+i, e.Index, wantIndex)
+		}
+	}
+}
+
+func TestDecodeSSEPureArgumentsFollowCurrentToolCall(t *testing.T) {
+	stream := sse(
+		`{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_x","function":{"name":"calc","arguments":"{\"a\":"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"1}"}}]}}]}`,
+		`[DONE]`,
+	)
+	events := decodeAll(t, stream)
+	if len(events) != 5 || events[0].Kind != core.EventStart ||
+		events[1].Kind != core.EventToolCallStart || events[1].Index == nil || *events[1].Index != 1 ||
+		events[1].ToolCallID != "call_x" || events[1].ToolName != "calc" {
+		t.Fatalf("events: %+v", events)
+	}
+	for i, want := range []string{`{"a":`, `1}`} {
+		d := events[2+i]
+		if d.Kind != core.EventToolCallDelta || d.Index == nil || *d.Index != 1 ||
+			d.ToolCallID != "call_x" || d.ArgsDelta != want {
+			t.Fatalf("tool delta %d = %+v, want args %q", i, d, want)
+		}
+	}
+	if events[4].Kind != core.EventFinish || events[4].FinishReason != core.FinishStop {
+		t.Fatalf("finish: %+v", events[4])
+	}
+}
+
+func TestDecodeSSENewNameWithoutIndexAllocatesNextIndex(t *testing.T) {
+	stream := sse(
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"alpha"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"function":{"name":"beta","arguments":"{\"b\":1}"}}]}}]}`,
+		`[DONE]`,
+	)
+	events := decodeAll(t, stream)
+	if len(events) != 5 || events[0].Kind != core.EventStart ||
+		events[1].Kind != core.EventToolCallStart || events[1].Index == nil || *events[1].Index != 0 ||
+		events[1].ToolCallID != "call_a" || events[1].ToolName != "alpha" ||
+		events[2].Kind != core.EventToolCallStart || events[2].Index == nil || *events[2].Index != 1 ||
+		events[2].ToolName != "beta" {
+		t.Fatalf("events: %+v", events)
+	}
+	if !strings.HasPrefix(events[2].ToolCallID, "call_") || len(events[2].ToolCallID) != len("call_")+36 {
+		t.Fatalf("generated tool call ID = %q, want call_<uuid>", events[2].ToolCallID)
+	}
+	if d := events[3]; d.Kind != core.EventToolCallDelta || d.Index == nil || *d.Index != 1 ||
+		d.ToolCallID != events[2].ToolCallID || d.ArgsDelta != `{"b":1}` {
+		t.Fatalf("tool delta = %+v", d)
+	}
+	if events[4].Kind != core.EventFinish || events[4].FinishReason != core.FinishStop {
+		t.Fatalf("finish: %+v", events[4])
+	}
+}
+
+func TestDecodeSSEToolCallWithMissingArguments(t *testing.T) {
+	stream := sse(
+		`{"id":"cmpl-noargs","model":"hy3","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_noargs","function":{"name":"noop"}}]}}]}`,
+		`[DONE]`,
+	)
+	events := decodeAll(t, stream)
+	if len(events) != 3 || events[0].Kind != core.EventStart ||
+		events[1].Kind != core.EventToolCallStart || events[1].Index == nil || *events[1].Index != 0 ||
+		events[1].ToolCallID != "call_noargs" || events[1].ToolName != "noop" ||
+		events[2].Kind != core.EventFinish || events[2].FinishReason != core.FinishStop {
+		t.Fatalf("events: %+v", events)
+	}
+}
+
 func TestDecodeSSEFinishReasonMapping(t *testing.T) {
 	withFinish := func(reason string) string {
 		return sse(
@@ -568,11 +880,61 @@ func TestDecodeSSEAlwaysStartsWithStartAndEndsWithFinish(t *testing.T) {
 
 func TestDecodeSSEPropagatesSinkError(t *testing.T) {
 	sentinel := errors.New("sink unavailable")
-	err := DecodeSSE(
-		bufio.NewReader(strings.NewReader(sse(`{"choices":[{"delta":{"content":"x"}}]}`))),
-		func(core.StreamEvent) error { return sentinel },
+	stream := sse(
+		`{"id":"cmpl-e","model":"hy3","choices":[{"delta":{"reasoning_content":"r","content":"t"}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"calc","arguments":"}"}}]}}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+		`[DONE]`,
 	)
+	full := decodeAll(t, stream)
+	if len(full) != 7 {
+		t.Fatalf("events: %+v", full)
+	}
+	for failAt := 0; failAt < len(full); failAt++ {
+		t.Run(string(rune('0'+failAt)), func(t *testing.T) {
+			seen := 0
+			err := DecodeSSE(
+				bufio.NewReader(strings.NewReader(stream)),
+				func(core.StreamEvent) error {
+					if seen == failAt {
+						return sentinel
+					}
+					seen++
+					return nil
+				},
+			)
+			if !errors.Is(err, sentinel) {
+				t.Fatalf("failAt %d: DecodeSSE error = %v, want %v", failAt, err, sentinel)
+			}
+			if seen != failAt {
+				t.Fatalf("failAt %d: delivered %d events", failAt, seen)
+			}
+		})
+	}
+}
+
+type fixedErrorReader struct {
+	err error
+}
+
+func (r fixedErrorReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func TestDecodeSSEReturnsNonEOFReadError(t *testing.T) {
+	sentinel := errors.New("connection reset")
+	stream := sse(`{"id":"cmpl-r","model":"hy3","choices":[{"delta":{"content":"x"}}]}`)
+	var events []core.StreamEvent
+	r := bufio.NewReader(io.MultiReader(strings.NewReader(stream), fixedErrorReader{err: sentinel}))
+	err := DecodeSSE(r, func(e core.StreamEvent) error {
+		events = append(events, e)
+		return nil
+	})
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("DecodeSSE error = %v, want %v", err, sentinel)
+	}
+	if len(events) != 2 || events[0].Kind != core.EventStart || events[1].Kind != core.EventTextDelta {
+		t.Fatalf("events: %+v", events)
 	}
 }
