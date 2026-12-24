@@ -12,6 +12,9 @@
 # 为什么不传 `mygo build -upload`：三平台并行构建时，mygo 会各自在 dist/installers 生成只含
 # 本平台产物的 SHA256SUMS，上传会互相覆盖；所以各作业只上传产物（排除 mygo 生成的 SHA256SUMS），
 # 最后由 checksums 作业下载本次版本附件、按文件名排序、生成唯一一份 SHA256SUMS。
+# 上传顺序：先上传安装包/归档/脚本，再单独上传 update-*.json。gh release upload 在单条命令
+# 内部并发上传多个资产，不能靠 glob 参数顺序保证“清单最后到达”；拆成两次调用才能保证应用
+# 看到清单时归档与安装包已经在 Release 上。
 #
 # 平台/runner 分配沿用 TOL 实测做法：Linux 与 Windows 都在 ubuntu-latest 上交叉打包
 # （Windows 安装器由 apt 的 nsis / makensis 生成），macOS 用 macos-latest（dmg 需要 hdiutil）。
@@ -148,6 +151,9 @@ jobs:
           TAG: ${{ needs.meta.outputs.tag }}
           # 只在构建步骤注入签名私钥，前面的 go install 等步骤看不到它。
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          # CLI --version 与 /healthz 的 server.Version 是 var，发布构建用 mygo 的额外
+          # ldflags 注入 tag 版本；否则它固定显示 0.1.0。
+          MYGO_LDFLAGS: "-X github.com/lishuangquan/model-proxy/internal/server.Version=${{ needs.meta.outputs.version }}"
         run: |
           set -euo pipefail
           if [ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]; then
@@ -186,9 +192,24 @@ jobs:
             echo "::error::dist/release 为空：没有收集到可上传的产物"
             exit 1
           fi
-          # 同一命令内按文件名顺序上传（install.* → model-proxy-* → update-*.json），
-          # 签名清单在安装包/归档之后到达，应用看到清单时对应文件已经上传。
-          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          # gh release upload 在单条命令内部并发上传多个资产（最多 5 个），不能依赖 glob 参数
+          # 顺序保证清单最后到达。拆成两次调用：先传安装包/归档/脚本，最后单独传签名清单。
+          payload=()
+          manifests=()
+          for f in "${files[@]}"; do
+            case "$(basename "$f")" in
+              update-*.json) manifests+=("$f") ;;
+              *) payload+=("$f") ;;
+            esac
+          done
+          if [ "${#manifests[@]}" -ne 1 ]; then
+            echo "::error::期望恰好 1 个 update-*.json 签名清单，实际 ${#manifests[@]} 个"
+            exit 1
+          fi
+          if [ "${#payload[@]}" -gt 0 ]; then
+            gh release upload "$TAG" "${payload[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+          gh release upload "$TAG" "${manifests[@]}" --repo "$GITHUB_REPOSITORY" --clobber
           for f in "${files[@]}"; do
             echo "- 已上传 \`$(basename "$f")\`" >> "$GITHUB_STEP_SUMMARY"
           done
