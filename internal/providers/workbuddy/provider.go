@@ -1,0 +1,407 @@
+package workbuddy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lishuangquan/model-proxy/internal/core"
+	"github.com/lishuangquan/model-proxy/internal/providers"
+)
+
+// Provider 实现 WorkBuddy 国内版的模型目录、流式聊天、凭据刷新与配置接口。
+type Provider struct {
+	meta        core.Meta
+	client      *http.Client
+	auth        *AuthStore
+	catalog     *CatalogStore
+	locator     *ElectronLocator
+	baseURL     string
+	appVersion  string
+	cliVersion  string
+	authFile    string
+	electronBin string
+	lastErr     string
+	logger      *slog.Logger
+
+	mu            sync.RWMutex
+	refreshMu     sync.Mutex
+	refreshFlight *providerRefreshFlight
+}
+
+type providerRefreshFlight struct {
+	done chan struct{}
+	err  error
+}
+
+type providerConfig struct {
+	AuthFile    string `json:"authFile"`
+	ElectronBin string `json:"electronBin"`
+	AppVersion  string `json:"appVersion"`
+	CLIVersion  string `json:"cliVersion"`
+}
+
+var knownWorkbuddyConfigFields = map[string]struct{}{
+	"enabled": {}, "port": {}, "apiKey": {}, "candidate": {},
+	"authFile": {}, "electronBin": {}, "appVersion": {}, "cliVersion": {},
+}
+
+func parseProviderConfig(raw json.RawMessage, logger *slog.Logger) (providerConfig, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		trimmed = []byte("{}")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return providerConfig{}, fmt.Errorf("parse WorkBuddy config: %w", err)
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if _, ok := knownWorkbuddyConfigFields[key]; !ok {
+			logger.Warn("unknown WorkBuddy config field ignored", "field", key)
+		}
+	}
+	var cfg providerConfig
+	if err := json.Unmarshal(trimmed, &cfg); err != nil {
+		return providerConfig{}, fmt.Errorf("parse WorkBuddy config: %w", err)
+	}
+	return cfg, nil
+}
+
+// New 根据 providers.Deps 与 WorkBuddy 配置块构造 provider。
+func New(deps providers.Deps, raw json.RawMessage) (core.Provider, error) {
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	cfg, err := parseProviderConfig(raw, logger)
+	if err != nil {
+		return nil, err
+	}
+	client := deps.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	locator := &ElectronLocator{}
+	auth := &AuthStore{
+		locator:    locator,
+		client:     client,
+		cacheDir:   deps.DataDir,
+		appVersion: cfg.AppVersion,
+		cliVersion: cfg.CLIVersion,
+	}
+	// authFile/electronBin 只能经受 task 6 新增的 setConfig 入口修改。
+	auth.setConfig(cfg.AuthFile, cfg.ElectronBin)
+	catalog := &CatalogStore{client: client, cacheDir: deps.DataDir}
+	return &Provider{
+		meta:        core.Meta{ID: Kind.ID, Name: Kind.Name, Description: Kind.Description},
+		client:      client,
+		auth:        auth,
+		catalog:     catalog,
+		locator:     locator,
+		appVersion:  cfg.AppVersion,
+		cliVersion:  cfg.CLIVersion,
+		authFile:    cfg.AuthFile,
+		electronBin: cfg.ElectronBin,
+		logger:      logger,
+	}, nil
+}
+
+// Meta 返回 WorkBuddy 的静态标识信息。
+func (p *Provider) Meta() core.Meta { return p.meta }
+
+func (p *Provider) httpClient() *http.Client {
+	if p.client != nil {
+		return p.client
+	}
+	return http.DefaultClient
+}
+
+func (p *Provider) versionSnapshot() (appVersion, cliVersion string) {
+	p.mu.RLock()
+	appVersion, cliVersion = p.appVersion, p.cliVersion
+	p.mu.RUnlock()
+	return appVersion, cliVersion
+}
+
+func (p *Provider) settingsSnapshot() (baseURL, appVersion, cliVersion string) {
+	p.mu.RLock()
+	baseURL, appVersion, cliVersion = p.baseURL, p.appVersion, p.cliVersion
+	p.mu.RUnlock()
+	return baseURL, appVersion, cliVersion
+}
+
+func (p *Provider) statusSnapshot() (authFile, electronBin, lastErr string) {
+	p.mu.RLock()
+	authFile, electronBin, lastErr = p.authFile, p.electronBin, p.lastErr
+	p.mu.RUnlock()
+	return authFile, electronBin, lastErr
+}
+
+func (p *Provider) setLastErr(message string) {
+	cleaned := truncateSummaryBytes(strings.TrimSpace(sanitizeSummary(message)), maxErrorSummaryByteCount)
+	p.mu.Lock()
+	p.lastErr = cleaned
+	p.mu.Unlock()
+}
+
+func (p *Provider) clearLastErr() {
+	p.mu.Lock()
+	p.lastErr = ""
+	p.mu.Unlock()
+}
+
+func (p *Provider) logWarn(message string, err error) {
+	if err == nil {
+		return
+	}
+	logger := p.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	safe := truncateSummaryBytes(strings.TrimSpace(sanitizeSummary(err.Error())), maxErrorSummaryByteCount)
+	logger.Warn(message, "err", safe)
+}
+
+// Status 只读进程内内存态：不读盘、不发网络、不启动 Electron。
+func (p *Provider) Status(ctx context.Context) core.Status {
+	authFile, electronBin, lastErr := p.statusSnapshot()
+	lastErr = truncateSummaryBytes(strings.TrimSpace(sanitizeSummary(lastErr)), maxErrorSummaryByteCount)
+	details := []core.Detail{
+		{Label: "凭据文件", Value: authFile},
+		{Label: "Electron", Value: electronBin},
+	}
+	if p.auth == nil {
+		return core.Status{State: core.StateNeedsLogin, Message: lastErr, Details: details}
+	}
+	p.auth.mu.Lock()
+	a := p.auth.cache
+	p.auth.mu.Unlock()
+	if a == nil {
+		return core.Status{State: core.StateNeedsLogin, Message: lastErr, Details: details}
+	}
+	details = append(details, core.Detail{Label: "格式", Value: formatOf(a.Encrypted)})
+	expired := a.ExpiresAt > 0 && time.Now().UnixMilli() >= a.ExpiresAt
+	if (a.AccessToken == "" && a.RefreshToken == "") || (expired && a.RefreshToken == "") {
+		message := lastErr
+		if message == "" {
+			message = "WorkBuddy login credentials have expired; log in again"
+		}
+		return core.Status{State: core.StateNeedsLogin, Message: message, Details: details}
+	}
+	return core.Status{
+		State:   core.StateReady,
+		Account: maskUID(a.UID),
+		Message: lastErr,
+		Details: details,
+	}
+}
+
+func maskUID(uid string) string {
+	if uid == "" {
+		return ""
+	}
+	runes := []rune(uid)
+	switch {
+	case len(runes) <= 4:
+		return "****"
+	case len(runes) <= 6:
+		return string(runes[:1]) + "****" + string(runes[len(runes)-1:])
+	default:
+		return string(runes[:3]) + "****" + string(runes[len(runes)-3:])
+	}
+}
+
+func formatOf(enc bool) string {
+	if enc {
+		return "encrypted"
+	}
+	return "plaintext"
+}
+
+// Models 返回当前可用模型目录；凭据加载失败仍返回缓存或内置快照，并把错误记录到内存状态。
+func (p *Provider) Models(ctx context.Context) (core.Catalog, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var a *Auth
+	if p.auth == nil {
+		p.setLastErr("WorkBuddy credential store is not initialized")
+	} else {
+		loaded, err := p.auth.Load(ctx)
+		if err != nil {
+			p.setLastErr(err.Error())
+			a = nil
+		} else {
+			a = loaded
+			p.clearLastErr()
+		}
+	}
+	if p.catalog == nil {
+		return fallbackCatalogAt(time.Now().UTC()), nil
+	}
+	appVersion, cliVersion := p.versionSnapshot()
+	cat, err := p.catalog.Get(ctx, a, appVersion, cliVersion)
+	if err != nil {
+		p.setLastErr(err.Error())
+	}
+	return cat, err
+}
+
+func (p *Provider) refreshOnce(ctx context.Context) error {
+	if p.auth == nil {
+		return errors.New("WorkBuddy credential store is not initialized")
+	}
+	if _, err := p.auth.Load(ctx); err != nil {
+		return err
+	}
+	next, err := p.auth.Refresh(ctx)
+	if next == nil {
+		if err == nil {
+			err = errors.New("WorkBuddy token refresh returned no credentials")
+		}
+		return err
+	}
+	if err != nil {
+		p.logWarn("WorkBuddy credential refresh persisted with an error; using refreshed credentials", err)
+	}
+	if p.catalog == nil {
+		return errors.New("WorkBuddy catalog store is not initialized")
+	}
+	appVersion, cliVersion := p.versionSnapshot()
+	_, err = p.catalog.refresh(ctx, next, appVersion, cliVersion)
+	return err
+}
+
+func (p *Provider) runRefresh(flight *providerRefreshFlight, caller context.Context) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(caller), 15*time.Second)
+	defer cancel()
+	err := p.refreshOnce(ctx)
+	if err != nil {
+		p.setLastErr(err.Error())
+	} else {
+		p.clearLastErr()
+	}
+	p.refreshMu.Lock()
+	flight.err = err
+	if p.refreshFlight == flight {
+		p.refreshFlight = nil
+	}
+	close(flight.done)
+	p.refreshMu.Unlock()
+}
+
+// Refresh 刷新凭据并强制重拉模型目录，供 UI 按钮调用；并发调用共享同一个进行中的刷新，超时 15s。
+func (p *Provider) Refresh(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.refreshMu.Lock()
+	if flight := p.refreshFlight; flight != nil {
+		p.refreshMu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	flight := &providerRefreshFlight{done: make(chan struct{})}
+	p.refreshFlight = flight
+	p.refreshMu.Unlock()
+
+	go p.runRefresh(flight, ctx)
+	select {
+	case <-flight.done:
+		return flight.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Diagnose 只读展示内存中已缓存的诊断信息，不启动 Electron、不请求上游、不包含 token。
+func (p *Provider) Diagnose(ctx context.Context) []core.Detail {
+	authFile, electronBin, lastErr := p.statusSnapshot()
+	out := []core.Detail{
+		{Label: "凭据文件", Value: authFile},
+		{Label: "Electron", Value: electronBin},
+	}
+	if p.auth != nil {
+		p.auth.mu.Lock()
+		a := p.auth.cache
+		p.auth.mu.Unlock()
+		if a != nil {
+			out = append(out, core.Detail{Label: "格式", Value: formatOf(a.Encrypted)})
+		}
+	}
+	if p.catalog != nil {
+		if source := p.catalog.cachedSource(); source != "" {
+			out = append(out, core.Detail{Label: "目录来源", Value: source})
+		}
+	}
+	if lastErr != "" {
+		out = append(out, core.Detail{
+			Label: "最近错误",
+			Value: truncateSummaryBytes(strings.TrimSpace(sanitizeSummary(lastErr)), maxErrorSummaryByteCount),
+		})
+	}
+	return out
+}
+
+// ConfigFields 返回 UI 可编辑的 WorkBuddy 配置字段。
+func (p *Provider) ConfigFields() []core.ConfigField {
+	return []core.ConfigField{
+		{Name: "authFile", Label: "凭据文件", Type: "string", Hint: "留空自动探测"},
+		{Name: "electronBin", Label: "Electron 可执行文件", Type: "string", Hint: "留空自动探测"},
+	}
+}
+
+// GetConfig 返回当前可编辑的 WorkBuddy 配置。
+func (p *Provider) GetConfig() json.RawMessage {
+	p.mu.RLock()
+	authFile, electronBin := p.authFile, p.electronBin
+	p.mu.RUnlock()
+	b, _ := json.Marshal(map[string]string{"authFile": authFile, "electronBin": electronBin})
+	return b
+}
+
+// SetConfig 原子更新 authFile/electronBin，并通过 AuthStore.setConfig 同步凭据状态。
+func (p *Provider) SetConfig(ctx context.Context, raw json.RawMessage) error {
+	cfg, err := parseProviderConfig(raw, p.logger)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	if p.auth != nil {
+		p.auth.setConfig(cfg.AuthFile, cfg.ElectronBin)
+	}
+	p.authFile, p.electronBin = cfg.AuthFile, cfg.ElectronBin
+	p.mu.Unlock()
+	return nil
+}
+
+// Close 是幂等的无操作实现；Provider 不持有需要关闭的后台资源。
+func (p *Provider) Close() error { return nil }
+
+var _ core.Provider = (*Provider)(nil)
+var _ core.Refresher = (*Provider)(nil)
+var _ core.Diagnoser = (*Provider)(nil)
+var _ core.Configurable = (*Provider)(nil)

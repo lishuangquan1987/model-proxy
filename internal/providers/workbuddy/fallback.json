@@ -1,0 +1,8 @@
+{
+  "models": [
+    {"id":"hy3","name":"hy3","maxInputTokens":1000000,"maxOutputTokens":128000,"supportsImages":false,"supportsReasoning":true,"reasoning":{"supportedEfforts":["low","medium","high","xhigh","max"]}},
+    {"id":"deepseek-v4.1-flash","name":"DeepSeek-V4.1-Flash","maxInputTokens":1000000,"maxOutputTokens":128000,"supportsImages":true,"supportsReasoning":true,"reasoning":{"supportedEfforts":["low","medium","high","xhigh","max"]}},
+    {"id":"deepseek-v4-pro","name":"DeepSeek-V4-Pro","maxInputTokens":1000000,"maxOutputTokens":50000,"supportsImages":false,"supportsReasoning":true,"reasoning":{"supportedEfforts":["low","medium","high","xhigh","max"]}},
+    {"id":"glm-5.3","name":"GLM-5.3","maxInputTokens":1000000,"maxOutputTokens":48000,"supportsImages":false,"supportsReasoning":true,"reasoning":{"supportedEfforts":["low","medium","high","xhigh","max"]}}
+  ]
+}
