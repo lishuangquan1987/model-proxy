@@ -738,16 +738,23 @@ func TestDecodeSSENameFragmentsFillPendingCallsInOrderWithoutIndex(t *testing.T)
 }
 
 func TestDecodeSSELateIDForGeneratedToolCallWithoutIndex(t *testing.T) {
-	t.Run("late ID aliases current call and args continue", func(t *testing.T) {
+	t.Run("late ID after start is rejected", func(t *testing.T) {
 		stream := sse(
 			`{"id":"cmpl-late","model":"hy3","choices":[{"delta":{"tool_calls":[{"function":{"name":"calc","arguments":"{\"a\":"}}]}}]}`,
 			`{"choices":[{"delta":{"tool_calls":[{"id":"call_real","function":{"arguments":"1"}}]}}]}`,
 			`{"choices":[{"delta":{"tool_calls":[{"id":"call_real","function":{"arguments":"}"}}]}}]}`,
 			`[DONE]`,
 		)
-		events := decodeAll(t, stream)
-		if len(events) != 6 || events[0].Kind != core.EventStart || events[5].Kind != core.EventFinish ||
-			events[5].FinishReason != core.FinishStop {
+		var events []core.StreamEvent
+		err := DecodeSSE(bufio.NewReader(strings.NewReader(stream)), func(e core.StreamEvent) error {
+			events = append(events, e)
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "index") || !strings.Contains(err.Error(), "cannot distinguish") {
+			t.Fatalf("DecodeSSE error = %v, want ambiguous missing-index error", err)
+		}
+		if len(events) != 3 || events[0].Kind != core.EventStart ||
+			events[1].Kind != core.EventToolCallStart || events[2].Kind != core.EventToolCallDelta {
 			t.Fatalf("events: %+v", events)
 		}
 		if events[1].Kind != core.EventToolCallStart || events[1].Index == nil || *events[1].Index != 0 ||
@@ -758,37 +765,57 @@ func TestDecodeSSELateIDForGeneratedToolCallWithoutIndex(t *testing.T) {
 		if !strings.HasPrefix(generatedID, "call_") || len(generatedID) != len("call_")+36 {
 			t.Fatalf("generated tool call ID = %q, want call_<uuid>", generatedID)
 		}
-		for i, want := range []string{`{"a":`, `1`, `}`} {
-			d := events[2+i]
-			if d.Kind != core.EventToolCallDelta || d.Index == nil || *d.Index != 0 ||
-				d.ToolCallID != generatedID || d.ArgsDelta != want {
-				t.Fatalf("tool delta %d = %+v, want args %q on generated ID %q", i, d, want, generatedID)
-			}
+		if d := events[2]; d.Index == nil || *d.Index != 0 || d.ToolCallID != generatedID || d.ArgsDelta != `{"a":` {
+			t.Fatalf("tool delta = %+v, want only the pre-error fragment on generated ID %q", d, generatedID)
 		}
 	})
 
-	t.Run("late ID with same name and args does not restart", func(t *testing.T) {
+	t.Run("late ID with same name after start is rejected", func(t *testing.T) {
 		stream := sse(
 			`{"id":"cmpl-late-same","model":"hy3","choices":[{"delta":{"tool_calls":[{"function":{"name":"calc","arguments":"{\"a\":"}}]}}]}`,
 			`{"choices":[{"delta":{"tool_calls":[{"id":"call_real","function":{"name":"calc","arguments":"1}"}}]}}]}`,
 			`[DONE]`,
 		)
-		events := decodeAll(t, stream)
-		if len(events) != 5 || events[0].Kind != core.EventStart ||
+		var events []core.StreamEvent
+		err := DecodeSSE(bufio.NewReader(strings.NewReader(stream)), func(e core.StreamEvent) error {
+			events = append(events, e)
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "index") || !strings.Contains(err.Error(), "cannot distinguish") {
+			t.Fatalf("DecodeSSE error = %v, want ambiguous missing-index error", err)
+		}
+		if len(events) != 3 || events[0].Kind != core.EventStart ||
 			events[1].Kind != core.EventToolCallStart || events[1].Index == nil || *events[1].Index != 0 ||
-			events[1].ToolName != "calc" || events[4].Kind != core.EventFinish ||
-			events[4].FinishReason != core.FinishStop {
+			events[1].ToolName != "calc" || events[2].Kind != core.EventToolCallDelta {
 			t.Fatalf("events: %+v", events)
 		}
 		generatedID := events[1].ToolCallID
 		if !strings.HasPrefix(generatedID, "call_") || len(generatedID) != len("call_")+36 {
 			t.Fatalf("generated tool call ID = %q, want call_<uuid>", generatedID)
 		}
+		if d := events[2]; d.Index == nil || *d.Index != 0 || d.ToolCallID != generatedID || d.ArgsDelta != `{"a":` {
+			t.Fatalf("tool delta = %+v, want only the pre-error fragment on generated ID %q", d, generatedID)
+		}
+	})
+
+	t.Run("pending call before start still adopts late ID", func(t *testing.T) {
+		stream := sse(
+			`{"id":"cmpl-late-pending","model":"hy3","choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{\"a\":"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"id":"call_real","function":{"name":"calc","arguments":"1}"}}]}}]}`,
+			`[DONE]`,
+		)
+		events := decodeAll(t, stream)
+		if len(events) != 5 || events[0].Kind != core.EventStart ||
+			events[1].Kind != core.EventToolCallStart || events[1].Index == nil || *events[1].Index != 0 ||
+			events[1].ToolCallID != "call_real" || events[1].ToolName != "calc" ||
+			events[4].Kind != core.EventFinish || events[4].FinishReason != core.FinishStop {
+			t.Fatalf("events: %+v", events)
+		}
 		for i, want := range []string{`{"a":`, `1}`} {
 			d := events[2+i]
 			if d.Kind != core.EventToolCallDelta || d.Index == nil || *d.Index != 0 ||
-				d.ToolCallID != generatedID || d.ArgsDelta != want {
-				t.Fatalf("tool delta %d = %+v, want args %q on generated ID %q", i, d, want, generatedID)
+				d.ToolCallID != "call_real" || d.ArgsDelta != want {
+				t.Fatalf("tool delta %d = %+v, want args %q on adopted ID", i, d, want)
 			}
 		}
 	})

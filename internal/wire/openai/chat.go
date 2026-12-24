@@ -246,61 +246,66 @@ func (t *toolCallTracker) allocate(tc ToolCall) *toolCallState {
 	return t.create(idx, tc)
 }
 
-func (t *toolCallTracker) resolve(tc ToolCall) *toolCallState {
+func (t *toolCallTracker) resolve(tc ToolCall) (*toolCallState, error) {
 	if tc.Index != nil {
 		idx := *tc.Index
 		if s := t.byIndex[idx]; s != nil {
-			return s
+			return s, nil
 		}
 		if tc.ID == "" && tc.Function.Name == "" && tc.Function.Arguments == "" {
-			return nil
+			return nil, nil
 		}
-		return t.create(idx, tc)
+		return t.create(idx, tc), nil
 	}
 	if tc.ID != "" {
 		if idx, ok := t.indexByID[tc.ID]; ok {
 			if s := t.byIndex[idx]; s != nil {
-				return s
+				return s, nil
 			}
 		}
 		if t.hasCurrent {
 			if cur := t.byIndex[t.current]; cur != nil && cur.idGenerated {
-				if !cur.started || tc.Function.Name == "" || tc.Function.Name == cur.name {
-					return cur
+				if !cur.started {
+					return cur, nil
+				}
+				if tc.Function.Name == "" || tc.Function.Name == cur.name {
+					// OpenAI/WorkBuddy 标准流都会带 index；省略 index 时无法区分迟到 ID 与新调用，
+					// 这类歧义输入明确拒绝，不猜测归属。
+					return nil, fmt.Errorf("openai SSE: tool call %q has no index; cannot distinguish a late ID from a new call", tc.ID)
 				}
 			}
 		}
-		return t.allocate(tc)
+		return t.allocate(tc), nil
 	}
 	if tc.Function.Name != "" {
 		if t.hasCurrent {
 			if cur := t.byIndex[t.current]; cur != nil && cur.name == tc.Function.Name {
-				return cur
+				return cur, nil
 			}
 		}
 		for _, s := range t.order {
 			if !s.started && s.name == "" {
-				return s
+				return s, nil
 			}
 		}
 		if idx, ok := t.indexByName[tc.Function.Name]; ok {
 			if s := t.byIndex[idx]; s != nil {
-				return s
+				return s, nil
 			}
 		}
-		return t.allocate(tc)
+		return t.allocate(tc), nil
 	}
 	// 无 index/id/name 的纯 args 片段只能视为当前调用的续片；
 	// 多个并行调用都缺这些标识时，上游信息不足以消歧。
 	if tc.Function.Arguments == "" {
-		return nil
+		return nil, nil
 	}
 	if t.hasCurrent {
 		if cur := t.byIndex[t.current]; cur != nil {
-			return cur
+			return cur, nil
 		}
 	}
-	return t.allocate(tc)
+	return t.allocate(tc), nil
 }
 
 func (t *toolCallTracker) bind(s *toolCallState, tc ToolCall) {
@@ -321,7 +326,10 @@ func (t *toolCallTracker) bind(s *toolCallState, tc ToolCall) {
 }
 
 func (t *toolCallTracker) process(tc ToolCall) error {
-	s := t.resolve(tc)
+	s, err := t.resolve(tc)
+	if err != nil {
+		return err
+	}
 	if s == nil {
 		return nil
 	}
