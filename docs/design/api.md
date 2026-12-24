@@ -16,7 +16,7 @@
 | --- | --- | --- | --- |
 | GET | `/api/state` | — | `StateView`（UI 2s 轮询） |
 | GET | `/api/config` | — | 主配置（`apiKey` 脱敏） |
-| PUT | `/api/config` | 主配置 JSON（部分字段） | 按热生效矩阵应用并返回最新配置；`host/port` 绑定失败保留旧配置并返回错误。当前实现只应用 `server` 与 `usage`（`server.host/port` 持久化，运行中不重绑监听；`usage.retentionDays` 写入 Store 内存值，下一次 Reload/跨日维护生效）；`providers`/`models`/`ui` 由各自管理端点（M3）负责，本端点静默忽略并返回当前实际值，不会把脱敏的 `"****"` 写回真实 key |
+| PUT | `/api/config` | 主配置 JSON（部分字段） | 按热生效矩阵应用并返回最新配置；`host/port` 绑定失败保留旧配置并返回错误。当前实现应用 `server`、`usage` 与 `ui`（`server.host/port` 持久化，运行中不重绑监听；`usage.retentionDays` 写入 Store 内存值，下一次 Reload/跨日维护生效；`ui.theme` 仅接受 `system|light|dark`，非法值 400 且不改配置；`ui.autoCheckUpdates` 原子落盘，设置页的自动检查开关仍直接读写 updater 插件偏好）；`providers`/`models` 由各自管理端点（M3 后续）负责，本端点静默忽略并返回当前实际值，不会把脱敏的 `"****"` 写回真实 key |
 | GET | `/api/providers` | — | `[]ProviderView` |
 | PATCH | `/api/providers/{id}` | `{"enabled":bool}` | 最新 `ProviderView`；禁用走 10s draining，先返回 `stopping:true` |
 | GET | `/api/providers/{id}/models` | — | `ProviderModelsView` |

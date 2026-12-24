@@ -34,7 +34,7 @@ func TestRunVersionAndHelp(t *testing.T) {
 func TestRunRejectsInvalidPortBeforeWritingConfig(t *testing.T) {
 	dir := t.TempDir()
 	var stdout, stderr bytes.Buffer
-	err := run([]string{"--data-dir", dir, "--port", "70000"}, &stdout, &stderr)
+	err := run([]string{"--data-dir", dir, "--port", "70000", "--headless"}, &stdout, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "invalid port") {
 		t.Fatalf("run(--port 70000) error = %v, want invalid port", err)
 	}
@@ -46,7 +46,7 @@ func TestRunRejectsInvalidPortBeforeWritingConfig(t *testing.T) {
 func TestRunRejectsNonLoopbackWithoutKeyBeforeWritingConfig(t *testing.T) {
 	dir := t.TempDir()
 	var stdout, stderr bytes.Buffer
-	err := run([]string{"--data-dir", dir, "--host", "0.0.0.0"}, &stdout, &stderr)
+	err := run([]string{"--data-dir", dir, "--host", "0.0.0.0", "--headless"}, &stdout, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "non-loopback") {
 		t.Fatalf("run(--host 0.0.0.0) error = %v, want non-loopback check", err)
 	}
