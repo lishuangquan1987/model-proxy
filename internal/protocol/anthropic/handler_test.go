@@ -890,6 +890,326 @@ func TestAnthropicMessagesNonStreamInvalidToolArgumentsAreHandled(t *testing.T) 
 	}
 }
 
+func anthropicTextBlock(text string) map[string]any {
+	return map[string]any{"type": "text", "text": text}
+}
+
+func anthropicThinkingBlock(text, signature string) map[string]any {
+	return map[string]any{"type": "thinking", "thinking": text, "signature": signature}
+}
+
+func anthropicToolBlock(id, name string, input map[string]any) map[string]any {
+	return map[string]any{"type": "tool_use", "id": id, "name": name, "input": input}
+}
+
+// anthropicStreamContent 把 Anthropic SSE 还原成与聚合响应相同形状的 content 块，
+// 用来比较 stream:true 与 stream:false 的块顺序和内容是否一致。
+func anthropicStreamContent(t *testing.T, body string) []map[string]any {
+	t.Helper()
+	events := anthropicSSEEvents(t, body)
+	anthropicAssertSequentialBlocks(t, events)
+	content := make([]map[string]any, 0)
+	var current map[string]any
+	var partial strings.Builder
+	currentIndex := -1
+	for _, e := range events {
+		switch e.Name {
+		case "content_block_start":
+			currentIndex = anthropicJSONNumber(t, e.Data["index"])
+			raw, err := json.Marshal(e.Data["content_block"])
+			if err != nil {
+				t.Fatalf("marshal content_block: %v", err)
+			}
+			var block map[string]any
+			if err := json.Unmarshal(raw, &block); err != nil {
+				t.Fatalf("decode content_block: %v", err)
+			}
+			current = block
+			partial.Reset()
+			content = append(content, current)
+		case "content_block_delta":
+			if current == nil {
+				t.Fatalf("content_block_delta without open block: %v", e.Data)
+			}
+			delta := e.Data["delta"].(map[string]any)
+			switch delta["type"] {
+			case "text_delta":
+				current["text"] = current["text"].(string) + delta["text"].(string)
+			case "thinking_delta":
+				current["thinking"] = current["thinking"].(string) + delta["thinking"].(string)
+			case "signature_delta":
+				current["signature"] = current["signature"].(string) + delta["signature"].(string)
+			case "input_json_delta":
+				partial.WriteString(delta["partial_json"].(string))
+			default:
+				t.Fatalf("unexpected delta type: %v", delta["type"])
+			}
+		case "content_block_stop":
+			if current == nil {
+				t.Fatalf("content_block_stop without open block: %v", e.Data)
+			}
+			if current["type"] == "tool_use" {
+				input := map[string]any{}
+				if s := partial.String(); s != "" {
+					if err := json.Unmarshal([]byte(s), &input); err != nil {
+						t.Fatalf("tool block %d partial_json %q is not a JSON object: %v", currentIndex, s, err)
+					}
+				}
+				current["input"] = input
+			}
+			partial.Reset()
+			current = nil
+		}
+	}
+	if current != nil {
+		t.Fatalf("block %d was never stopped", currentIndex)
+	}
+	return content
+}
+
+func anthropicNonStreamContent(t *testing.T, body []byte) []map[string]any {
+	t.Helper()
+	resp := anthropicDecodeMap(t, body)
+	raw, ok := resp["content"].([]any)
+	if !ok {
+		t.Fatalf("content = %#v, want array", resp["content"])
+	}
+	out := make([]map[string]any, 0, len(raw))
+	for i, item := range raw {
+		block, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("content[%d] = %#v, want object", i, item)
+		}
+		out = append(out, block)
+	}
+	return out
+}
+
+// 工具调用与文本/思考交错时，流式输出与 non-stream 聚合必须得到完全相同的
+// content 块顺序与内容：工具块按首次出现顺序输出，之后的内容排在对应工具块之后。
+func TestAnthropicInterleavedContentOrderStreamMatchesNonStream(t *testing.T) {
+	finishTools := core.StreamEvent{Kind: core.EventFinish, FinishReason: core.FinishToolCalls}
+	cases := []struct {
+		name   string
+		events []core.StreamEvent
+		want   []map[string]any
+	}{
+		{
+			name: "text then tool then text",
+			events: []core.StreamEvent{
+				{Kind: core.EventStart, MessageID: "msg_mix1"},
+				{Kind: core.EventTextDelta, Text: "a"},
+				{Kind: core.EventToolCallStart, ToolCallID: "c1", ToolName: "lookup"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: `{"q":1}`},
+				{Kind: core.EventTextDelta, Text: "b"},
+				finishTools,
+			},
+			want: []map[string]any{
+				anthropicTextBlock("a"),
+				anthropicToolBlock("c1", "lookup", map[string]any{"q": float64(1)}),
+				anthropicTextBlock("b"),
+			},
+		},
+		{
+			name: "tool then text",
+			events: []core.StreamEvent{
+				{Kind: core.EventStart, MessageID: "msg_mix2"},
+				{Kind: core.EventToolCallStart, ToolCallID: "c1", ToolName: "lookup"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: `{"q":2}`},
+				{Kind: core.EventTextDelta, Text: "after"},
+				finishTools,
+			},
+			want: []map[string]any{
+				anthropicToolBlock("c1", "lookup", map[string]any{"q": float64(2)}),
+				anthropicTextBlock("after"),
+			},
+		},
+		{
+			name: "thinking then tool then thinking",
+			events: []core.StreamEvent{
+				{Kind: core.EventStart, MessageID: "msg_mix3"},
+				{Kind: core.EventReasoningDelta, Text: "plan"},
+				{Kind: core.EventSignatureDelta, Text: "sig-1"},
+				{Kind: core.EventToolCallStart, ToolCallID: "c1", ToolName: "lookup"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: `{"x":3}`},
+				{Kind: core.EventReasoningDelta, Text: "more"},
+				{Kind: core.EventSignatureDelta, Text: "sig-2"},
+				finishTools,
+			},
+			want: []map[string]any{
+				anthropicThinkingBlock("plan", "sig-1"),
+				anthropicToolBlock("c1", "lookup", map[string]any{"x": float64(3)}),
+				anthropicThinkingBlock("more", "sig-2"),
+			},
+		},
+		{
+			name: "text tool text tool text",
+			events: []core.StreamEvent{
+				{Kind: core.EventStart, MessageID: "msg_mix4"},
+				{Kind: core.EventTextDelta, Text: "a"},
+				{Kind: core.EventToolCallStart, ToolCallID: "c1", ToolName: "one"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: `{"a":1}`},
+				{Kind: core.EventTextDelta, Text: "b"},
+				{Kind: core.EventToolCallStart, ToolCallID: "c2", ToolName: "two"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c2", ArgsDelta: `{"b":2}`},
+				{Kind: core.EventTextDelta, Text: "c"},
+				finishTools,
+			},
+			want: []map[string]any{
+				anthropicTextBlock("a"),
+				anthropicToolBlock("c1", "one", map[string]any{"a": float64(1)}),
+				anthropicTextBlock("b"),
+				anthropicToolBlock("c2", "two", map[string]any{"b": float64(2)}),
+				anthropicTextBlock("c"),
+			},
+		},
+		{
+			name: "tool delta after text keeps coalescing",
+			events: []core.StreamEvent{
+				{Kind: core.EventStart, MessageID: "msg_mix5"},
+				{Kind: core.EventTextDelta, Text: "a"},
+				{Kind: core.EventToolCallStart, ToolCallID: "c1", ToolName: "one"},
+				{Kind: core.EventTextDelta, Text: "b"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: `{"q":1}`},
+				{Kind: core.EventTextDelta, Text: "c"},
+				finishTools,
+			},
+			want: []map[string]any{
+				anthropicTextBlock("a"),
+				anthropicToolBlock("c1", "one", map[string]any{"q": float64(1)}),
+				anthropicTextBlock("bc"),
+			},
+		},
+		{
+			name: "tool then text then tool delta then text",
+			events: []core.StreamEvent{
+				{Kind: core.EventStart, MessageID: "msg_mix6"},
+				{Kind: core.EventToolCallStart, ToolCallID: "c1", ToolName: "one"},
+				{Kind: core.EventTextDelta, Text: "b"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: `{"q":1}`},
+				{Kind: core.EventTextDelta, Text: "c"},
+				finishTools,
+			},
+			want: []map[string]any{
+				anthropicToolBlock("c1", "one", map[string]any{"q": float64(1)}),
+				anthropicTextBlock("bc"),
+			},
+		},
+		{
+			name: "orphan signature after tool is ignored",
+			events: []core.StreamEvent{
+				{Kind: core.EventStart, MessageID: "msg_mix7"},
+				{Kind: core.EventToolCallStart, ToolCallID: "c1", ToolName: "one"},
+				{Kind: core.EventSignatureDelta, Text: "orphan"},
+				{Kind: core.EventTextDelta, Text: "b"},
+				finishTools,
+			},
+			want: []map[string]any{
+				anthropicToolBlock("c1", "one", map[string]any{}),
+				anthropicTextBlock("b"),
+			},
+		},
+		{
+			name: "events after finish are ignored",
+			events: []core.StreamEvent{
+				{Kind: core.EventStart, MessageID: "msg_mix8"},
+				{Kind: core.EventTextDelta, Text: "done"},
+				{Kind: core.EventFinish, FinishReason: core.FinishStop},
+				{Kind: core.EventTextDelta, Text: "late"},
+				{Kind: core.EventToolCallStart, ToolCallID: "c9", ToolName: "late"},
+				{Kind: core.EventFinish, FinishReason: core.FinishToolCalls},
+			},
+			want: []map[string]any{anthropicTextBlock("done")},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			stream := anthropicPostMessages(t, NewMessagesHandler(&anthropicFakeService{chat: anthropicEmitEvents(tc.events...)}, "p"),
+				`{"model":"hy3","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+			if stream.Code != http.StatusOK {
+				t.Fatalf("stream status = %d body=%s", stream.Code, stream.Body.String())
+			}
+			gotStream := anthropicStreamContent(t, stream.Body.String())
+
+			aggregated := anthropicPostMessages(t, NewMessagesHandler(&anthropicFakeService{chat: anthropicEmitEvents(tc.events...)}, "p"),
+				`{"model":"hy3","messages":[{"role":"user","content":"hi"}]}`)
+			if aggregated.Code != http.StatusOK {
+				t.Fatalf("non-stream status = %d body=%s", aggregated.Code, aggregated.Body.String())
+			}
+			gotAggregated := anthropicNonStreamContent(t, aggregated.Body.Bytes())
+
+			if !reflect.DeepEqual(gotStream, gotAggregated) {
+				t.Fatalf("stream content = %#v, non-stream content = %#v", gotStream, gotAggregated)
+			}
+			if !reflect.DeepEqual(gotStream, tc.want) {
+				t.Fatalf("content = %#v, want %#v", gotStream, tc.want)
+			}
+		})
+	}
+}
+
+// 非法工具参数在流式与非流式都回退为空对象 input，且流式不发送非法的
+// input_json_delta；合法参数才发送。
+func TestAnthropicToolArgumentsInvalidFallbackMatchesAcrossModes(t *testing.T) {
+	cases := []struct {
+		name      string
+		args      string
+		wantInput map[string]any
+		wantDelta bool
+	}{
+		{name: "empty arguments", args: "", wantInput: map[string]any{}, wantDelta: false},
+		{name: "whitespace arguments", args: "   ", wantInput: map[string]any{}, wantDelta: false},
+		{name: "tab/newline arguments", args: "\t\n", wantInput: map[string]any{}, wantDelta: false},
+		{name: "malformed JSON", args: `{"a":`, wantInput: map[string]any{}, wantDelta: false},
+		{name: "non-object JSON", args: `"just-a-string"`, wantInput: map[string]any{}, wantDelta: false},
+		{name: "array arguments", args: `[1,2]`, wantInput: map[string]any{}, wantDelta: false},
+		{name: "null arguments", args: `null`, wantInput: map[string]any{}, wantDelta: false},
+		{name: "valid object", args: `{"a":1}`, wantInput: map[string]any{"a": float64(1)}, wantDelta: true},
+		{name: "empty object", args: `{}`, wantInput: map[string]any{}, wantDelta: true},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			events := []core.StreamEvent{
+				{Kind: core.EventStart, MessageID: "msg_args"},
+				{Kind: core.EventToolCallStart, ToolCallID: "c1", ToolName: "worker"},
+				{Kind: core.EventToolCallDelta, ToolCallID: "c1", ArgsDelta: tc.args},
+				{Kind: core.EventFinish, FinishReason: core.FinishToolCalls},
+			}
+			stream := anthropicPostMessages(t, NewMessagesHandler(&anthropicFakeService{chat: anthropicEmitEvents(events...)}, "p"),
+				`{"model":"hy3","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+			if stream.Code != http.StatusOK {
+				t.Fatalf("stream status = %d body=%s", stream.Code, stream.Body.String())
+			}
+			gotStream := anthropicStreamContent(t, stream.Body.String())
+			inputDeltas := 0
+			for _, e := range anthropicFindEvents(anthropicSSEEvents(t, stream.Body.String()), "content_block_delta") {
+				if e.Data["delta"].(map[string]any)["type"] == "input_json_delta" {
+					inputDeltas++
+				}
+			}
+			if (inputDeltas > 0) != tc.wantDelta {
+				t.Fatalf("input_json_delta count = %d, want delta present = %v (args=%q)", inputDeltas, tc.wantDelta, tc.args)
+			}
+
+			aggregated := anthropicPostMessages(t, NewMessagesHandler(&anthropicFakeService{chat: anthropicEmitEvents(events...)}, "p"),
+				`{"model":"hy3","messages":[{"role":"user","content":"hi"}]}`)
+			if aggregated.Code != http.StatusOK {
+				t.Fatalf("non-stream status = %d body=%s", aggregated.Code, aggregated.Body.String())
+			}
+			gotAggregated := anthropicNonStreamContent(t, aggregated.Body.Bytes())
+			want := []map[string]any{anthropicToolBlock("c1", "worker", tc.wantInput)}
+			if !reflect.DeepEqual(gotStream, want) {
+				t.Fatalf("stream content = %#v, want %#v", gotStream, want)
+			}
+			if !reflect.DeepEqual(gotAggregated, want) {
+				t.Fatalf("non-stream content = %#v, want %#v", gotAggregated, want)
+			}
+		})
+	}
+}
+
 func TestAnthropicMessagesNonStreamErrorDiscardsPartialEvents(t *testing.T) {
 	svc := &anthropicFakeService{chat: func(_ context.Context, _ string, _ core.ChatRequest, emit core.EventSink) error {
 		if err := emit(core.StreamEvent{Kind: core.EventStart, MessageID: "msg_partial"}); err != nil {
@@ -1723,8 +2043,6 @@ func TestAnthropicMessagesParseErrorsRecordOnce(t *testing.T) {
 		{name: "tool_use string input", body: `{"model":"m","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"f","input":"x"}]}]}`, wantRequestedModel: "m"},
 		{name: "tool_result missing tool_use_id", body: `{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","content":"ok"}]}]}`, wantRequestedModel: "m"},
 		{name: "tool_result empty tool_use_id", body: `{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"","content":"ok"}]}]}`, wantRequestedModel: "m"},
-		{name: "tool_result missing content", body: `{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1"}]}]}`, wantRequestedModel: "m"},
-		{name: "tool_result null content", body: `{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":null}]}]}`, wantRequestedModel: "m"},
 		{name: "tool_result numeric content", body: `{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":5}]}]}`, wantRequestedModel: "m"},
 		{name: "tool_result non-text block content", body: `{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":[{"type":"image","source":{"type":"url","url":"https://example.test/a.png"}}]}]}]}`, wantRequestedModel: "m"},
 		{name: "tool_result text block missing text", body: `{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":[{"type":"text"}]}]}]}`, wantRequestedModel: "m"},
@@ -2146,6 +2464,46 @@ func TestAnthropicParseRequestAcceptsEmptyContent(t *testing.T) {
 	} {
 		if _, _, _, err := anthropicTestParse(t, body); err != nil {
 			t.Fatalf("parse %s: %v", body, err)
+		}
+	}
+}
+
+// Anthropic 的 tool_result.content 可省略/为 null（空结果）；OpenAI 入站同样按空串处理。
+func TestAnthropicParseRequestToolResultContentOptional(t *testing.T) {
+	for _, body := range []string{
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1"}]}]}`,
+		`{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":null}]}]}`,
+	} {
+		req, _, _, err := anthropicTestParse(t, body)
+		if err != nil {
+			t.Fatalf("parse %s: %v", body, err)
+		}
+		if len(req.Messages) != 1 || len(req.Messages[0].Parts) != 1 {
+			t.Fatalf("messages = %+v", req.Messages)
+		}
+		part := req.Messages[0].Parts[0]
+		if part.Type != core.PartToolResult || part.ToolResult == nil {
+			t.Fatalf("part = %+v, want tool_result", part)
+		}
+		if part.ToolResult.CallID != "t1" || part.ToolResult.Content != "" || part.ToolResult.IsError {
+			t.Fatalf("tool_result = %+v, want call t1 with empty content and is_error=false", part.ToolResult)
+		}
+	}
+}
+
+// 非对象请求体给出稳定的错误消息，不能把内部匿名结构体类型/字段 tag 暴露出去。
+func TestAnthropicParseRequestNonObjectBodyErrorIsStable(t *testing.T) {
+	for _, body := range []string{`[]`, `null`, `"text"`, `5`, `true`} {
+		_, _, _, err := anthropicTestParse(t, body)
+		if err == nil {
+			t.Fatalf("parse %s: want error", body)
+		}
+		var ce *core.Error
+		if !errors.As(err, &ce) || ce.Code != core.CodeInvalidRequest {
+			t.Fatalf("parse %s: error = %T %v, want invalid_request", body, err, err)
+		}
+		if ce.Message != "request body must be a JSON object" {
+			t.Fatalf("parse %s: message = %q", body, ce.Message)
 		}
 	}
 }

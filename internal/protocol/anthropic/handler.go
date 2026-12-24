@@ -175,6 +175,16 @@ type anthropicToolCall struct {
 	args strings.Builder
 }
 
+// pendingItem 是首个工具事件之后按原始事件顺序暂存的输出块。工具参数在
+// finish 前可能交错到达，无法安全地边收边写；首个工具事件之后的文本/思考
+// 也必须排在工具块之后，才能让流式与非流式聚合得到相同的 content 顺序。
+type pendingItem struct {
+	kind      string // tool | text | thinking
+	text      string
+	signature string
+	call      *anthropicToolCall
+}
+
 type anthropicStream struct {
 	svc            core.Service
 	requestedModel string
@@ -193,8 +203,9 @@ type anthropicStream struct {
 	openKind  string
 
 	indexer   *toolIndexer
-	toolCalls map[int]*anthropicToolCall
-	toolOrder []*anthropicToolCall
+	toolPhase bool
+	pending   []*pendingItem
+	toolItems map[int]*pendingItem
 }
 
 func newAnthropicStream(svc core.Service, w http.ResponseWriter, requestedModel string, inputTokens int) *anthropicStream {
@@ -205,7 +216,7 @@ func newAnthropicStream(svc core.Service, w http.ResponseWriter, requestedModel 
 		msgID:          "msg_" + uuid.NewString(),
 		sse:            newSSEWriter(w),
 		indexer:        newToolIndexer(),
-		toolCalls:      map[int]*anthropicToolCall{},
+		toolItems:      map[int]*pendingItem{},
 	}
 }
 
@@ -245,6 +256,10 @@ func (s *anthropicStream) handleEvent(e core.StreamEvent) error {
 		if err := s.ensureStart(); err != nil {
 			return err
 		}
+		if s.toolPhase {
+			s.bufferContent("text", e.Text)
+			return nil
+		}
 		if err := s.ensureBlock("text"); err != nil {
 			return err
 		}
@@ -253,6 +268,10 @@ func (s *anthropicStream) handleEvent(e core.StreamEvent) error {
 		if err := s.ensureStart(); err != nil {
 			return err
 		}
+		if s.toolPhase {
+			s.bufferContent("thinking", e.Text)
+			return nil
+		}
 		if err := s.ensureBlock("thinking"); err != nil {
 			return err
 		}
@@ -260,6 +279,13 @@ func (s *anthropicStream) handleEvent(e core.StreamEvent) error {
 	case core.EventSignatureDelta:
 		if err := s.ensureStart(); err != nil {
 			return err
+		}
+		if s.toolPhase {
+			// 签名只能附着在最近的 thinking 块上；中间夹了工具占位就不再属于它。
+			if n := len(s.pending); n > 0 && s.pending[n-1].kind == "thinking" {
+				s.pending[n-1].signature += e.Text
+			}
+			return nil
 		}
 		if !s.open || s.openKind != "thinking" {
 			// 签名只能附着在当前打开的 thinking 块上；顺序不允许时宁可忽略也不写非法 index。
@@ -270,6 +296,7 @@ func (s *anthropicStream) handleEvent(e core.StreamEvent) error {
 		if err := s.ensureStart(); err != nil {
 			return err
 		}
+		s.toolPhase = true
 		s.addToolEvent(e)
 		return nil
 	case core.EventFinish:
@@ -349,14 +376,24 @@ func (s *anthropicStream) emitDelta(index int, delta map[string]string) error {
 	return s.emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": index, "delta": delta})
 }
 
+// bufferContent 把首个工具事件之后的文本/思考按事件顺序暂存；相邻同类内容合并成一块。
+func (s *anthropicStream) bufferContent(kind, text string) {
+	if n := len(s.pending); n > 0 && s.pending[n-1].kind == kind {
+		s.pending[n-1].text += text
+		return
+	}
+	s.pending = append(s.pending, &pendingItem{kind: kind, text: text})
+}
+
 func (s *anthropicStream) addToolEvent(e core.StreamEvent) {
 	idx := s.indexer.resolve(e)
-	call := s.toolCalls[idx]
-	if call == nil {
-		call = &anthropicToolCall{}
-		s.toolCalls[idx] = call
-		s.toolOrder = append(s.toolOrder, call)
+	item := s.toolItems[idx]
+	if item == nil {
+		item = &pendingItem{kind: "tool", call: &anthropicToolCall{}}
+		s.toolItems[idx] = item
+		s.pending = append(s.pending, item)
 	}
+	call := item.call
 	if e.Kind == core.EventToolCallStart {
 		if e.ToolCallID != "" {
 			call.id = e.ToolCallID
@@ -372,32 +409,73 @@ func (s *anthropicStream) addToolEvent(e core.StreamEvent) {
 	}
 }
 
-// flushTools 在 finish 前按工具调用首次出现的顺序逐个完整写出 tool_use 块，
-// 避免并行/交错的上游工具参数流破坏 Anthropic 的严格顺序内容块契约。
-func (s *anthropicStream) flushTools() error {
-	for _, call := range s.toolOrder {
+// flushPending 在 finish 前按原始事件顺序写出暂存块：工具调用按首次出现顺序
+// 整块输出，其后的文本/思考排在工具块之后，流式与聚合路径由此得到一致的
+// content 顺序，也避免并行/交错的上游工具参数流破坏 Anthropic 的严格块契约。
+func (s *anthropicStream) flushPending() error {
+	for _, item := range s.pending {
 		idx := s.nextIndex
 		s.nextIndex++
-		block := map[string]any{
-			"type":  "tool_use",
-			"id":    call.id,
-			"name":  call.name,
-			"input": map[string]any{},
-		}
-		if err := s.emit("content_block_start", map[string]any{
-			"type":          "content_block_start",
-			"index":         idx,
-			"content_block": block,
-		}); err != nil {
-			return err
-		}
-		if args := call.args.String(); args != "" {
-			if err := s.emitDelta(idx, map[string]string{"type": "input_json_delta", "partial_json": args}); err != nil {
+		switch item.kind {
+		case "tool":
+			call := item.call
+			block := map[string]any{
+				"type":  "tool_use",
+				"id":    call.id,
+				"name":  call.name,
+				"input": map[string]any{},
+			}
+			if err := s.emit("content_block_start", map[string]any{
+				"type":          "content_block_start",
+				"index":         idx,
+				"content_block": block,
+			}); err != nil {
 				return err
 			}
-		}
-		if err := s.emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx}); err != nil {
-			return err
+			// 与聚合路径一致：非法参数不发 input_json_delta，客户端看到的 input 仍是 {}。
+			if args := call.args.String(); strings.TrimSpace(args) != "" {
+				if _, ok := parseToolInput(args); ok {
+					if err := s.emitDelta(idx, map[string]string{"type": "input_json_delta", "partial_json": args}); err != nil {
+						return err
+					}
+				}
+			}
+			if err := s.emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx}); err != nil {
+				return err
+			}
+		case "text":
+			if err := s.emit("content_block_start", map[string]any{
+				"type":          "content_block_start",
+				"index":         idx,
+				"content_block": map[string]any{"type": "text", "text": ""},
+			}); err != nil {
+				return err
+			}
+			if err := s.emitDelta(idx, map[string]string{"type": "text_delta", "text": item.text}); err != nil {
+				return err
+			}
+			if err := s.emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx}); err != nil {
+				return err
+			}
+		case "thinking":
+			if err := s.emit("content_block_start", map[string]any{
+				"type":          "content_block_start",
+				"index":         idx,
+				"content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""},
+			}); err != nil {
+				return err
+			}
+			if err := s.emitDelta(idx, map[string]string{"type": "thinking_delta", "thinking": item.text}); err != nil {
+				return err
+			}
+			if item.signature != "" {
+				if err := s.emitDelta(idx, map[string]string{"type": "signature_delta", "signature": item.signature}); err != nil {
+					return err
+				}
+			}
+			if err := s.emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -411,7 +489,7 @@ func (s *anthropicStream) finish(stopReason, stopSequence string) error {
 	if err := s.closeBlock(); err != nil {
 		return err
 	}
-	if err := s.flushTools(); err != nil {
+	if err := s.flushPending(); err != nil {
 		return err
 	}
 	outputTokens := s.svc.CountOutput(s.events)
@@ -474,6 +552,8 @@ func stopSequenceValue(sequence string) any {
 }
 
 // aggregateAnthropicMessage 按事件顺序聚合非流式响应；工具参数按逻辑 index 拼接后解析成对象 input。
+// 块顺序与流式一致：工具首次出现前的文本/思考按类型成块，工具按首次出现顺序占位，
+// 其后的文本/思考另起新块排在相应工具块之后；finish 之后的事件忽略。
 func aggregateAnthropicMessage(events []core.StreamEvent, requestedModel string, inputTokens, outputTokens int) map[string]any {
 	msgID := "msg_" + uuid.NewString()
 	content := make([]map[string]any, 0)
@@ -488,6 +568,9 @@ func aggregateAnthropicMessage(events []core.StreamEvent, requestedModel string,
 	toolArgs := map[int]*strings.Builder{}
 
 	for _, e := range events {
+		if gotFinish {
+			break
+		}
 		switch e.Kind {
 		case core.EventStart:
 			if !gotEventID && e.MessageID != "" {
@@ -526,6 +609,8 @@ func aggregateAnthropicMessage(events []core.StreamEvent, requestedModel string,
 				toolBlocks[idx] = block
 				toolArgs[idx] = &strings.Builder{}
 				content = append(content, block)
+				// 工具块之后的内容必须另起一块，与流式按首现顺序占位后的输出一致。
+				openKind = ""
 			}
 			if e.Kind == core.EventToolCallStart {
 				if e.ToolCallID != "" {
@@ -540,17 +625,15 @@ func aggregateAnthropicMessage(events []core.StreamEvent, requestedModel string,
 			if e.ArgsDelta != "" {
 				toolArgs[idx].WriteString(e.ArgsDelta)
 			}
-			openKind = "tool_use"
 		case core.EventFinish:
-			if !gotFinish {
-				stopReason, stopSequence = anthropicFinish(e)
-				gotFinish = true
-			}
+			stopReason, stopSequence = anthropicFinish(e)
+			gotFinish = true
 		}
 	}
 
 	for idx, block := range toolBlocks {
-		block["input"] = parseToolInput(toolArgs[idx].String())
+		input, _ := parseToolInput(toolArgs[idx].String())
+		block["input"] = input
 	}
 
 	return map[string]any{
@@ -568,24 +651,24 @@ func aggregateAnthropicMessage(events []core.StreamEvent, requestedModel string,
 	}
 }
 
-// parseToolInput 把工具参数文本解析成 Anthropic 要求的对象 input。
-// 无参数或参数无法构成 JSON 对象时返回空对象，保证响应仍是合法 Anthropic 消息且不 panic。
-func parseToolInput(args string) map[string]any {
+// parseToolInput 把工具参数文本解析成 Anthropic 要求的对象 input。返回的 bool 表示
+// 参数是否为合法 JSON 对象；流式与非流式都用它保证非法参数回退为空对象且不 panic。
+func parseToolInput(args string) (map[string]any, bool) {
 	trimmed := strings.TrimSpace(args)
 	if trimmed == "" {
-		return map[string]any{}
+		return map[string]any{}, true
 	}
 	var value any
 	if err := json.Unmarshal([]byte(trimmed), &value); err != nil {
 		slog.Default().Debug("anthropic: ignoring invalid tool arguments", "bytes", len(trimmed))
-		return map[string]any{}
+		return map[string]any{}, false
 	}
 	object, ok := value.(map[string]any)
 	if !ok || object == nil {
 		slog.Default().Debug("anthropic: tool arguments were not a JSON object", "bytes", len(trimmed))
-		return map[string]any{}
+		return map[string]any{}, false
 	}
-	return object
+	return object, true
 }
 
 // toolIndexer 将缺省的工具调用 Index 按首次出现顺序从 0 分配，
@@ -753,6 +836,10 @@ func parseRequest(r *http.Request) (core.ChatRequest, bool, string, error) {
 		return core.ChatRequest{}, false, "", invalidRequestError("read request body: " + err.Error())
 	}
 	requestedModel := peekRequestedModel(data)
+	if !isJSONObject(data) {
+		// 先拒绝非对象请求体，避免把 Go 匿名结构体类型与字段 tag 暴露到错误消息里。
+		return core.ChatRequest{}, false, requestedModel, invalidRequestError("request body must be a JSON object")
+	}
 
 	var body struct {
 		Model         json.RawMessage `json:"model"`
@@ -1320,7 +1407,9 @@ func parseToolResultBlock(body apiContentBlock) (core.Part, error) {
 
 func parseToolResultContent(raw json.RawMessage) (string, error) {
 	if isAbsentOrNull(raw) {
-		return "", errors.New("content is required")
+		// Anthropic 的 tool_result.content 可省略（表示空结果）；OpenAI 入站同样把
+		// 缺失/null 当空字符串，保持一致。
+		return "", nil
 	}
 	trimmed := bytes.TrimSpace(raw)
 	switch trimmed[0] {
