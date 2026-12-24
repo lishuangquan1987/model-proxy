@@ -1,0 +1,617 @@
+package workbuddy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	activeAuthFileName = "workbuddy-desktop.info"
+	authCacheFileName  = "auth-cache.json"
+)
+
+// errAuthFileAutoNotFound 仅表示自动探测没有找到桌面端凭据；显式指定路径失败使用独立错误。
+var errAuthFileAutoNotFound = errors.New("WorkBuddy auth file not found; log in to the WorkBuddy desktop app or set WORKBUDDY_AUTH_FILE")
+
+// errGlobalWorkBuddy 是 v1 对 Global 凭据的统一拒绝提示。
+var errGlobalWorkBuddy = errors.New("当前版本仅支持 WorkBuddy 国内版 (global edition is not supported yet)")
+
+// Auth 是解析后的 WorkBuddy 登录凭据；token 只驻留进程内或写入代理自己的 0600 缓存。
+type Auth struct {
+	AccessToken      string `json:"accessToken"`
+	RefreshToken     string `json:"refreshToken"`
+	ExpiresAt        int64  `json:"expiresAt"`        // 毫秒时间戳
+	RefreshExpiresAt int64  `json:"refreshExpiresAt"` // 毫秒时间戳
+	Domain           string `json:"domain"`
+	UID              string `json:"uid"`
+	EnterpriseID     string `json:"enterpriseId"`
+	SourcePath       string `json:"sourcePath"`
+	Encrypted        bool   `json:"encrypted"`
+}
+
+// AuthStore 只读 WorkBuddy 桌面端凭据，按需解密并刷新令牌；刷新结果只写自有缓存。
+type AuthStore struct {
+	mu         sync.Mutex
+	locator    *ElectronLocator
+	client     *http.Client
+	cache      *Auth
+	authFile   string
+	cacheDir   string
+	baseURL    string // 测试可覆盖；默认 https://copilot.tencent.com
+	appVersion string
+	cliVersion string
+
+	cacheFromLoad  bool
+	loadedAuthPath string
+	loadedAuthMod  time.Time
+}
+
+func authCandidateDirsFor(goos, home string, getenv func(string) string) []string {
+	buddyAuthDir := func(dir string) string {
+		return filepath.Join(dir, "CodeBuddyExtension", "Data", "Public", "auth")
+	}
+	switch goos {
+	case "windows":
+		var dirs []string
+		if local := getenv("LOCALAPPDATA"); local != "" {
+			dirs = append(dirs, buddyAuthDir(local))
+		}
+		if appdata := getenv("APPDATA"); appdata != "" {
+			dirs = append(dirs, buddyAuthDir(appdata))
+		}
+		if home != "" {
+			dirs = append(dirs, filepath.Join(home, ".workbuddy", "auth"))
+		}
+		return dirs
+	case "darwin":
+		if home == "" {
+			return nil
+		}
+		return []string{filepath.Join(home, "Library", "Application Support", "CodeBuddyExtension", "Data", "Public", "auth")}
+	case "linux":
+		var dirs []string
+		cfg := getenv("XDG_CONFIG_HOME")
+		if cfg == "" && home != "" {
+			cfg = filepath.Join(home, ".config")
+		}
+		if cfg != "" {
+			dirs = append(dirs, buddyAuthDir(cfg))
+		}
+		data := getenv("XDG_DATA_HOME")
+		if data == "" && home != "" {
+			data = filepath.Join(home, ".local", "share")
+		}
+		if data != "" {
+			dirs = append(dirs, buddyAuthDir(data))
+		}
+		if home != "" {
+			dirs = append(dirs, filepath.Join(home, ".workbuddy", "auth"))
+		}
+		return dirs
+	default:
+		return nil
+	}
+}
+
+func authCandidateDirs() []string {
+	home, _ := os.UserHomeDir()
+	return authCandidateDirsFor(runtime.GOOS, home, os.Getenv)
+}
+
+// authCandidatePaths 是计划接口保留的候选视图：显式环境变量在前，随后是各平台活动凭据路径。
+func authCandidatePaths() []string {
+	var out []string
+	if v := os.Getenv("WORKBUDDY_AUTH_FILE"); v != "" {
+		out = append(out, v)
+	}
+	for _, dir := range authCandidateDirs() {
+		out = append(out, filepath.Join(dir, activeAuthFileName))
+	}
+	return out
+}
+
+func isHistorySnapshotName(name string) bool {
+	if name == activeAuthFileName {
+		return false
+	}
+	if !strings.HasPrefix(name, "workbuddy-desktop.") || !strings.HasSuffix(name, ".info") {
+		return false
+	}
+	if strings.Contains(strings.ToLower(name), "-ai") {
+		return false
+	}
+	middle := strings.TrimSuffix(strings.TrimPrefix(name, "workbuddy-desktop."), ".info")
+	return middle != ""
+}
+
+func explicitAuthFile(path, source string) (string, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("WorkBuddy auth file from %s does not exist: %s", source, path)
+		}
+		return "", fmt.Errorf("stat WorkBuddy auth file from %s: %w", source, err)
+	}
+	if !st.Mode().IsRegular() {
+		return "", fmt.Errorf("WorkBuddy auth file from %s is not a regular file: %s", source, path)
+	}
+	return path, nil
+}
+
+type authFileCandidate struct {
+	path string
+	mod  time.Time
+}
+
+func pickAuthFile() (string, error) {
+	return pickAuthFileWithOverride("")
+}
+
+// pickAuthFileWithOverride 严格按显式 override > WORKBUDDY_AUTH_FILE > 自动探测解析路径。
+// 显式路径缺失或不是普通文件时立即报错，绝不回退到其它文件。
+func pickAuthFileWithOverride(override string) (string, error) {
+	if override != "" {
+		return explicitAuthFile(override, "authFile")
+	}
+	if env := os.Getenv("WORKBUDDY_AUTH_FILE"); env != "" {
+		return explicitAuthFile(env, "WORKBUDDY_AUTH_FILE")
+	}
+
+	var candidates []authFileCandidate
+	for _, dir := range authCandidateDirs() {
+		active := filepath.Join(dir, activeAuthFileName)
+		if st, err := os.Stat(active); err == nil && st.Mode().IsRegular() {
+			candidates = append(candidates, authFileCandidate{active, st.ModTime()})
+			continue
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if !isHistorySnapshotName(entry.Name()) {
+				continue
+			}
+			p := filepath.Join(dir, entry.Name())
+			if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+				candidates = append(candidates, authFileCandidate{p, st.ModTime()})
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return "", errAuthFileAutoNotFound
+	}
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].mod.After(candidates[j].mod) })
+	return candidates[0].path, nil
+}
+
+func isGlobalDomain(domain string) bool {
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	return d == "workbuddy.ai" || strings.HasSuffix(d, ".workbuddy.ai")
+}
+
+func normMillis(v any) int64 {
+	var n int64
+	switch x := v.(type) {
+	case float64:
+		n = int64(x)
+	case float32:
+		n = int64(x)
+	case int:
+		n = int64(x)
+	case int64:
+		n = x
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			n = i
+		} else if f, err := x.Float64(); err == nil {
+			n = int64(f)
+		} else {
+			return 0
+		}
+	default:
+		return 0
+	}
+	if n <= 0 {
+		return 0
+	}
+	if n > 1e11 {
+		return n
+	}
+	if n > 1e9 {
+		return n * 1000
+	}
+	return 0
+}
+
+func strOf(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func authSections(doc map[string]any) (authObj, acctObj map[string]any) {
+	authObj, _ = doc["auth"].(map[string]any)
+	acctObj, _ = doc["account"].(map[string]any)
+	if authObj == nil {
+		authObj = doc
+	}
+	if acctObj == nil {
+		acctObj = doc
+	}
+	return authObj, acctObj
+}
+
+func fieldIsEncrypted(v any) bool {
+	_, ok := v.(map[string]any)
+	return ok
+}
+
+func (s *AuthStore) locateKey(ctx context.Context) ([]byte, error) {
+	if s.locator == nil {
+		s.locator = &ElectronLocator{}
+	}
+	return s.locator.AtRestKey(ctx)
+}
+
+func (s *AuthStore) loadDesktopAuth(ctx context.Context, path string) (*Auth, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read WorkBuddy auth file: %w", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return nil, fmt.Errorf("parse WorkBuddy auth file %s: %w", path, err)
+	}
+	authObj, acctObj := authSections(doc)
+	domain := strOf(authObj["domain"])
+	if isGlobalDomain(domain) {
+		return nil, errGlobalWorkBuddy
+	}
+
+	accessValue := authObj["accessToken"]
+	refreshValue := authObj["refreshToken"]
+	encrypted := fieldIsEncrypted(accessValue) || fieldIsEncrypted(refreshValue)
+	var key []byte
+	if encrypted {
+		key, err = s.locateKey(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("get WorkBuddy at-rest key: %w", err)
+		}
+	}
+	access, err := DecryptJSONValue(key, accessValue)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt WorkBuddy accessToken: %w", err)
+	}
+	refresh, err := DecryptJSONValue(key, refreshValue)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt WorkBuddy refreshToken: %w", err)
+	}
+	return &Auth{
+		AccessToken:      access,
+		RefreshToken:     refresh,
+		ExpiresAt:        normMillis(authObj["expiresAt"]),
+		RefreshExpiresAt: normMillis(authObj["refreshExpiresAt"]),
+		Domain:           domain,
+		UID:              strOf(acctObj["uid"]),
+		EnterpriseID:     strOf(acctObj["enterpriseId"]),
+		SourcePath:       path,
+		Encrypted:        encrypted,
+	}, nil
+}
+
+func (s *AuthStore) readAuthCacheLocked() (*Auth, time.Time, bool) {
+	if s.cacheDir == "" {
+		return nil, time.Time{}, false
+	}
+	path := filepath.Join(s.cacheDir, authCacheFileName)
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return nil, time.Time{}, false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, time.Time{}, false
+	}
+	var auth Auth
+	if err := json.Unmarshal(b, &auth); err != nil {
+		return nil, time.Time{}, false
+	}
+	if auth.AccessToken == "" && auth.RefreshToken == "" {
+		return nil, time.Time{}, false
+	}
+	return &auth, st.ModTime(), true
+}
+
+// chooseAuth 落实凭据比较策略：不同 uid 以桌面端为准；同 uid 优先刷新令牌寿命更长、
+// 其次 access token 更新、最后较近修改的来源。加密桌面凭据读不到 refreshToken 时始终以桌面端为准。
+func chooseAuth(desktop, cached *Auth, desktopMod, cacheMod time.Time) *Auth {
+	if desktop == nil {
+		return cached
+	}
+	if cached == nil {
+		return desktop
+	}
+	if cached.UID != desktop.UID {
+		return desktop
+	}
+	if desktop.Encrypted && desktop.RefreshToken == "" {
+		return desktop
+	}
+	if cached.RefreshExpiresAt != desktop.RefreshExpiresAt {
+		if cached.RefreshExpiresAt > desktop.RefreshExpiresAt {
+			return cached
+		}
+		return desktop
+	}
+	if (cached.RefreshToken != "") != (desktop.RefreshToken != "") {
+		if cached.RefreshToken != "" {
+			return cached
+		}
+		return desktop
+	}
+	if cached.ExpiresAt != desktop.ExpiresAt {
+		if cached.ExpiresAt > desktop.ExpiresAt {
+			return cached
+		}
+		return desktop
+	}
+	if cacheMod.After(desktopMod) {
+		return cached
+	}
+	return desktop
+}
+
+// Load 读取当前账号的 WorkBuddy 凭据。显式配置路径无效时直接返回错误；自动探测不到桌面端文件时
+// 可使用代理自己的 auth-cache（但显式路径缺失不会回退到缓存）。
+func (s *AuthStore) Load(ctx context.Context) (*Auth, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadLocked(ctx)
+}
+
+func (s *AuthStore) loadLocked(ctx context.Context) (*Auth, error) {
+	fresh := s.cache != nil && s.cache.AccessToken != "" && time.Now().UnixMilli() < s.cache.ExpiresAt-5*60*1000
+	// 手动注入的 fresh 缓存没有来源文件可核对，保持计划中的快速路径（Task 7 测试也这样注入）。
+	if fresh && !s.cacheFromLoad {
+		// 显式来源仍须有效；但不为已有内存缓存去重读或自动探测任何凭据。
+		if s.authFile != "" {
+			if _, err := explicitAuthFile(s.authFile, "authFile"); err != nil {
+				return nil, err
+			}
+		} else if env := os.Getenv("WORKBUDDY_AUTH_FILE"); env != "" {
+			if _, err := explicitAuthFile(env, "WORKBUDDY_AUTH_FILE"); err != nil {
+				return nil, err
+			}
+		}
+		if isGlobalDomain(s.cache.Domain) {
+			return nil, errGlobalWorkBuddy
+		}
+		return s.cache, nil
+	}
+
+	path, err := pickAuthFileWithOverride(s.authFile)
+	if err != nil {
+		if errors.Is(err, errAuthFileAutoNotFound) {
+			cached, _, ok := s.readAuthCacheLocked()
+			if !ok && s.cacheFromLoad && s.cache != nil {
+				// 桌面端文件消失时，上一次成功加载或刷新得到的凭据仍是唯一可用来源。
+				cached, ok = s.cache, true
+			}
+			if ok {
+				if isGlobalDomain(cached.Domain) {
+					return nil, errGlobalWorkBuddy
+				}
+				s.cache = cached
+				s.cacheFromLoad = true
+				s.loadedAuthPath = ""
+				s.loadedAuthMod = time.Time{}
+				return cached, nil
+			}
+		}
+		return nil, err
+	}
+
+	// fresh 且来源文件未变化时无需重读、重解密；文件变化（例如桌面端切换账号）则继续比较。
+	if fresh && s.cacheFromLoad {
+		if st, statErr := os.Stat(path); statErr == nil && path == s.loadedAuthPath && st.ModTime().Equal(s.loadedAuthMod) {
+			if isGlobalDomain(s.cache.Domain) {
+				return nil, errGlobalWorkBuddy
+			}
+			return s.cache, nil
+		}
+	}
+
+	desktop, err := s.loadDesktopAuth(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	var desktopMod time.Time
+	if st, err := os.Stat(path); err == nil {
+		desktopMod = st.ModTime()
+	}
+	cached, cacheMod, ok := s.readAuthCacheLocked()
+	if !ok {
+		if s.cacheFromLoad && s.cache != nil {
+			cached = s.cache
+			cacheMod = time.Time{}
+		} else {
+			cached = nil
+		}
+	}
+	chosen := chooseAuth(desktop, cached, desktopMod, cacheMod)
+	if isGlobalDomain(chosen.Domain) {
+		return nil, errGlobalWorkBuddy
+	}
+	s.cache = chosen
+	s.cacheFromLoad = true
+	s.loadedAuthPath = path
+	s.loadedAuthMod = desktopMod
+	return chosen, nil
+}
+
+func (s *AuthStore) writeAuthCacheLocked(auth *Auth) error {
+	if err := os.MkdirAll(s.cacheDir, 0700); err != nil {
+		return err
+	}
+	if err := os.Chmod(s.cacheDir, 0700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(auth)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(s.cacheDir, "auth-cache-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filepath.Join(s.cacheDir, authCacheFileName)); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func applyRefreshHeaders(req *http.Request, auth *Auth, appVersion, cliVersion string) {
+	if appVersion == "" {
+		appVersion = "5.9.3"
+	}
+	ua := "WorkBuddy/" + appVersion + " WorkBuddy/" + appVersion
+	if cliVersion != "" {
+		ua += " CLI/" + cliVersion
+	}
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Authorization", "Bearer "+auth.AccessToken)
+	req.Header.Set("X-IDE-Type", "WorkBuddy")
+	req.Header.Set("X-IDE-Name", "WorkBuddy")
+	req.Header.Set("X-IDE-Version", appVersion)
+	req.Header.Set("X-Product", "SaaS")
+	if auth.UID != "" {
+		req.Header.Set("X-User-Id", auth.UID)
+	} else {
+		req.Header.Set("X-No-User-Id", "1")
+	}
+	if auth.EnterpriseID != "" {
+		req.Header.Set("X-Enterprise-Id", auth.EnterpriseID)
+	} else {
+		req.Header.Set("X-No-Enterprise-Id", "1")
+	}
+	if auth.Domain != "" {
+		req.Header.Set("X-Domain", auth.Domain)
+	} else {
+		req.Header.Set("X-No-Department-Info", "1")
+	}
+}
+
+// Refresh 用当前 refreshToken 换取新令牌，只写自有 auth-cache，绝不回写桌面端文件。
+// 任何失败都不会更新内存或磁盘缓存；错误信息不包含 token 或响应正文。
+func (s *AuthStore) Refresh(ctx context.Context) (*Auth, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.cache == nil {
+		if _, err := s.loadLocked(ctx); err != nil {
+			return nil, err
+		}
+	}
+	auth := s.cache
+	if auth == nil || auth.RefreshToken == "" {
+		return nil, errors.New("no WorkBuddy refresh token available; log in to the WorkBuddy desktop app")
+	}
+
+	base := s.baseURL
+	if base == "" {
+		base = "https://copilot.tencent.com"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(base, "/")+"/v2/plugin/auth/token/refresh", nil)
+	if err != nil {
+		return nil, fmt.Errorf("create WorkBuddy refresh request: %w", err)
+	}
+	req.Header.Set("X-Refresh-Token", auth.RefreshToken)
+	req.Header.Set("X-Auth-Refresh-Source", "workbuddy")
+	applyRefreshHeaders(req, auth, s.appVersion, s.cliVersion)
+
+	client := s.client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("WorkBuddy token refresh request: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+		return nil, fmt.Errorf("WorkBuddy token refresh failed: HTTP %s", resp.Status)
+	}
+
+	var body struct {
+		Data struct {
+			AccessToken  string  `json:"accessToken"`
+			RefreshToken string  `json:"refreshToken"`
+			ExpiresIn    float64 `json:"expiresIn"`
+			Domain       string  `json:"domain"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
+		return nil, fmt.Errorf("decode WorkBuddy token refresh response: %w", err)
+	}
+	if body.Data.AccessToken == "" {
+		return nil, errors.New("WorkBuddy token refresh response is missing accessToken")
+	}
+
+	next := *auth
+	next.AccessToken = body.Data.AccessToken
+	if body.Data.RefreshToken != "" {
+		next.RefreshToken = body.Data.RefreshToken
+	}
+	if body.Data.Domain != "" {
+		next.Domain = body.Data.Domain
+	}
+	if isGlobalDomain(next.Domain) {
+		return nil, errGlobalWorkBuddy
+	}
+	if body.Data.ExpiresIn > 0 {
+		next.ExpiresAt = time.Now().Add(time.Duration(body.Data.ExpiresIn * float64(time.Second))).UnixMilli()
+	}
+
+	if s.cacheDir != "" {
+		if err := s.writeAuthCacheLocked(&next); err != nil {
+			return nil, fmt.Errorf("write WorkBuddy auth cache: %w", err)
+		}
+	}
+	s.cache = &next
+	return &next, nil
+}
