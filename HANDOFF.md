@@ -1,7 +1,7 @@
 # model-proxy 实施交接（2026-12-25 再次更新：M3 已实现待修订，尚未合并/发布）
 
 > 本文件是工作交接，不是规格；后续优先依据 `agents.md`、`docs/design/` 和两份计划文档继续。
-> **最新状态（2026-12-25 第二轮暂停）**：`main` 仍为 `320de51`（v0.1.0 状态）。M3 桌面主窗口/设置页/应用内更新接线已实现并推送到 `feat/m3-desktop`（独立 worktree，HEAD `e819df6`），但**独立审查未通过，尚未合并 main、尚未发布 v0.2.0、M4 安装版更新 E2E 与 Claude Code E2E 均未做**。请先读 **§12**（本轮详细交接、审查结论、待办与发布/E2E 步骤）；§9–§11 是上一轮 v0.1.0 的状态与依据，其中“M3 未接线”等已过期；§3–§8 是更早历史。§2 的约束仍适用。
+> **最新状态（2026-12-25 第二轮暂停）**：`main` 的**代码/CI 基线为 `320de51`**（v0.1.0 状态），当前 main HEAD 只在 320de51 之上追加了 HANDOFF 文档提交（以 `git log` 为准；无代码变化）。M3 桌面主窗口/设置页/应用内更新接线已实现并推送到 `feat/m3-desktop`（独立 worktree，HEAD `e819df6`），但**独立审查未通过，尚未合并 main、尚未发布 v0.2.0、M4 安装版更新 E2E 与 Claude Code E2E 均未做**。请先读 **§12**（本轮详细交接、审查结论、待办与发布/E2E 步骤）；§9–§11 是上一轮 v0.1.0 的状态与依据，其中“M3 未接线”等已过期；§3–§8 是更早历史。§2 的约束仍适用。
 
 ## 1. 当前路径与状态（2026-12-25 最终）
 
@@ -217,7 +217,7 @@ git diff --check
 
 ### 12.1 一眼看懂当前状态
 
-- **`main` = `320de51`**（v0.1.0 状态；本轮没有改动 main 代码/CI；本 HANDOFF 的 §12 是暂停后追加的文档提交）。
+- **`main` 代码基线 = `320de51`**（v0.1.0 状态；本轮没有改动 main 代码/CI；当前 main HEAD 在 320de51 之上只有 HANDOFF 文档提交）。因此 main 与 feature 分支历史已分叉（main 多了文档提交），**不能用 `git merge --ff-only feat/m3-desktop` 直接快进**；见 §12.5 第 5 步的合并办法。
 - **M3 实现分支**：`feat/m3-desktop`，worktree `E:\Project2026\model-proxy\.agents\worktrees\m3-desktop`，HEAD **`e819df6`**，已推送（`origin/feat/m3-desktop` = `e819df6`），工作树 clean。
 - **已实现但未合并**：桌面主窗口、概览/统计/日志/设置页、Provider 只读页、主题持久化（`ui.theme` 经 `PUT /api/config`）、托盘/单实例（仅桌面）、优雅关闭、`setupUpdater()` 在 `App.Run()` 前调用、设置页 `UpdatesCard()`、`PUT /api/config` 的 `ui` 字段。
 - **未完成**：独立审查**未通过**（2 P1 / 5 P2；P1 之一已修复，另一个仍待修）；未合并 main；未发布 v0.2.0；**M4 安装版更新 E2E 完全未开始**（v0.1.0 安装版是 headless 旧版，不能自更新）；**Claude Code E2E 完全未运行**（Claude Code 已临时安装到 `%TEMP%`）。
@@ -260,7 +260,7 @@ git diff --check
   - 开发构建 `--headless --port 5691`：`/api/updates` 与 `/api/updates/check` 均 `{"currentVersion":"0.1.0","autoCheck":false}` → headless 降级/不注册 updater。
 - `internal/ui` 用 `ui.NewTester` 渲染并断言主窗口、设置页（含 `UpdatesCard`）、Provider 概览/接入、统计/日志、主题重建；`TestUpdatesSubscriptionDoesNotAccumulateOnThemeRebuild` 模拟 themeRev 重建和离页回页，`updater.OnChange` 订阅计数保持 1；`TestThemeRevAppliesNewTheme` 用像素断言重建后真的变为暗色底（对应审查 P1-1 的修复）。
 - 临时截图目检（在 `%TEMP%\model-proxy-m3\shots\`，未入库）：`overview-light-820.png`、`overview-dark-820.png`、`settings-light-1500.png`、`settings-dark-1500.png`；布局/文字正常。离线 Tester 渲染**不等于**真实窗口/鼠标键盘验证。
-- 推送：Windows `git push` 到 github.com 首次 443 失败、重试成功；`git ls-remote` 已确认 `origin/feat/m3-desktop=e819df6`、`origin/main=320de51`。main/feature worktree 在暂停时 clean；无 model-proxy 进程遗留（WorkBuddy 进程在运行）。
+- 推送：Windows `git push` 到 github.com 首次 443 失败、重试成功；`origin/feat/m3-desktop=e819df6` 已确认；HANDOFF 提交前 `origin/main=320de51`，之后 main 只追加 HANDOFF 文档提交（暂停时已推送，见 `git log origin/main`）。main/feature worktree 在暂停时 clean；无 model-proxy 进程遗留（WorkBuddy 进程在运行）。
 - **CUA 尝试**：`cua.getCapabilities()` 正常（windows、sessionLocked=false、systemInput=true）；`cua.getApp(<TEMP exe>)` 报 `APP_ACCESS_TIMED_OUT`（等待授权无响应）。后续没有重试 CUA（遵循“不要自行重试”）；真实托盘隐藏/恢复、主题分段点击、更新窗口按钮点击均**未验证**。下一步若仍需要这些交互，需用户重新授予 CUA 应用权限。
 
 ### 12.4 独立审查结论与逐项处置（必读）
@@ -291,7 +291,10 @@ git diff --check
 2. 修 P1-2；逐项决定/修 P2-1/2/3/5（建议本轮修）；P2-4 明确文档/实现决策；补相应测试。修改使用专用编辑工具（不要用 PowerShell 重定向写源文件；`gofmt` 可以）。
 3. 重跑：`gofmt -l .`、`go vet ./...`、`go test ./... -count=1 -timeout 10m`（workbuddy ~2min；updates 镜像时序偶发可单测重跑并记录）、`mygo vet .`。若改了 API/行为同步 `docs/design`。
 4. **重新启动一个全新无上下文、未参与实现的审查子智能体**审 `320de51..新HEAD` 并给出通过结论（不要复用本次未完成复审的 reviewer 结论；可以新开 subagent）。逐项核实、修复、复审直到通过。
-5. 审查通过后：在 main worktree（`E:\Project2026\model-proxy`，当前 clean、`320de51`）执行 `git merge --ff-only feat/m3-desktop`；`git push origin main`（github.com 偶发 443，重试即可；不要 force-push；不要用旧 worktree 的过时分支 push）。注意 main 上 HANDOFF 文档提交与 feature 分支不相交（feature 未改 HANDOFF.md），ff 应可快进。
+5. 审查通过后：在 main worktree（`E:\Project2026\model-proxy`，当前 clean、代码基线 `320de51` + HANDOFF 文档提交）合并。**注意 main 已比 feature 多一个 HANDOFF 文档提交，`git merge --ff-only feat/m3-desktop` 会失败（不是快进）**；可选：
+   - 在 feature worktree 执行 `git merge main`（把 HANDOFF 文档提交并入 feature，产生一个 merge commit，feature 不改 HANDOFF.md 应无冲突；测试/审查后）→ 回 main worktree `git merge --ff-only feat/m3-desktop`（快进到含文档的 merge commit）→ `git push origin main`（可同时 push feature 分支）；
+   - 或直接在 main worktree `git merge --no-ff feat/m3-desktop`（标准 merge commit）→ push。不要 rebase 已推送的 feature 分支再强推，不要 force-push。
+   github.com 偶发 443，重试即可；不要用旧 worktree 的过时分支 push。
 6. 合并后确认 `origin/main` 与本地一致；保留 `feat/m3-desktop` worktree/分支直到用户决定清理；不要直接删除未确认的工作。
 
 ### 12.6 下一步 B：M4 发布与安装版更新全链路 E2E（未开始，详细步骤）
@@ -332,7 +335,7 @@ git diff --check
 ### 12.8 环境、临时产物与清理
 
 - **本轮重要临时路径**（可清理/备查）：`%TEMP%\model-proxy-m3\`（开发二进制 `model-proxy.exe`、`out*.log`/`err*.log`/`packaged-*.log`、`data*` 测试 data-dir、`shots\` 截图 4 张）；`%TEMP%\claude-code\`（临时 Claude Code 2.1.358）；`%APPDATA%\Model Proxy\updater.json`（本机冒烟/更新插件已写入 `lastCheck`；M4 测试前先备份该目录文件）。worktree 内曾生成 `dist/` 已删除；没有 Git 未跟踪产物。
-- 当前 worktree 列表：`E:\Project2026\model-proxy`（main，`320de51` + 本 HANDOFF 文档提交）、`.agents\worktrees\m3-desktop`（`feat/m3-desktop`，`e819df6` clean）、`.agents\worktrees\implement-model-proxy`（旧分支 `implement-model-proxy`，`497ba38`，保留未动）。合并后清理决定留给用户（不要 force-push/未经确认删分支）。
+- 当前 worktree 列表：`E:\Project2026\model-proxy`（main，代码基线 `320de51` + 本 HANDOFF 文档提交）、`.agents\worktrees\m3-desktop`（`feat/m3-desktop`，`e819df6` clean）、`.agents\worktrees\implement-model-proxy`（旧分支 `implement-model-proxy`，`497ba38`，保留未动）。合并后清理决定留给用户（不要 force-push/未经确认删分支）。
 - **工具链**：Windows Go `/mnt/d/Install/go1.27.3/bin/go.exe`（PowerShell `D:\Install\go1.27.3\bin\go.exe`）、`gofmt.exe`；`GOTOOLCHAIN=local CGO_ENABLED=0`；不要 `-race`；`mygo` CLI 用 `go run github.com/egoist/mygo/cmd/mygo@v1.0.0-beta.13 ...`（Windows 可直接跑；输出到 `dist/`，及时清理）。
 - **gh/git**：Windows `gh` 未登录；WSL `gh` 已登录（`gist, read:org, repo`，无 workflow scope；`gh auth refresh -s workflow` 未执行）。Windows git push 偶发 443 超时，重试成功（本次重试后成功）；WSL git 需按 §9 的 `GIT_DIR=/mnt/e/.../.git/worktrees/...` + `GIT_WORK_TREE=...` 或直接用 main 路径。PowerShell 控制台会把 UTF-8 中文文档显示为乱码，读文档一律用 `read` 工具，不用 `Get-Content` 判断内容；不要用 PowerShell 写源文件（用 write/edit/apply_patch；gofmt 可以）。
 - 密钥：本轮没有读取/打印任何 token、Actions Secret 或私钥；`mygo build` 只在不给 key 下本地冒烟（未签名更新）。`gh` 状态只看到 token 前缀（gh 自身遮罩）。M4 发布签名由 Actions Secret 完成，不需要本地读取私钥。
@@ -340,9 +343,9 @@ git diff --check
 ### 12.9 可直接交给下一任的续接提示词
 
 ```text
-你是 model-proxy 的下一任实现者。先只读 `E:\Project2026\model-proxy\HANDOFF.md`：先看顶部状态说明，再重点读 **§12**（最新暂停交接），按其中 §12.4→§12.5→§12.6→§12.7 的顺序继续。main 仍是 320de51；M3 实现已在独立 worktree `E:\Project2026\model-proxy\.agents\worktrees\m3-desktop` 的分支 `feat/m3-desktop`（HEAD e819df6，已推送，clean），但独立审查未通过且未合并。不要直接从 main 改代码。
+你是 model-proxy 的下一任实现者。先只读 `E:\Project2026\model-proxy\HANDOFF.md`：先看顶部状态说明，再重点读 **§12**（最新暂停交接），按其中 §12.4→§12.5→§12.6→§12.7 的顺序继续。main 的代码基线是 320de51（当前 main HEAD 另有 HANDOFF 文档提交）；M3 实现已在独立 worktree `E:\Project2026\model-proxy\.agents\worktrees\m3-desktop` 的分支 `feat/m3-desktop`（HEAD e819df6，已推送，clean），但独立审查未通过且未合并。不要直接从 main 改代码。
 
-第一步：在 m3-desktop worktree 中处理 §12.4 的审查问题——P1-2（--headless 未参与单实例锁，合并前必须修）以及 P2-1/2/3/5（建议修）与 P2-4（明确双事实源决策）；补测试；重跑 gofmt/go vet/go test ./.../mygo vet；再启动全新无上下文子智能体复审 `320de51..新HEAD`，修复复审直到通过。P1-1（系统主题）已在 5f47848 修复（需复审）。通过后按 §12.5 用 ff 合并 main 并推送到 origin main（git push 偶发 443 超时，重试；不要 force-push）。不要跳过独立审查。
+第一步：在 m3-desktop worktree 中处理 §12.4 的审查问题——P1-2（--headless 未参与单实例锁，合并前必须修）以及 P2-1/2/3/5（建议修）与 P2-4（明确双事实源决策）；补测试；重跑 gofmt/go vet/go test ./.../mygo vet；再启动全新无上下文子智能体复审 `320de51..新HEAD`，修复复审直到通过。P1-1（系统主题）已在 5f47848 修复（需复审）。通过后按 §12.5 合并 main 并推送（main 已有 HANDOFF 文档提交，不能直接 ff-only；先在 feature 合并 main 再 ff main，或 main 上 no-ff merge；git push 偶发 443 超时，重试；不要 force-push）。不要跳过独立审查。
 
 第二步：按 §12.6 做 M4：先 v0.2.0（M3 基线）发布，再 v0.2.1（更新目标）/v0.2.2（回滚目标）；CHANGELOG 每版先有 `## x.y.z`；tag 从 main 打、用 WSL gh release create（正式版），等 Actions meta/三平台 build/checksums 全绿；核对附件/SHA256SUMS/独立 Ed25519 验签/镜像回源。本机安装 v0.2.0 后用真实 updater 完成 `Check→镜像下载→验签→替换→重启` 与失败回滚。CUA 授权超时，优先用 MyGo updater 的 AutomaticDownloads 后台路径（§12.6 详情）+ 停止旧进程后重启动；更新窗口按钮/托盘交互未经 CUA 验证，必须如实注明。证据写进 docs/design/updates.md §12。v0.1.0 安装版是 headless 旧版不能自更新；已发布 tag 不可变，绝不原地重建；workflow 不要改回 macos-latest。
 
