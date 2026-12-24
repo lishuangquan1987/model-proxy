@@ -1,0 +1,128 @@
+# 管理 API 契约
+
+本文是 [架构设计](design.md) 第 3/4 节与 [界面与交互设计](ui.md) 的控制面契约定稿（A26）。MyGo 窗口启动时同时启动 Gin 监听 5678，桌面 UI 与外部调用共用 `/api/*` 作为唯一控制面（后台 goroutine 异步请求 + `win.Update` 回写，主线程绝不同步发 HTTP）；管理服务同进程直连 gateway/service。
+
+## 1. 通用约定
+
+- 前缀 `/api`，JSON 请求与响应，UTF-8。
+- 统一错误体：`{"error":{"code":"...","message":"..."}}`，`code` 对齐 `core.ErrorCode`（见 [核心接口](interfaces.md) 第 5.1 节）；HTTP 状态码与 `core.Code` 映射一致。
+- 鉴权：`server.apiKey` 非空时，`/api/*`、`/healthz`、`/{provider}/v1/*` 及逃生口 `/v1/*` 均校验 `Authorization: Bearer <key>` 或 `x-api-key`；`server.apiKey` 非空时不再校验 `Host` 头。`providers.<id>.apiKey` 仅覆盖该 provider 的数据面，不作用于 `/api/*` 与 `/healthz`。`server.apiKey` 为空且仅监听回环时免鉴权，但校验 `Host` 头仅允许 `localhost` / `127.0.0.1` / `[::1]` 防 DNS rebinding。非回环且 `server.apiKey` 为空时拒绝保存配置/启动。
+- `apiKey` 响应固定脱敏为 `"****"`（未设置返回 `""`）；PUT 中字段缺省、`""` 或 `"****"` 均表示不改（整份配置回写安全），`"__clear__"` 表示清空。
+- 配置写入统一原子落盘：临时文件 + fsync + `os.Rename` + 进程内串行锁。
+
+## 2. 端点清单
+
+| 方法 | 路径 | 请求 | 响应说明 |
+| --- | --- | --- | --- |
+| GET | `/api/state` | — | `StateView`（UI 2s 轮询） |
+| GET | `/api/config` | — | 主配置（`apiKey` 脱敏） |
+| PUT | `/api/config` | 主配置 JSON（部分字段） | 按热生效矩阵应用并返回最新配置；`host/port` 绑定失败保留旧配置并返回错误 |
+| GET | `/api/providers` | — | `[]ProviderView` |
+| PATCH | `/api/providers/{id}` | `{"enabled":bool}` | 最新 `ProviderView`；禁用走 10s draining，先返回 `stopping:true` |
+| GET | `/api/providers/{id}/models` | — | `ProviderModelsView` |
+| PATCH | `/api/providers/{id}/models` | `{"disabled":[...],"aliases":{...}}` | 校验别名循环/冲突后原子写入并即时生效，返回最新 `ProviderModelsView` |
+| POST | `/api/providers/{id}/refresh` | — | 调 `core.Refresher`，超时 15s、防重入；返回最新 `ProviderView` |
+| POST | `/api/providers/{id}/diagnose` | — | 调 `core.Diagnoser`，返回 `{"details":[core.Detail]}`（不含 token） |
+| POST | `/api/providers/{id}/test` | — | 测试连通；返回 `TestResultView`；计入 usage |
+| GET | `/api/providers/{id}/config` | — | `{"fields":[core.ConfigField],"values":{...}}` |
+| PATCH | `/api/providers/{id}/config` | provider 配置字段 JSON（仅 `Readonly=false`） | 调 `core.Configurable.SetConfig()`，原子落盘并重建 provider（10s 宽限），返回最新配置视图 |
+| POST | `/api/discovery/scan` | — | 重新并行扫描（每个 Detector 2s 超时），返回 `[]ProviderView` |
+| GET | `/api/logs` | `limit=200&offset=0&provider=&status=&protocol=&model=` | `{"items":[UsageRecord],"total":int}` |
+| GET | `/api/logs/stream` | 同上筛选参数 | SSE `event: log` + `data: <UsageRecord JSON>` 实时推送新日志行（HTTP，非 WebSocket） |
+| GET | `/api/logs/debug` | — | `{"items":[...]}`，读取 `usage.debugDetails` 内存环形缓冲（最近 100 条脱敏摘要，不落盘） |
+| GET | `/api/usage` | `range=today\|7d\|30d&from=&to=&groupBy=day\|provider\|model\|protocol\|counter` | `UsageSummaryView`（见 [Token 消耗统计](usage.md) 第 5 节） |
+| POST | `/api/usage/reload` | — | 重新加载保留期内 JSONL 到内存聚合 |
+| GET | `/api/usage/export` | `from=&to=&groupBy=` | 无 `groupBy` 导出明细 CSV，有则导出聚合 CSV |
+| GET | `/api/updates` | — | `UpdatesView`（M4 启用） |
+| POST | `/api/updates/check` | — | 触发一次更新检查，返回 `UpdatesView`（M4 启用） |
+| GET | `/healthz` | — | `200 {"status":"ok","version":"<semver>","time":"<RFC3339>"}`，仅进程存活即 200，鉴权策略同上 |
+
+## 3. 主要数据结构
+
+```go
+type StateView struct {
+	Gateway struct {
+		Running bool   `json:"running"`
+		Host    string `json:"host"`
+		Port    int    `json:"port"`
+		State   string `json:"state"` // running | port_conflict | stopped
+	} `json:"gateway"`
+	Providers []ProviderView `json:"providers"`
+	Today     TodayMetrics   `json:"today"`
+}
+
+type TodayMetrics struct {
+	InputTokens  int `json:"inputTokens"`
+	OutputTokens int `json:"outputTokens"`
+	TotalTokens  int `json:"totalTokens"`
+	Requests     int `json:"requests"`
+	Errors       int `json:"errors"`
+	Counter      string `json:"counter"` // heuristic-v1
+}
+
+type ProviderView struct {
+	ID          string                `json:"id"`
+	Name        string                `json:"name"`
+	Description string                `json:"description"`
+	Enabled     bool                  `json:"enabled"`
+	Supported   bool                  `json:"supported"`   // Plugin.New != nil
+	Installed   bool                  `json:"installed"`   // 有 Discovery 候选或手填 authFile / WORKBUDDY_AUTH_FILE
+	Candidate   string                `json:"candidate"`   // v1 恒为 cn
+	Candidates  []discovery.Candidate `json:"candidates"`  // 含 Paths，不含 token
+	Status      core.Status           `json:"status"`
+	Stopping    bool                  `json:"stopping"`
+}
+
+type ProviderModelsView struct {
+	Models    []core.Model      `json:"models"`
+	Disabled  []string          `json:"disabled"`
+	Aliases   map[string]string `json:"aliases"`
+	Source    core.Source       `json:"source"` // live | cache | fallback
+	FetchedAt time.Time         `json:"fetchedAt"`
+}
+
+type TestResultView struct {
+	HTTPStatus   int    `json:"httpStatus"`
+	DurationMs   int    `json:"durationMs"`
+	Model        string `json:"model"`
+	ErrorSummary string `json:"errorSummary,omitempty"`
+}
+
+type UsageAggregate struct {
+	Requests     int     `json:"requests"`
+	Errors       int     `json:"errors"`
+	Cancelled    int     `json:"cancelled"`
+	InputTokens  int     `json:"inputTokens"`
+	OutputTokens int     `json:"outputTokens"`
+	TotalTokens  int     `json:"totalTokens"`
+	AvgDurationMs   float64 `json:"avgDurationMs"`
+	AvgFirstTokenMs float64 `json:"avgFirstTokenMs"`
+}
+
+type UsageSummaryView struct {
+	Total      UsageAggregate   `json:"total"`
+	ByDay      []UsageBucket    `json:"byDay"`
+	ByProvider []UsageBucket    `json:"byProvider"`
+	ByModel    []UsageBucket    `json:"byModel"`
+	ByProtocol []UsageBucket    `json:"byProtocol"`
+	Items      []UsageBucket    `json:"items"` // groupBy 决定分组维度，未出现的维度列输出 "*"
+}
+
+type UsageBucket struct {
+	Date     string `json:"date"`     // 本地日期 YYYY-MM-DD，未按 day 分组时为 "*"
+	Provider string `json:"provider"` // 未按 provider 分组时为 "*"
+	Model    string `json:"model"`
+	Protocol string `json:"protocol"`
+	Counter  string `json:"counter"`
+	UsageAggregate
+}
+
+type UpdatesView struct {
+	CurrentVersion  string `json:"currentVersion"`
+	AvailableVersion string `json:"availableVersion,omitempty"`
+	AutoCheck       bool   `json:"autoCheck"`
+}
+```
+
+- `Status` 原样返回 `core.Status`；UI 状态映射：已启用项以 `Provider.Status` 为准，未启用项以 Discovery `AuthState` 为准，`AuthUnknown` → `degraded`。
+- 状态刷新频率：UI 每 2s 轮询 `GET /api/state`；Provider `Status` 只读进程内缓存（100ms 预算），401 事件立即更新内存状态；模型目录缓存 TTL 见 [WorkBuddy Provider](providers/workbuddy.md)。

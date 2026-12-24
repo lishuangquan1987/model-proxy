@@ -1,0 +1,290 @@
+# 架构设计
+
+## 1. 定位
+
+`model-proxy` 是一个运行在用户本机的**反向代理 + 协议转换网关**：
+
+- 客户端（Agent、SDK、Claude Code 等）以为自己在访问一个标准的 OpenAI 或 Anthropic 服务；
+- 实际由本机桌面进程接收请求，转换为对应本地应用的上游协议，并使用本机登录态调用上游；
+- 桌面窗口提供状态、模型、接入方式与日志的可视化管理。
+
+它不是 HTTP 正向代理：不处理 `HTTP_PROXY` / `CONNECT` 隧道，也不转发任意目标。目标上游由 URL 第一段的 provider 名决定。
+
+### 目标
+
+- 只写一次协议层，所有 provider 共享 OpenAI / Anthropic 两种对外协议；
+- 新增本地 Agent 时，只增加一个 provider 实现（以及注册一行），不改路由、协议转换和 UI；
+- 对 Agent 免 API Key，登录凭据不出本机；
+- 自动发现本机已安装的模型来源（WorkBuddy、coder、codex 等），发现与启用分离；
+- 记录每次推理的 token 消耗，支持统计与导出；数值由本地按请求/响应内容统计，不使用上游 usage；
+- 单二进制、纯 Go、无 cgo，用户无需额外安装运行时。
+
+### 非目标（v1）
+
+- HTTPS / 证书管理（只做 HTTP）；
+- 默认对外网或局域网开放；
+- 多账号轮换、额度冷却、每日签到（参考项目的这些能力后置）；
+- 云同步、计费、用户体系；
+- `/v1/responses`、embeddings、rerank（通过后续协议/可选接口扩展）；
+- 代替用户登录本地客户端（用户需先在本机登录一次）；
+- WorkBuddy 国际版（v1 只接入 WorkBuddy 国内版，国际版后续再支持）。
+
+## 2. 形态与技术栈
+
+单个 Go 二进制同时包含：
+
+```
+┌──────────────────── 桌面进程（单二进制）────────────────────┐
+│  MyGo 窗口 + mygo-antdesign 控件（主线程，原生 UI）           │
+│                     │                                        │
+│              共享 service 层（状态 / 配置 / 日志 / 注册表）    │
+│                     │                                        │
+│  Gin HTTP 服务 :5678 ├─ /api/*              控制面           │
+│                     ├─ /workbuddy/v1/*      数据面           │
+│                     └─ /coder/v1/*          以后扩展          │
+│  Provider 注册表：workbuddy、coder …                         │
+└──────────────────────────────────────────────────────────────┘
+```
+
+- 技术栈：Go、[Gin](https://github.com/gin-gonic/gin)、[MyGo](https://github.com/egoist/mygo) + [mygo-antdesign](https://github.com/lishuangquan1987/mygo-antdesign)。
+- **版本锁定**（A1）：`github.com/lishuangquan1987/mygo-antdesign/v2@v2.0.0` + `github.com/egoist/mygo@v1.0.0-beta.13` + Go `1.27.3`（对齐 Ant Design 6.7.2）；CI 固定 Go 1.27.3、`CGO_ENABLED=0`、`GOTOOLCHAIN=local`，禁止 toolchain 自动下载。`v2.0.0` 与 `v2.0.0-rc.2` 的 `go.mod` 均要求 `mygo v1.0.0-beta.13`（只有 main 分支要求 beta.14），锁定已发布 tag 以保证可复现构建。
+- 纯 Go、无 cgo 是硬约束：选型、打包和 CI 都围绕“一个可执行文件”来做。`mygo build` 直接产出各平台安装包（Windows NSIS 安装器 / macOS .app + dmg / Linux deb/rpm/AppImage），核心二进制为单文件（A2）。MVP 必保 Windows + macOS，Linux 编译通过但不做真机凭据验收；MyGo 原生 UI 在 Linux 需要 GTK 4.14+。
+- Gin 跑在 goroutine，MyGo 窗口占主线程；**MyGo 窗口启动时同时启动 Gin 监听 5678**。请求进来后经 provider 转换，与对应本地 Agent 交互，再返回给外部客户端。每个 provider 可独立禁用，禁用后请求进来返回该 provider 被禁用（`404 provider_disabled`）。
+- 桌面 UI 通过 HTTP 调用 `127.0.0.1:5678/api/*`（后台 goroutine 异步请求 + `win.Update` 回写，MyGo 主线程绝不同步发 HTTP）；`/api/*` 是桌面 UI 与外部调用共用的唯一控制面，管理服务同进程直连 gateway/service（见 A4）。
+- 单实例锁基于 MyGo `RequestSingleInstanceLock` / `OnSecondInstance` 聚焦已有窗口（A23）；5678 被非本应用占用时报错退出并提示，不自动顺延端口。
+- 关窗行为（A5）：MVP 采用「关窗隐藏到托盘、Gin 继续服务」，托盘展示网关状态并提供「打开窗口」与「退出」菜单；开机自启灰显「M4 支持」，退出走统一优雅关闭序列。
+
+## 3. 端口与路由
+
+**默认方案：单端口 + 路径前缀。**
+
+```
+http://127.0.0.1:5678/                        控制台
+http://127.0.0.1:5678/api/*                   管理接口
+http://127.0.0.1:5678/healthz                 健康检查
+http://127.0.0.1:5678/{provider}/v1/*         标准协议入口
+```
+
+- 单端口是默认：新增 provider 只注册路由，不用分配端口、不增加防火墙规则；桌面端只需要展示一个网关地址。
+- 少数客户端只接受 `host:port`、不支持带路径的 `base_url` 时，可在 provider 配置里写 `port > 0`，由同一个 handler 在该端口的根路径挂载（`http://127.0.0.1:5679/v1/...`）。这是可选的兼容逃生口，不做默认；随 provider 启停动态监听 `server.host:port`，仅挂 `/v1/*` 数据面路由并复用同一鉴权策略，端口冲突时启用失败并回滚配置（A22）。
+- provider id 规则：`^[a-z][a-z0-9-]*$`；保留前缀 `api`、`healthz`、`assets`、`static`，避免命名冲突。
+- 路由常驻注册，handler 内按 `enabled` 判定；未注册的 provider 返回明确的 404 + 可用 provider 列表，不回落到默认 provider；已禁用的 provider 返回 `404 provider_disabled`（A13）。
+
+### 协议入口
+
+| 协议 | 方法 | 路径（带 provider 前缀） | 说明 |
+| --- | --- | --- | --- |
+| OpenAI | `GET` | `/{provider}/v1/models` | OpenAI `list` 形状 |
+| OpenAI | `POST` | `/{provider}/v1/chat/completions` | 支持 `stream: true/false` |
+| Anthropic | `POST` | `/{provider}/v1/messages` | 支持 `stream: true/false` |
+| Anthropic | `POST` | `/{provider}/v1/messages/count_tokens` | 复用 `heuristic-v1` 输入计数，不写 UsageRecord |
+| Anthropic | `GET` | `/{provider}/v1/models` | 带非空 `anthropic-version` 头返回 Anthropic 形状，否则返回 OpenAI 形状 |
+
+客户端配置：
+
+- OpenAI SDK：`base_url = http://127.0.0.1:5678/workbuddy/v1`
+- Anthropic SDK / Claude Code：`ANTHROPIC_BASE_URL = http://127.0.0.1:5678/workbuddy`
+- `api_key` / `ANTHROPIC_AUTH_TOKEN` 填任意非空占位符，如 `sk-local`。
+
+v1 暂不支持 OpenAI `/v1/responses`；以后作为新的 protocol 适配器加入，已有 provider 无需改动。
+
+## 4. 访问控制与“免 Key”
+
+- 默认只监听 `127.0.0.1`，此时**不校验客户端 key**，实现“免 key”。很多 SDK 强制要求 `api_key` 非空，传入任何非空字符串都会被接受。
+- 上游 WorkBuddy 使用的是**本机登录态（token）**，不是 API key；由代理读取和刷新，只在进程内使用，不返回给客户端，也不写进日志。
+- `server.apiKey` 全局生效（可按 provider 可选覆盖）。`host` 改为非回环且 `apiKey` 为空时，**拒绝保存配置/启动**（A21）。配置令牌后，校验覆盖 `/api/*`、`/healthz`、`/{provider}/v1/*`（控制台静态资源可放行），同时接受 `Authorization: Bearer <key>` 与 `x-api-key`。回环无鉴权时校验 `Host` 头仅允许 `localhost` / `127.0.0.1` / `[::1]` 防 DNS rebinding。
+- `/api/*`、`/healthz`、`/{provider}/v1/*` 及逃生口 `/v1/*` 均校验 `server.apiKey`；`providers.<id>.apiKey` 仅覆盖该 provider 的数据面（主端口与逃生口），不作用于 `/api/*` 与 `/healthz`。`server.apiKey` 非空时不再校验 `Host` 头（A21/A26）。
+- “免 key”不等于“免登录”：用户仍需在本机客户端登录一次；代理不会代替完成登录。
+- 若需要 HTTPS，由外部反向代理（Nginx / Caddy 等）终止 TLS；本项目只提供 HTTP。
+
+## 5. 分层与依赖
+
+```
+客户端
+  ↓ HTTP
+Gin 路由（薄）
+  ├─ 控制面 /api/*            → 管理服务
+  └─ 数据面 /{provider}/v1/*  → protocol 适配器（openai / anthropic / ...）
+                                    ↓ 只依赖 core.Service
+                                  gateway service
+                                  （provider 查找、模型别名/白名单、鉴权、能力校验、日志、错误映射）
+                                    ↓ 只依赖 core.Provider
+                                  provider 实现（workbuddy、coder …）
+```
+
+核心约束：
+
+- `core` 不 import Gin、MyGo、`http.ResponseWriter` 或任何 provider 细节。
+- protocol 适配器不直接调用 provider，只调用 `core.Service`。
+- provider 不接触 HTTP 请求/响应对象，不负责对外协议格式。
+- 共享的 `wire/openai` 负责 `ChatRequest ⇄ OpenAI JSON`、`OpenAI SSE ⇄ StreamEvent`。`protocol/openai` 和 OpenAI 方言的上游 provider（如 WorkBuddy）复用它，不重复实现 SSE 解析。
+
+| 层 | 职责 | 不负责 |
+| --- | --- | --- |
+| protocol | 解析某客户端协议；把 StreamEvent 编码成该协议 SSE / JSON；错误体；本地合成对外 usage | provider 登录、模型目录、上游调用 |
+| wire | 某上游方言的编解码（如 OpenAI 形状 JSON / SSE） | 路由、业务策略 |
+| gateway/service | provider 查找、模型别名与白名单、能力校验、鉴权、日志指标、错误映射 | 登录态细节、上游协议细节 |
+| provider | 凭据读取与刷新、模型目录、调用上游、上游错误映射 | 对外协议格式、模型别名 |
+| discovery | 并行只读探测本机已安装应用，产出候选 | 启动 Electron、解密、联网、是否启用 |
+| usage | 本地 token 计数、消耗记录、JSONL 持久化、聚合与导出 | 协议细节、Provider 实现 |
+| providers 注册表 | 按配置构造 provider、登记 Detector、生命周期与依赖注入 | 协议与业务策略 |
+
+## 6. 请求生命周期
+
+```
+POST /workbuddy/v1/messages
+  └─ Gin 路由（常驻注册，handler 内检查 enabled）
+     └─ anthropic 适配器
+        1. 读 body → core.ChatRequest
+        2. service.Chat(ctx, "workbuddy", req, sink)
+           a. 查找 provider，不存在/已禁用则返回 not_found / provider_disabled
+           b. 解析模型别名，检查模型是否启用，按 ModelCapabilities 做前置能力校验
+           c. 包装 sink：记录耗时、首字时间，写日志，并按请求/输出内容本地统计 token
+           d. 调用 provider.Chat(ctx, req, wrappedSink)
+              · provider 读取/刷新登录态，转换到上游方言
+              · 上游 SSE → StreamEvent → wrappedSink
+           e. provider 返回 core.Error，由 service 统一收口
+        3. 适配器把事件编码为 Anthropic SSE 事件流（精确状态机见 interfaces.md:2.1）
+        4. 响应头延迟到第一个事件到达时才写：
+           首个事件前出错 → 标准 HTTP 错误体；之后出错 → 协议错误事件并封口
+        5. 客户端断开 → ctx 取消 / sink 返回非 nil → provider 取消上游请求
+```
+
+非流式请求（`stream: false`）由协议层在网关上聚合 SSE 事件后返回完整 JSON。provider 永远以流式事件工作，不关心客户端是否流式。401 刷新重试仅允许在首个事件发出前执行（最多一次），避免事件重复与 usage 重复计数。
+
+## 7. 模型策略与配置
+
+配置使用 JSON 文件，位于数据目录；默认 `~/.local-model-proxy/`（Windows 为 `%USERPROFILE%\.local-model-proxy\`），可用 `--data-dir` 或环境变量 `MODEL_PROXY_DATA_DIR` 覆盖，优先级 CLI > env > 配置文件 > 默认（A19）。凭据本身不写进主配置。
+
+完整配置 schema（A19；默认值见注释）：
+
+```json
+{
+  "schemaVersion": 1,
+  "server": {
+    "host": "127.0.0.1",
+    "port": 5678,
+    "apiKey": "",
+    "shutdownGraceMs": 10000
+  },
+  "usage": {
+    "enabled": true,
+    "retentionDays": 90,
+    "debugDetails": false
+  },
+  "ui": {
+    "theme": "system",
+    "autoCheckUpdates": true
+  },
+  "providers": {
+    "workbuddy": {
+      "enabled": true,
+      "port": 0,
+      "apiKey": "",
+      "candidate": "",
+      "authFile": "",
+      "electronBin": "",
+      "appVersion": "",
+      "cliVersion": ""
+    }
+  },
+  "models": {
+    "workbuddy": {
+      "disabled": [],
+      "aliases": {
+        "claude-sonnet-4-5": "hy3"
+      }
+    }
+  }
+}
+```
+
+- 未知字段忽略并打 warn 日志；原子写入 = 临时文件 + fsync + `os.Rename` + 进程内串行锁，写失败回滚内存态（A22）。
+- `candidate` 取值同 `discovery.Candidate.ID`；v1 仅 `cn`，为空时按 `Auth` 优先 + 凭据文件 mtime 自动选择（A17/A24）。
+- `models.<id>.disabled` 是**黑名单**（默认全暴露），UI 里能开关。别名单向「客户端名→上游 id」、只解析一跳、禁止链式与循环；保存配置时拒绝自引用/循环/与真实 id 冲突；别名目标必须在当前目录且未被禁用；目录外模型返回 404 `not_found`（A20）。
+- `aliases` 解决 Agent 硬编码 Claude 模型名的问题；按 provider 生效，在 service 层解析，日志同时记录请求模型与解析结果；响应 `model` 字段回显客户端请求模型名（含别名）。
+- `usage.retentionDays` 控制消耗记录与请求日志的保留天数，默认 90；`usage.enabled` 可关闭记录；`usage.debugDetails` 默认 false（见 `usage.md`）。
+- `providers.<id>` 是各 provider 自己的配置块（由 provider 解析），公共层只解释 `enabled`/`port`/`apiKey`/`candidate` 等通用字段；`Plugin.New` 收到的 `raw` 为去掉 `enabled` 后的该块。
+- 凭据（token、refresh token）只存于数据目录的私有缓存文件（POSIX 0600 文件 + 0700 目录；Windows 以 NTFS ACL 限制仅当前用户与 SYSTEM）或来自本机客户端；不写入主配置，不出现在管理 API 响应中。
+- **配置热生效矩阵**（A22）：`models.*`、`server.apiKey`、`usage.*` 即时生效；`providers.<id>` 凭据相关字段重建该 provider（在途流按 10s 宽限）；`server.host/port` 先 bind 新地址成功再切换并关旧监听（失败保留旧端口）；`data-dir` 仅启动读取；不监听外部手工改文件。
+
+## 8. 错误模型
+
+统一使用 `core.Error`：`Code` + `Message` + 可选 `Cause`（指针接收实现 `error`；非 `core.Error` 的普通 error 由 `Service` 兜底为 `internal` 500）。完整 `core.Code` → HTTP 状态 + OpenAI/Anthropic 错误体映射表见 [核心接口](interfaces.md) 第 5.1 节。
+
+- 上游 `401` → `needs_login`(401)，`403` → `permission`(403)；`402`/`429` → `rate_limited`(429)；`400` → `invalid_request`；`5xx`/网络/超时 → `upstream_unavailable`(502)。
+- 错误体遵循各协议：OpenAI `{"error":{"message","type","code"}}`；Anthropic `{"type":"error","error":{"type","message"}}`。
+- 若上游在流中途失败，首个事件已发出后不能再改 HTTP 状态：OpenAI 发 `data:{"error":{...}}` + `data:[DONE]`；Anthropic 发 `event:error` + `event:message_stop`。
+- 上游原始错误文本摘要 ≤200 字节并脱敏（剔除 token 与本机路径），不把 token 或完整响应体写进日志；透传 `retry-after`。
+
+### 超时阈值（A12）
+
+| 场景 | 超时 | 错误映射 |
+| --- | --- | --- |
+| 连接超时 | 10s | `upstream_unavailable` → 502 |
+| 首字超时（TTFB） | 60s | 同上 |
+| 逐 delta 空闲超时 | 30s | 同上 |
+| 整体请求超时 | 600s | 同上 |
+| token 刷新 | 10s | 同上 |
+| 目录拉取 | 10s | 同上 |
+| Electron 解密 | 20s | `upstream_unavailable` / `permission` + 操作提示 |
+| Detector 探测 | 2s | 仅影响该 Kind，不影响其他 Kind |
+
+## 9. 桌面客户端信息架构（UI）
+
+布局参考 JetBrains Toolbox：左侧是全局导航 + Provider 列表（每项带启用开关），右侧显示当前选中项的详情。UI 通过 `/api/*` 获取通用数据渲染 provider，管理服务同进程直连 gateway/service；**新增 provider 不需要写 UI 代码**。完整布局、交互与验收见 [界面与交互设计](ui.md)。
+
+- **Provider 启停**：左栏与详情页各有一个开关；禁用瞬间进入 `stopping`（新请求立即 404 `provider_disabled`），进行中的请求最多等待 10 秒后取消并发送协议错误事件；启用状态持久化，重启后保持；不禁用发现，不删除凭据、缓存和历史统计。
+- **概览**：运行状态、监听地址/端口、各 provider 状态（就绪 / 未登录 / 降级）、模型数、今日请求与错误、今日 token 消耗、当前生效的模型映射。
+- **模型**：按 provider 分组的模型表（名称、id、上下文、最大输出、图片/工具/推理能力、来源 live/cache/fallback）、启停开关、别名映射、刷新目录、发送测试消息验证连通。
+- **接入**：一键复制 OpenAI/Anthropic base URL、`api_key` 占位符、curl 示例、Claude Code 环境变量、常见 Agent 配置片段；区分“本机回环”与“已开启局域网访问”的提示。
+- **统计**：时间范围（今日 / 7 天 / 30 天 / 自定义）、按日趋势图（`ant.ChartPlot` 自绘输入/输出堆叠柱状图）、按 provider 与模型的排行表、本地计数口径（`heuristic-v1`）说明、导出 CSV；不计算金额。
+- **日志**：实时请求流水（SSE 推送，时间、provider、协议、请求模型/实际模型、输入输出 token、首字耗时、总耗时、状态、错误摘要）。默认只记录元数据，不记录 prompt 内容；调试明细默认关闭，开启后仅在内存环形缓冲保留最近 100 条脱敏摘要。
+- **设置**：端口、监听地址、访问令牌、数据目录、模型别名与启停、主题、软件更新、开机自启/托盘；`＋` 打开「发现的应用」抽屉/页。
+- **本地发现**：按 Kind 列出本机已安装的候选（WorkBuddy 国内版、coder、codex 等），显示版本、状态与探测路径；`ready` 可一键启用，`needs_login` 提示先登录，仅发现未支持的显示“接入开发中”。发现本身不改变运行状态。
+- **Provider 详情页**：页签为概览 / 模型 / 接入 / 设置；展示 `Meta`、`Status`、`Details`；按钮根据可选接口 `Refresher`、`Diagnoser`、`Configurable` 动态出现。诊断信息包含凭据文件路径、格式（明文/加密）、Electron 路径等，不包含 token。
+
+## 10. 目录结构（拟定）
+
+```
+cmd/model-proxy/              入口：配置、组装、启动 UI 与 Gin
+internal/core/                领域类型与接口（不依赖其他内部包）
+internal/gateway/             Service 实现：编排、别名/白名单、能力校验、日志、错误映射
+internal/usage/               消耗记录、JSONL 存取、聚合与 CSV 导出
+internal/tokens/              heuristic-v1 计数器
+internal/protocol/openai/     OpenAI 协议适配器
+internal/protocol/anthropic/  Anthropic 协议适配器
+internal/wire/openai/         共享的 OpenAI 形状编解码
+internal/providers/           注册表、Plugin、Deps
+internal/discovery/           本地应用发现（Detector、候选、调度）
+internal/providers/workbuddy/ WorkBuddy 实现（v1 仅国内版）
+internal/providers/coder/     以后新增
+internal/server/              Gin 路由、中间件、管理 API
+internal/ui/                  MyGo + mygo-antdesign 界面
+internal/store/               配置、日志、本地状态存取
+docs/design/                  本目录
+```
+
+## 11. 里程碑与验收（A32）
+
+启动参数：`--headless`（不创建 MyGo 窗口但保持 Gin）、`--data-dir`、`--host`、`--port`、`--version`、`--help`；优先级 CLI > env > 配置文件 > 默认；SIGINT/SIGTERM 走统一优雅关闭。
+
+| 里程碑 | 交付物 | 可运行验收标准 |
+| --- | --- | --- |
+| M0 文档 | 本文件、接口、WorkBuddy、UI、统计、更新、发现、澄清定稿 | 两轮独立审查 P0 全部关闭，主智能体确认定稿 |
+| M1 核心与 WorkBuddy | `core` 类型与接口、WorkBuddy 凭据读取/解密、模型目录、聊天流、基础消耗记录；OpenAI 协议 + HTTP 服务 headless 运行 | `go test ./...` 通过；`model-proxy --headless` 启动 + mock 上游端到端 `curl /workbuddy/v1/models` 与 `/workbuddy/v1/chat/completions` 成功；AAD 测试向量通过 |
+| M2 Anthropic 协议 | `/v1/messages` 流式/非流式、工具调用、思考/推理映射、`count_tokens` | Anthropic SSE golden 测试通过；Claude Code 风格多轮工具调用（含 thinking signature 回传）通过 |
+| M3 桌面客户端 | MyGo 窗口、本地发现、概览/模型/统计/接入/日志、Gin 管理接口、单实例、托盘与退出清理 | UI 启停/状态持久化验收；关窗隐藏托盘、Gin 继续服务、托盘「退出」释放端口 |
+| M4 体验 | 模型别名与启停、本地发现重新扫描/诊断、统计导出与保留期、自定义端口、打包安装、应用内更新 | 统计导出/保留期验收；`go tool mygo build -platform windows/amd64,darwin/universal,linux/amd64` 产出三平台安装包；旧版安装包验证一次更新 |
+| M5 扩展验证 | 新增 `coder` provider，验证「只加实现」 | `httptest` 模拟 coder 上游 + 真实发现路径验证；不改协议层/路由/UI 代码 |
+
+后续再加：多账号轮换与额度冷却、签到、Responses API、embeddings、外部网络访问控制。
+
+## 12. 风险与边界
+
+- WorkBuddy 上游是非公开接口，客户端升级可能改变路径、字段、加密或 UA 校验；相关逻辑全部收敛在 `providers/workbuddy`，并提供诊断入口与明确错误信息。
+- 凭据加密依赖本机安装的桌面端二进制；Linux 没有官方桌面端时只能依赖明文凭据或用户显式提供（环境变量/配置），不做猜测。
+- HTTP 只适合回环；开放到非回环必须由用户显式开启访问控制（强制 apiKey）。
+- 流式代理要处理客户端提前断开、上游挂起超时、服务关闭时的 goroutine 清理；不记录 prompt 内容以降低隐私风险。
+- 本地 token 计数是统一口径的近似值（`heuristic-v1`），不声称与各厂商 tokenizer 完全一致；切换计数方法必须更换 `Counter` 名称。
+- MyGo / mygo-antdesign 已锁定 `v2.0.0` + `v1.0.0-beta.13` + Go 1.27.3；CI 固定版本并禁用 toolchain 自动下载。

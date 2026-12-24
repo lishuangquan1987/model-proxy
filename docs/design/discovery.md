@@ -2,6 +2,8 @@
 
 桌面客户端除了读取已配置的 provider，还应该能发现本机安装了哪些模型来源，例如 WorkBuddy、coder、codex 等。用户不需要手填凭据路径；界面上直接展示“已安装且可用”“已安装未登录”“已安装但暂未支持”。
 
+> 本文已按 [澄清结论](../clarifications.md) 定稿：A17、A24、A25 等结论已体现在探测与状态规则中。v1 仅接入 WorkBuddy 国内版，国际版后续再支持。
+
 ## 1. 原则
 
 - **只读探测**：只检查已知的标准安装路径、凭据文件和版本信息，不修改任何文件。
@@ -27,14 +29,14 @@ type Kind struct {
 type AuthState string
 
 const (
-	AuthReady      AuthState = "ready"       // 看起来可直接使用
-	AuthNeedsLogin AuthState = "needs_login" // 已安装，但未登录或登录过期
-	AuthUnknown    AuthState = "unknown"     // 有凭据，需启用后验证（如加密字段）
+	AuthReady      AuthState = "ready"       // 明文凭据存在且未过期或有 refreshToken
+	AuthNeedsLogin AuthState = "needs_login" // 已安装，但无文件或明确过期且无 refreshToken
+	AuthUnknown    AuthState = "unknown"     // $wbEncrypted 加密格式，需启用后验证
 )
 
 type Candidate struct {
 	Kind    string   // Kind.ID
-	ID      string   // 同 Kind 内唯一：cn / global / default ...
+	ID      string   // 同 Kind 内唯一：cn / default ...（v1 仅 cn）
 	Label   string   // 展示名，如 WorkBuddy（国内版）
 	Version string   // 可选
 	Auth    AuthState
@@ -44,8 +46,9 @@ type Candidate struct {
 ```
 
 - 没有候选表示本机未发现该 Kind。
-- 重复路径只报一次；多个候选按最近修改时间排序。
+- 重复路径只报一次；多个候选**按凭据文件 mtime 排序**；默认按 `Auth` 优先（`ready > unknown > needs_login`）、再按最近修改时间选择。
 - v1 每个 Kind 只对应一个 URL 前缀；有多个候选时，由用户选一个启用，其余仅展示。将来需要多实例时再引入 `/{provider}-{instance}/v1/...`。
+- 状态映射：已启用项以 `Provider.Status` 为准，未启用项以 Discovery `AuthState` 为准；`AuthUnknown` 映射为 UI 的 `degraded`（提示启用后验证）。
 
 ## 3. Detector 接口
 
@@ -53,11 +56,11 @@ type Candidate struct {
 // internal/discovery
 type Detector interface {
 	Kind() Kind
-	Detect(ctx context.Context) []Candidate
+	Detect(ctx context.Context) ([]Candidate, error)
 }
 ```
 
-- 每个 Detector 独立超时（建议 2 秒），并行执行；某个 Detector 出错只影响该 Kind，不影响其他 Kind。
+- 每个 Detector 独立超时（2 秒），并行执行；某个 Detector 出错只影响该 Kind，不影响其他 Kind。
 - 启动时扫一次；概览和设置页提供“重新扫描”按钮；不做文件系统实时监听。
 - 结果只放内存，不持久化，避免把本机路径长期写盘。
 - 新 Kind 只声明探测点与状态判断；不要在探测阶段刷新令牌、请求上游或启动 Electron。
@@ -66,20 +69,21 @@ type Detector interface {
 
 | Kind | 探测信号 | 说明 |
 | --- | --- | --- |
-| `workbuddy` | 凭据文件（国内版、国际版各一份）+ 已安装的桌面端程序与版本 | 详见 [WorkBuddy Provider](workbuddy.md) |
+| `workbuddy` | 凭据文件（国内版）+ 已安装的桌面端程序与版本 | 详见 [WorkBuddy Provider](providers/workbuddy.md)；v1 仅国内版 |
 | `coder` | 安装目录、配置与凭据位置 | 待接入时定义；先支持“只发现” |
 | `codex` | 本地 Codex 的安装目录和登录/配置目录（如 `CODEX_HOME` 或默认目录） | 具体布局以实现时核实为准，不凭猜测写死 |
 
-- WorkBuddy 的加密凭据只能判断“文件存在且为加密格式”，探测阶段无法确认是否有效，标为 `AuthUnknown`；启用后首次请求或诊断时再验证。
+- WorkBuddy 的加密凭据只能判断“文件存在且为加密格式”，探测阶段无法确认是否有效，标为 `AuthUnknown`；启用后首次请求或刷新时再验证。
 - 每个 Kind 的探测路径写在各自 provider 包里，公共层只负责调度和汇总。
 
 ## 5. 界面与启用流程
 
 - **本地发现**卡片：按 Kind 分组列出候选。每项显示名称、版本、状态、探测路径；状态为 `ready` 时给“启用”，`needs_login` 时提示“请先打开应用登录”。
 - **暂未支持**的 Kind（只有 Detector、没有 `New`）：显示“已发现，接入开发中”，不提供启用按钮。
-- **启用动作**：显式写入该 provider 配置并启动；之后出现在“概览/模型”中。是否默认启用由配置决定，发现本身不改变运行状态，避免静默消耗额度。
-- **刷新/诊断**：探测只给初步状态；用户点“诊断”时才读取凭据、启动 Electron 解密或请求上游，并把结果回填到 Provider 卡片。
-- 多个候选（如 WorkBuddy 国内版和国际版都安装了）：默认选最近修改的一份；用户可在列表里切换要启用的候选。
+- **候选选择**：v1 仅国内版（唯一候选 `cn`），左栏每 Kind 一行显示当前候选标签；选中候选 ID 持久化到 `providers.<id>.candidate`（取值同 `Candidate.ID`，v1 仅 `cn`），为空时按 `Auth` 优先 + mtime 自动选择。多候选下拉切换逻辑待国际版启用后再实现（A17/A24）。
+- **启用动作**：显式写入该 provider 配置并启动；手填 `authFile` 或设置 `WORKBUDDY_AUTH_FILE` 视为有效候选、允许启用（支持 Linux 手填明文凭据场景）；之后出现在“概览/模型”中。发现本身不改变运行状态，避免静默消耗额度。
+- **刷新/诊断**：探测只给初步状态；用户点“刷新”时由 `Refresher` 读取凭据、启动 Electron 解密并强制重拉目录（超时 15s、防重入）；点“诊断”时由 `Diagnoser` 只读展示已缓存的凭据路径、格式与目录来源，不启动 Electron、不请求上游、不含 token，并把结果回填到 Provider 卡片。
+- `＋` 按钮打开「发现的应用」抽屉/页（含重新扫描），无候选时仍可打开显示空状态（A30）。
 
 ## 6. 扩展成本
 

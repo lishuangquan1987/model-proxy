@@ -6,13 +6,13 @@
 
 ## 它解决什么问题
 
-很多本地客户端（WorkBuddy、以后的 Coder 等）已经在本机登录，并自带一批可用模型，但没有对外提供标准的模型 API。`model-proxy` 做三件事：
+很多本地客户端（WorkBuddy、以后的 Coder 等）已经在本机登录，并自带一批可用模型，但没有对外提供标准的模型 API。`model-proxy` 做五件事：
 
 1. **读取本机登录态**：直接复用本机客户端的登录凭据，不需要另外申请 API Key；
 2. **协议兼容**：对 Agent 同时提供 OpenAI 与 Anthropic 两种协议；
-3. **可视化管理**：用 Go + Gin + MyGo（`mygo-antdesign`）做一个桌面客户端，布局参考 JetBrains Toolbox App；每个 provider 可单独启用/禁用，点开就能看到状态、模型、接入方式和日志；
+3. **可视化管理**：用 Go + Gin + MyGo（`mygo-antdesign v2.0.0`）做一个桌面客户端，布局参考 JetBrains Toolbox App；每个 provider 可单独启用/禁用，点开就能看到状态、模型、接入方式和日志；
 4. **本地发现**：自动探测本机已安装的模型来源（WorkBuddy、coder、codex 等），按状态展示并按需启用；
-5. **消耗统计**：按请求内容和实际输出本地统计输入/输出 token（不读取上游 usage），支持按日、provider、模型、协议汇总。
+5. **消耗统计**：按请求内容和实际输出本地统计输入/输出 token（不读取上游 usage，但对客户端按本地口径合成标准 `usage` 字段），支持按日、provider、模型、协议汇总。
 
 对 Agent 来说就是**免 Key**：OpenAI / Anthropic SDK 里必填的 `api_key` 随便填一个占位符即可，真正的登录凭据只留在本机代理里，不会暴露给客户端。
 
@@ -20,18 +20,18 @@
 
 | 主题 | 决策 |
 | --- | --- |
-| 技术栈 | Go；Gin（内嵌 HTTP 服务）；MyGo + `mygo-antdesign`（原生桌面 UI）；纯 Go、无 cgo、单二进制 |
-| 部署形态 | 一个桌面进程 = 桌面窗口 + 内嵌 Gin 服务，默认监听 `127.0.0.1:5678` |
+| 技术栈 | Go 1.27.3；Gin（内嵌 HTTP 服务）；MyGo `v1.0.0-beta.13` + `mygo-antdesign/v2@v2.0.0`（原生桌面 UI）；纯 Go、无 cgo、核心单二进制 |
+| 部署形态 | 一个桌面进程 = 桌面窗口 + 内嵌 Gin 服务，MyGo 窗口启动时同时监听 `127.0.0.1:5678`；`mygo build` 产出各平台安装包 |
 | 传输协议 | **只用 HTTP**，不做 HTTPS / 证书 |
 | 路由策略 | **单端口 + 路径前缀**：`/{provider}/v1/...`；保留“单个 provider 独占端口”的可选逃生口 |
 | 代理类型 | 反向代理 + 协议转换网关（不是 HTTP 正向代理） |
-| 访问控制 | 仅监听回环时默认免鉴权；如开放到局域网，再启用可选的本地访问令牌 |
+| 访问控制 | 仅监听回环时默认免鉴权；开放到局域网时强制启用本地访问令牌 |
 | 内部抽象 | `protocol`（协议层）与 `provider`（模型来源层）通过中立的 `core` 类型解耦，新增 provider 只增加实现 |
 | 本地发现 | 只读探测已知安装/凭据路径；**发现 ≠ 启用**；未接入完成的 Kind 也可“只发现” |
 | 消耗统计 | 网关按请求/响应内容本地统计 token，不使用上游 usage；计数口径版本化（`heuristic-v1`）；本地 JSONL 保留 90 天 |
-| 界面布局 | 参考 JetBrains Toolbox：左侧导航 + Provider 列表（逐个启用/禁用），右侧为选中项详情 |
-| 软件更新 | MyGo 内置签名更新（`mygo.Updater`）：GitHub Releases 发布、差量更新、验签与失败回滚 |
-| 首个 provider | `workbuddy`（WorkBuddy 桌面端） |
+| 界面布局 | 参考 JetBrains Toolbox：左侧导航 + Provider 列表（逐个启用/禁用），右侧为选中项详情；UI 经 `/api/*` 调用；关窗隐藏到托盘，Gin 继续服务 |
+| 软件更新 | MyGo 内置签名更新（`mygo.Updater`）：GitHub Releases 发布、差量更新、验签与失败回滚；M4 启用 |
+| 首个 provider | `workbuddy`（WorkBuddy 桌面端，**v1 仅国内版**） |
 
 ## 入口一览
 
@@ -54,16 +54,22 @@ http://127.0.0.1:5678/workbuddy/v1/models
 
 ## 文档索引
 
-- [架构设计](docs/design.md)：形态、端口与路由、协议范围、请求链路、配置、UI 信息架构、里程碑
-- [核心接口](docs/interfaces.md)：`core` 的 Go 接口、统一请求/事件模型、Provider 与协议边界
-- [本地应用发现](docs/discovery.md)：探测原则、候选模型、Detector 接口、界面与启用流程
-- [Token 消耗统计](docs/usage.md)：计数规则、数据模型、存储与保留、聚合查询、界面
-- [界面与交互](docs/ui.md)：Toolbox 式布局、Provider 启用/禁用、详情页、状态同步与验收
-- [软件更新](docs/updates.md)：MyGo 签名更新机制、密钥与发布流程、应用内接入与回滚
-- [WorkBuddy Provider](docs/providers/workbuddy.md)：登录凭据、模型目录、上游协议与差异隔离
+- [待澄清问题与定稿结论](docs/clarifications.md)：A1–A32 / C1–C6 全部已答复并回写至各文档
+
+设计文档位于 [`docs/design/`](docs/design/)：
+
+- [架构设计](docs/design/design.md)：形态、端口与路由、协议范围、请求链路、配置、UI 信息架构、里程碑
+- [核心接口](docs/design/interfaces.md)：`core` 的 Go 接口、统一请求/事件模型、SSE 状态机、错误码映射表
+- [管理 API 契约](docs/design/api.md)：`/api/*` 完整端点与 JSON 结构
+- [本地应用发现](docs/design/discovery.md)：探测原则、候选模型、Detector 接口、界面与启用流程
+- [Token 消耗统计](docs/design/usage.md)：`heuristic-v1` 精确公式、数据模型、存储与保留、聚合查询、界面
+- [界面与交互](docs/design/ui.md)：Toolbox 式布局、Provider 启用/禁用、详情页、状态同步与验收
+- [软件更新](docs/design/updates.md)：MyGo 签名更新机制、密钥与发布流程、应用内接入与回滚
+- [WorkBuddy Provider](docs/design/providers/workbuddy.md)：登录凭据、AAD 逐字节定义与测试向量、上游协议与差异隔离
 
 ## 参考与致谢
 
 - [ddGuo/dsh-workbuddy-switcher](https://github.com/ddGuo/dsh-workbuddy-switcher)（MIT）：WorkBuddy 凭据读取、加密字段解密、模型目录与上游协议细节的实测来源
+- [Ianzhyh/workbuddy-to-dsh](https://github.com/Ianzhyh/workbuddy-to-dsh)（MIT）：WorkBuddy AtRest AAD 与上游 SSE 字段的公开实测来源
 - [lishuangquan1987/mygo-antdesign](https://github.com/lishuangquan1987/mygo-antdesign)：MyGo 原生 UI 的 Ant Design 风格控件库
 - [egoist/mygo](https://github.com/egoist/mygo)：Go 原生桌面 UI 框架

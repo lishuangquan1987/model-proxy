@@ -13,9 +13,12 @@
 
 先执行 `mygo keygen` 生成密钥对：公钥写入 `mygo.json` 的 `updates.publicKey`；私钥只放 CI Secret（`MYGO_UPDATER_PRIVATE_KEY`），不要提交仓库。私钥丢失后，已安装用户将无法再收到更新。
 
+mygo.json 身份字段已定稿（A31）：`name: "Model Proxy"`、`slug: "model-proxy"`、`identifier: "com.lishuangquan.model-proxy"`、`version: "0.1.0"`，发布仓库 `lishuangquan1987/model-proxy`。注意 MyGo 配置没有 `appName` 字段。
+
 ```json
 {
-  "name": "model-proxy",
+  "name": "Model Proxy",
+  "slug": "model-proxy",
   "identifier": "com.lishuangquan.model-proxy",
   "version": "0.1.0",
   "updates": {
@@ -25,6 +28,11 @@
 }
 ```
 
+- 首版更新源使用 GitHub Releases + `v<version>` tag（同仓库暂不发 CLI Release，不使用 `tagPrefix`）；国内镜像作为 M4+ 可选项，通过切换 `updates.url` 实现。
+- `mygo keygen` 由项目负责人在本机执行，公钥写入 `mygo.json`，私钥托管于个人密码管理器与 GitHub Actions Secrets `MYGO_UPDATER_PRIVATE_KEY`；私钥丢失即永久断更。
+- `CHANGELOG.md` 在首次发布前创建并维护 `## <version>` 章节；CI 校验 tag 去前缀后与 `mygo.json.version` 一致。
+- 首版跳过 macOS 公证 / Windows 安装包代码签名，安装时需说明系统安全提示；M1–M3 关闭自动更新，M4 启用更新签名。
+
 - 若仓库同时发布 CLI 等其他 Release，设置 `tagPrefix`（如 `desktop-v`），避免混淆。
 - 不用 GitHub 时改为 `updates.url` 指向 HTTPS 目录（或配置 `updates.s3`）；上传时把清单放在最后。
 
@@ -33,6 +41,8 @@
 ```sh
 MYGO_UPDATER_PRIVATE_KEY="$(cat mygo-update.key)" go tool mygo build -upload
 ```
+
+MVP 打包矩阵（A2、A31）：`windows/amd64, darwin/universal, linux/amd64`；Windows arm64 与 Linux arm64 作为 M4+ 附加目标；macOS 签名/公证只能在 macOS runner 执行。
 
 - `-upload` 会把安装包、归档、差量包和清单一起上传，并在 GitHub 创建草稿 Release；发布 Release 后成为 latest，应用即可看到更新。
 - 带 `tagPrefix` 的 Release 发布时不要设为 latest（`gh release edit ... --latest=false`）。
@@ -75,8 +85,8 @@ if mygo.Updater.Enabled() {
 
 ## 5. model-proxy 的约定
 
-- **首选方式 A**：用 `updater.Plugin` 获得原生的检查/更新窗口；设置页另放“当前版本 + 检查更新 + 自动检查开关 + 可用版本提示”，通过 updater 的状态 API 读取，不重复实现下载与验签。
-- **更新前收尾**：重启或安装前停止 Gin 接受新请求、取消进行中的流、刷盘消耗记录、释放 5678 端口；安装完成后 `Relaunch`。
+- **首选方式 A**（M4 启用）：用 `updater.Plugin` 获得原生的检查/更新窗口；设置页另放“当前版本 + 检查更新 + 自动检查开关 + 可用版本提示”，通过 updater 的状态 API 读取，不重复实现下载与验签。M1–M3 关闭自动更新。
+- **更新前收尾**：停接新请求 → 等最多 10s → cancel 在途流 → 刷盘消耗记录 → 关 HTTP 并释放 5678 端口与锁；安装完成后 `Relaunch`。
 - **数据与安装目录分离**：配置、凭据缓存、消耗记录均在用户目录（默认 `~/.local-model-proxy`），不放在安装目录；更新只替换程序文件，不影响数据。
 - **版本与发布**：版本号遵循 SemVer，`CHANGELOG.md` 每个版本一节；发布流程为改版本与 changelog → 打 tag → CI 执行 `go tool mygo build -upload` → 发布 Release → 用旧版本安装包验证一次更新。
 - **系统签名**：macOS 公证/签名、Windows 安装包签名与 MyGo 更新签名是两件事；前者影响用户安装时的系统信任，后者保证更新包来源。
