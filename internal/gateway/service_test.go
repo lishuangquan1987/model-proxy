@@ -319,7 +319,6 @@ func TestGatewayAliasSingleHopAndCatalog(t *testing.T) {
 		Aliases: map[string]string{
 			"claude":    "hy3",
 			"sonnet":    "hy3",
-			"hop":       "claude",
 			"badalias":  "off",
 			"missalias": "nope",
 		},
@@ -429,7 +428,7 @@ func TestGatewayCapabilitiesAliasChatAndCountTokens(t *testing.T) {
 			{ID: "vision", Name: "Vision", Capabilities: core.ModelCapabilities{
 				Images: true, Tools: true, Reasoning: true, Efforts: []string{"low", "high"},
 			}},
-			{ID: "plain", Name: "Plain", Capabilities: core.ModelCapabilities{Efforts: []string{"low"}}},
+			{ID: "plain", Name: "Plain", Capabilities: core.ModelCapabilities{Reasoning: true, Efforts: []string{"low"}}},
 			{ID: "tools", Name: "Tools", Capabilities: core.ModelCapabilities{Tools: true}},
 		}},
 		chat: func(ctx context.Context, req core.ChatRequest, emit core.EventSink) error {
@@ -604,11 +603,20 @@ func TestGatewayCountTokensProtocolAndAccounting(t *testing.T) {
 	}
 
 	budgetReq := req
+	budgetReq.Temperature = gwTestFloatPtr(0.7)
 	budgetReq.Reasoning = &core.Reasoning{BudgetTokens: 100}
 	if n, err := svc.CountTokens(anthCtx, "p", budgetReq); err != nil || n != 5 {
 		t.Fatalf("anthropic budget normalization CountTokens = %d, %v; want 5, nil", n, err)
 	}
+	invalidBudgetTempReq := req
+	invalidBudgetTempReq.Reasoning = &core.Reasoning{BudgetTokens: 100}
+	if _, err := svc.CountTokens(anthCtx, "p", invalidBudgetTempReq); err == nil {
+		t.Fatal("anthropic high input temperature with budget was normalized before validation")
+	} else {
+		gwTestRequireCode(t, err, core.CodeInvalidRequest)
+	}
 	bigBudgetReq := req
+	bigBudgetReq.Temperature = gwTestFloatPtr(0.7)
 	bigBudgetReq.Reasoning = &core.Reasoning{BudgetTokens: 4096}
 	if _, err := svc.CountTokens(anthCtx, "p", bigBudgetReq); err == nil {
 		t.Fatal("anthropic default max budget conflict accepted")
@@ -616,6 +624,7 @@ func TestGatewayCountTokensProtocolAndAccounting(t *testing.T) {
 		gwTestRequireCode(t, err, core.CodeInvalidRequest)
 	}
 	maxedReq := req
+	maxedReq.Temperature = gwTestFloatPtr(0.7)
 	maxedReq.MaxTokens = gwTestIntPtr(50)
 	maxedReq.Reasoning = &core.Reasoning{BudgetTokens: 50}
 	if _, err := svc.CountTokens(anthCtx, "p", maxedReq); err == nil {
@@ -624,6 +633,7 @@ func TestGatewayCountTokensProtocolAndAccounting(t *testing.T) {
 		gwTestRequireCode(t, err, core.CodeInvalidRequest)
 	}
 	allowedMaxReq := req
+	allowedMaxReq.Temperature = gwTestFloatPtr(0.7)
 	allowedMaxReq.MaxTokens = gwTestIntPtr(50)
 	allowedMaxReq.Reasoning = &core.Reasoning{BudgetTokens: 49}
 	if n, err := svc.CountTokens(anthCtx, "p", allowedMaxReq); err != nil || n != 5 {
@@ -658,11 +668,12 @@ func TestGatewayAnthropicTemperatureNormalizationInChat(t *testing.T) {
 	cases := []struct {
 		name       string
 		protocol   string
+		inputTemp  float64
 		wantTemp   float64
 		wantStream bool
 	}{
-		{name: "anthropic normalizes", protocol: "anthropic", wantTemp: 1.0, wantStream: true},
-		{name: "openai keeps", protocol: "openai", wantTemp: 1.8, wantStream: false},
+		{name: "anthropic normalizes", protocol: "anthropic", inputTemp: 0.7, wantTemp: 1.0, wantStream: true},
+		{name: "openai keeps", protocol: "openai", inputTemp: 1.8, wantTemp: 1.8, wantStream: false},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -693,7 +704,7 @@ func TestGatewayAnthropicTemperatureNormalizationInChat(t *testing.T) {
 			req := core.ChatRequest{
 				Model:       "claude",
 				Messages:    gwTestUserMessage("hi"),
-				Temperature: gwTestFloatPtr(1.8),
+				Temperature: gwTestFloatPtr(tc.inputTemp),
 				Reasoning:   &core.Reasoning{BudgetTokens: 100},
 			}
 			err = svc.Chat(WithChatMeta(context.Background(), tc.protocol, tc.wantStream), "p", req, gwTestNoopSink)
@@ -996,7 +1007,7 @@ func TestGatewayRecordParseError(t *testing.T) {
 	if rec.Provider != "p" || rec.Protocol != "openai" || rec.RequestedModel != "" || rec.Model != "" {
 		t.Fatalf("bad plain parse metadata: %+v", rec)
 	}
-	if rec.Status != "error" || rec.HTTPStatus != 400 || rec.ErrorCode != string(core.CodeInternal) {
+	if rec.Status != "error" || rec.HTTPStatus != 400 || rec.ErrorCode != string(core.CodeInvalidRequest) {
 		t.Fatalf("bad plain parse status: %+v", rec)
 	}
 	if rec.InputTokens != 0 || rec.OutputTokens != 0 || rec.ErrorSummary != "truncated json" {
@@ -1198,10 +1209,20 @@ func TestGatewayErrorSummarySanitizedAndBounded(t *testing.T) {
 }
 
 func TestGatewayValidateRequest(t *testing.T) {
-	cat := &core.Catalog{Models: []core.Model{{
-		ID:           "m",
-		Capabilities: core.ModelCapabilities{Efforts: []string{"low", "high"}},
-	}}}
+	cat := &core.Catalog{Models: []core.Model{
+		{
+			ID:           "m",
+			Capabilities: core.ModelCapabilities{Reasoning: true, Efforts: []string{"low", "high"}},
+		},
+		{
+			ID:           "blind",
+			Capabilities: core.ModelCapabilities{Reasoning: false, Efforts: []string{"low", "high"}},
+		},
+		{
+			ID:           "undeclared",
+			Capabilities: core.ModelCapabilities{Reasoning: true},
+		},
+	}}
 	invalid := []struct {
 		name     string
 		protocol string
@@ -1236,6 +1257,15 @@ func TestGatewayValidateRequest(t *testing.T) {
 			protocol: "anthropic",
 			req:      core.ChatRequest{Temperature: gwTestFloatPtr(1.1)},
 			want:     core.CodeInvalidRequest,
+		},
+		{
+			name:     "anthropic high temperature with budget",
+			protocol: "anthropic",
+			req: core.ChatRequest{
+				Temperature: gwTestFloatPtr(2.5),
+				Reasoning:   &core.Reasoning{BudgetTokens: 100},
+			},
+			want: core.CodeInvalidRequest,
 		},
 		{
 			name:     "anthropic negative temperature",
@@ -1311,10 +1341,10 @@ func TestGatewayValidateRequest(t *testing.T) {
 		},
 		{name: "anthropic max temperature", protocol: "anthropic", req: core.ChatRequest{Temperature: gwTestFloatPtr(1)}},
 		{
-			name:     "anthropic budget overrides high temperature",
+			name:     "anthropic budget with valid input temperature",
 			protocol: "anthropic",
 			req: core.ChatRequest{
-				Temperature: gwTestFloatPtr(2.5),
+				Temperature: gwTestFloatPtr(0.7),
 				Reasoning:   &core.Reasoning{BudgetTokens: 100},
 			},
 		},
@@ -1366,6 +1396,16 @@ func TestGatewayValidateRequest(t *testing.T) {
 		{
 			name: "effort without declared whitelist",
 			req:  core.ChatRequest{Model: "other", Reasoning: &core.Reasoning{Effort: "medium"}},
+			cat:  cat,
+		},
+		{
+			name: "effort for non-reasoning model",
+			req:  core.ChatRequest{Model: "blind", Reasoning: &core.Reasoning{Effort: "medium"}},
+			cat:  cat,
+		},
+		{
+			name: "effort for reasoning model without declared efforts",
+			req:  core.ChatRequest{Model: "undeclared", Reasoning: &core.Reasoning{Effort: "medium"}},
 			cat:  cat,
 		},
 		{

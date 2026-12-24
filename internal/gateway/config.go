@@ -93,7 +93,10 @@ func LoadConfig(dataDir string) (*ConfigStore, error) {
 	} else if err := applyConfigJSON(&cfg, b); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", filepath.Base(path), err)
 	}
-	normalizeConfig(&cfg)
+	canonicalizeConfig(&cfg)
+	if err := validateModelPolicies(&cfg); err != nil {
+		return nil, fmt.Errorf("validate config %s: %w", filepath.Base(path), err)
+	}
 	return &ConfigStore{path: path, cfg: cfg}, nil
 }
 
@@ -102,31 +105,10 @@ func applyConfigJSON(cfg *Config, data []byte) error {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return errors.New("config must be a JSON object")
 	}
-	defaults := make(map[string]json.RawMessage, len(cfg.Providers))
-	for id, raw := range cfg.Providers {
-		defaults[id] = append(json.RawMessage(nil), raw...)
-	}
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return err
 	}
 	warnUnknownConfigFields(data)
-
-	// RawMessage 值会整体覆盖默认块；对默认启用的 provider 做字段级合并，避免只写 authFile 等字段时丢掉 enabled。
-	var top struct {
-		Providers map[string]json.RawMessage `json:"providers"`
-	}
-	if err := json.Unmarshal(data, &top); err != nil {
-		return err
-	}
-	for id, userRaw := range top.Providers {
-		defRaw, ok := defaults[id]
-		if !ok {
-			continue
-		}
-		if merged, ok := mergeJSONObjects(defRaw, userRaw); ok {
-			cfg.Providers[id] = merged
-		}
-	}
 	return nil
 }
 
@@ -219,6 +201,51 @@ func normalizeConfig(cfg *Config) {
 	}
 }
 
+// canonicalizeConfig 把配置收敛到与 LoadConfig 相同的语义：补回默认 provider、合并默认字段并归一化通用默认值。
+func canonicalizeConfig(cfg *Config) {
+	if cfg.Providers == nil {
+		cfg.Providers = map[string]json.RawMessage{}
+	}
+	defaults := DefaultConfig()
+	for id, defaultRaw := range defaults.Providers {
+		if _, ok := cfg.Providers[id]; !ok {
+			cfg.Providers[id] = append(json.RawMessage(nil), defaultRaw...)
+		}
+	}
+	for id, raw := range cfg.Providers {
+		if defaultRaw, ok := defaults.Providers[id]; ok {
+			if merged, ok := mergeJSONObjects(defaultRaw, raw); ok {
+				cfg.Providers[id] = merged
+				continue
+			}
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, raw); err == nil {
+			cfg.Providers[id] = append(json.RawMessage(nil), compact.Bytes()...)
+		}
+	}
+	normalizeConfig(cfg)
+}
+
+func validateModelPolicies(cfg *Config) error {
+	for providerID, policy := range cfg.Models {
+		for alias, target := range policy.Aliases {
+			switch {
+			case alias == "":
+				return fmt.Errorf("models.%s: empty alias name", providerID)
+			case target == "":
+				return fmt.Errorf("models.%s: alias %q has empty target", providerID, alias)
+			case alias == target:
+				return fmt.Errorf("models.%s: alias %q references itself", providerID, alias)
+			}
+			if _, isAlias := policy.Aliases[target]; isAlias {
+				return fmt.Errorf("models.%s: alias %q targets alias %q (chained aliases are not allowed)", providerID, alias, target)
+			}
+		}
+	}
+	return nil
+}
+
 func cloneConfig(src Config) Config {
 	out := src
 	out.Providers = make(map[string]json.RawMessage, len(src.Providers))
@@ -254,9 +281,16 @@ func (s *ConfigStore) Update(fn func(*Config) error) error {
 	if err := fn(&next); err != nil {
 		return err
 	}
+	canonicalizeConfig(&next)
+	if err := validateModelPolicies(&next); err != nil {
+		return err
+	}
 	b, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode config: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
+		return fmt.Errorf("create config directory: %w", err)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(s.path), ".config-*.tmp")
 	if err != nil {

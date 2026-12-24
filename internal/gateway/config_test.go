@@ -174,8 +174,11 @@ func TestGatewayLoadConfigExplicitOverridesDefaults(t *testing.T) {
 		if cfg.Providers == nil || cfg.Models == nil {
 			t.Fatalf("nil maps not normalized: providers=%v models=%v", cfg.Providers, cfg.Models)
 		}
-		if len(cfg.Providers) != 0 || len(cfg.Models) != 0 {
-			t.Fatalf("explicit null maps not cleared: providers=%v models=%v", cfg.Providers, cfg.Models)
+		if !CommonOf(cfg.Providers["workbuddy"]).Enabled {
+			t.Fatalf("default workbuddy not restored after null providers: %v", cfg.Providers)
+		}
+		if len(cfg.Models) != 0 {
+			t.Fatalf("explicit null models not cleared: %v", cfg.Models)
 		}
 	})
 }

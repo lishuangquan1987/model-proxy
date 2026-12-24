@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"sort"
@@ -70,7 +71,7 @@ func WithChatMeta(ctx context.Context, protocol string, stream bool) context.Con
 
 const anthropicProtocol = "anthropic"
 
-// normalizeRequest 在本地请求副本上归一化 Anthropic thinking 强制 temperature=1 的规则。
+// normalizeRequest 在已通过入站校验的本地请求副本上执行 Anthropic thinking 强制 temperature=1 的出站规则。
 func normalizeRequest(req core.ChatRequest, protocol string) core.ChatRequest {
 	if protocol == anthropicProtocol && req.Reasoning != nil && req.Reasoning.BudgetTokens > 0 {
 		one := 1.0
@@ -81,7 +82,6 @@ func normalizeRequest(req core.ChatRequest, protocol string) core.ChatRequest {
 
 // ValidateRequest 校验通用请求约束；cat 非空时按真实模型 id 校验 reasoning effort 白名单。
 func ValidateRequest(req core.ChatRequest, protocol string, cat *core.Catalog) error {
-	req = normalizeRequest(req, protocol)
 	a, b := req.MaxTokens, req.MaxCompletionTokens
 	if a != nil && b != nil && *a != *b {
 		return &core.Error{Code: core.CodeInvalidRequest, Message: "max_tokens and max_completion_tokens conflict"}
@@ -129,7 +129,7 @@ func ValidateRequest(req core.ChatRequest, protocol string, cat *core.Catalog) e
 	if cat != nil && req.Reasoning != nil && req.Reasoning.Effort != "" {
 		for _, m := range cat.Models {
 			if m.ID == req.Model {
-				if err := validateEffort(req.Reasoning.Effort, m.Capabilities.Efforts); err != nil {
+				if err := validateEffort(req.Reasoning.Effort, m.Capabilities); err != nil {
 					return err
 				}
 				break
@@ -139,11 +139,11 @@ func ValidateRequest(req core.ChatRequest, protocol string, cat *core.Catalog) e
 	return nil
 }
 
-func validateEffort(effort string, supported []string) error {
-	if len(supported) == 0 {
+func validateEffort(effort string, capabilities core.ModelCapabilities) error {
+	if !capabilities.Reasoning || len(capabilities.Efforts) == 0 {
 		return nil
 	}
-	for _, supportedEffort := range supported {
+	for _, supportedEffort := range capabilities.Efforts {
 		if supportedEffort == effort {
 			return nil
 		}
@@ -153,7 +153,7 @@ func validateEffort(effort string, supported []string) error {
 
 func validateCapabilities(req core.ChatRequest, model core.Model) error {
 	if req.Reasoning != nil && req.Reasoning.Effort != "" {
-		if err := validateEffort(req.Reasoning.Effort, model.Capabilities.Efforts); err != nil {
+		if err := validateEffort(req.Reasoning.Effort, model.Capabilities); err != nil {
 			return err
 		}
 	}
@@ -181,6 +181,32 @@ func validateCapabilities(req core.ChatRequest, model core.Model) error {
 	return nil
 }
 
+func stripUndeclaredEffort(req *core.ChatRequest, model core.Model) {
+	if req.Reasoning == nil {
+		return
+	}
+	reasoning := *req.Reasoning
+	req.Reasoning = &reasoning
+	if !model.Capabilities.Reasoning || len(model.Capabilities.Efforts) == 0 {
+		req.Reasoning.Effort = ""
+	}
+}
+
+// usableAliases 过滤不能用的一跳别名：真实模型 id 优先，同名 alias key 不再生效，非法链式映射也被忽略。
+func usableAliases(policy ModelPolicy, realIDs map[string]bool) map[string]string {
+	aliases := make(map[string]string, len(policy.Aliases))
+	for alias, target := range policy.Aliases {
+		if alias == "" || target == "" || alias == target || realIDs[alias] {
+			continue
+		}
+		if _, chained := policy.Aliases[target]; chained {
+			continue
+		}
+		aliases[alias] = target
+	}
+	return aliases
+}
+
 func (s *Service) resolveModel(providerID, requested string, cat core.Catalog) (string, error) {
 	policy := s.cfg.Get().Models[providerID]
 	disabled := map[string]bool{}
@@ -188,13 +214,16 @@ func (s *Service) resolveModel(providerID, requested string, cat core.Catalog) (
 		disabled[id] = true
 	}
 	available := map[string]bool{}
+	realIDs := map[string]bool{}
 	for _, m := range cat.Models {
+		realIDs[m.ID] = true
 		if !disabled[m.ID] {
 			available[m.ID] = true
 		}
 	}
+	aliases := usableAliases(policy, realIDs)
 	target := requested
-	if alias, ok := policy.Aliases[requested]; ok {
+	if alias, ok := aliases[requested]; ok {
 		target = alias // 只解析一跳：别名指向另一个别名时不会继续展开
 	}
 	if !available[target] {
@@ -214,10 +243,10 @@ func (s *Service) prepareRequest(ctx context.Context, providerID string, req cor
 	if err != nil {
 		return nil, req, "", asCore(err)
 	}
-	req = normalizeRequest(req, protocol)
 	if err := ValidateRequest(req, protocol, &cat); err != nil {
 		return nil, req, "", err
 	}
+	req = normalizeRequest(req, protocol)
 	resolved, err := s.resolveModel(providerID, req.Model, cat)
 	if err != nil {
 		return nil, req, "", err
@@ -236,6 +265,7 @@ func (s *Service) prepareRequest(ctx context.Context, providerID string, req cor
 	if err := validateCapabilities(req, *target); err != nil {
 		return nil, req, resolved, err
 	}
+	stripUndeclaredEffort(&req, *target)
 	return p, req, resolved, nil
 }
 
@@ -259,7 +289,9 @@ func (s *Service) Chat(ctx context.Context, providerID string, req core.ChatRequ
 		once.Do(func() {
 			rec.DurationMs = int(time.Since(started).Milliseconds())
 			if s.cfg.Get().Usage.Enabled && s.store != nil {
-				_ = s.store.Append(rec)
+				if err := s.store.Append(rec); err != nil {
+					slog.Error("append usage record failed", "provider", rec.Provider, "recordID", rec.ID, "err", err)
+				}
 			}
 		})
 	}
@@ -293,6 +325,9 @@ func (s *Service) Chat(ctx context.Context, providerID string, req core.ChatRequ
 	}
 	err = p.Chat(ctx, prepared, wrapped)
 	rec.OutputTokens = tokens.CountOutput(captured)
+	if err == nil && sinkErr != nil {
+		err = sinkErr
+	}
 	if err != nil {
 		ce := setRecordError(&rec, err)
 		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) || sinkErr != nil {
@@ -327,6 +362,11 @@ func (s *Service) Catalog(ctx context.Context, providerID string) (core.Catalog,
 	for _, id := range policy.Disabled {
 		disabled[id] = true
 	}
+	realIDs := map[string]bool{}
+	for _, m := range cat.Models {
+		realIDs[m.ID] = true
+	}
+	aliasesByTarget := usableAliases(policy, realIDs)
 	out := cat
 	out.Models = nil
 	aliases := []core.Model{}
@@ -335,7 +375,7 @@ func (s *Service) Catalog(ctx context.Context, providerID string) (core.Catalog,
 			continue
 		}
 		replaced := false
-		for alias, target := range policy.Aliases {
+		for alias, target := range aliasesByTarget {
 			if target == m.ID {
 				cp := m
 				cp.ID = alias
@@ -384,13 +424,8 @@ func (s *Service) RecordParseError(ctx context.Context, providerID, protocol, re
 	if !s.cfg.Get().Usage.Enabled || s.store == nil {
 		return
 	}
-	ce := asCore(err)
-	status := http.StatusBadRequest
-	var structured *core.Error
-	if errors.As(err, &structured) {
-		status = HTTPStatusFor(structured.Code)
-	}
-	_ = s.store.Append(usage.UsageRecord{
+	ce := parseErrorAsCore(err)
+	rec := usage.UsageRecord{
 		ID:             uuid.NewString(),
 		Time:           time.Now().UTC(),
 		Provider:       providerID,
@@ -398,10 +433,21 @@ func (s *Service) RecordParseError(ctx context.Context, providerID, protocol, re
 		RequestedModel: requestedModel,
 		Counter:        s.counter.Name(),
 		Status:         "error",
-		HTTPStatus:     status,
+		HTTPStatus:     HTTPStatusFor(ce.Code),
 		ErrorCode:      string(ce.Code),
 		ErrorSummary:   trimSummary(err.Error()),
-	})
+	}
+	if appendErr := s.store.Append(rec); appendErr != nil {
+		slog.Error("append usage record failed", "provider", rec.Provider, "recordID", rec.ID, "err", appendErr)
+	}
+}
+
+func parseErrorAsCore(err error) *core.Error {
+	var ce *core.Error
+	if errors.As(err, &ce) {
+		return ce
+	}
+	return &core.Error{Code: core.CodeInvalidRequest, Message: err.Error(), Cause: err}
 }
 
 func asCore(err error) *core.Error {
@@ -413,12 +459,18 @@ func asCore(err error) *core.Error {
 }
 
 var (
-	bearerPattern = regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._~+/=\-]+`)
-	pathPattern   = regexp.MustCompile(`[A-Za-z]:[\\/][^\s"']+|/(?:Users|home)/[^\s"']+`)
+	bearerPattern       = regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._~+/=\-]+`)
+	apiKeyHeaderPattern = regexp.MustCompile(`(?i)(x[-_]api[-_]key\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)`)
+	querySecretPattern  = regexp.MustCompile(`(?i)([?&](api_key|key|token|access_token)=)[^&\s#"']+`)
+	skTokenPattern      = regexp.MustCompile(`(?i)\bsk-[A-Za-z0-9._-]{4,}`)
+	pathPattern         = regexp.MustCompile(`(?i)\b[A-Za-z]:[\\/][^\s"']*|\\\\[^\s"']+|/(Users|home|root|tmp|var|etc|opt|private|mnt|Volumes)\b(/[^\s"']*)?`)
 )
 
 func trimSummary(s string) string {
 	s = bearerPattern.ReplaceAllString(s, "Bearer ***")
+	s = apiKeyHeaderPattern.ReplaceAllString(s, "${1}***")
+	s = querySecretPattern.ReplaceAllString(s, "${1}***")
+	s = skTokenPattern.ReplaceAllString(s, "sk-***")
 	s = pathPattern.ReplaceAllString(s, "<path>")
 	const maxBytes = 200
 	if len(s) <= maxBytes {
