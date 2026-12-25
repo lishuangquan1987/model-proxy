@@ -444,7 +444,7 @@ git diff --check
 
 ## 15. 第五轮续作交接（2026-12-25：本地智能体模型来源 DSH / Claude Code / Codex）
 
-> 状态：实现完成，功能与收尾提交在 `feat-local-agent-providers`；**尚未发布新的安装版**（已发布/安装的版本仍为 v0.2.4，不包含本功能）。
+> 状态：实现完成并通过独立审查，已 fast-forward 合并到 `main` 并成功推送 `origin/main` 与 `feat-local-agent-providers`；**尚未发布新的安装版**（已发布/安装的版本仍为 v0.2.4，不包含本功能）。
 
 ### 15.1 结果与提交
 
@@ -453,6 +453,7 @@ git diff --check
 - 设计规格 `fb66180`、实现计划 `4444051`；实现与修复提交从 `ee761c7` 到 `024c1ad`（另有本交接与计划勾选的文档提交）。当前 HEAD/分支状态以 `git log -1` 为准。
 - 默认配置四个 provider（`workbuddy`、`dsh`、`claude-code`、`codex`）均启用，旧配置加载时补齐缺失项；provider 可分别用 `providers.dsh.home/profile`、`providers.claude-code.configDir`、`providers.codex.home` 覆盖本地配置位置，不保存 token。
 - 最终设计以 [本地智能体 provider](docs/design/providers/local-agents.md) 为准（README、`design.md`、`interfaces.md`、`discovery.md` 与设计规格已同步）。
+- 整合：独立审查通过后，主智能体把 `feat-local-agent-providers` **fast-forward** 合并到 `main`，并成功推送 `origin/main`（`17965a6..a94bd31`）与远端特性分支；`git ls-remote`（提交前）确认两者均指向 `a94bd31`。随后仅追加本交接文档的整合/清理状态补记，不改变产品代码；最终 HEAD 以 `git log -1` 为准。
 
 ### 15.2 关键实现语义与已知边界
 
@@ -472,6 +473,7 @@ git diff --check
 - 单轮工具调用 E2E（经网关，标准 OpenAI tools 或 Anthropic tools）：DSH 返回 `weather` 参数 `{"city":"Paris"}`、finish `tool_calls`；Claude Code 返回 `tool_use` `weather` 同参数、`stop_reason=end_turn`；Codex 返回 `weather` 同参数、finish `tool_calls`。三家 HTTP 200。
 - **真实桌面窗口**：停止 headless 进程（旧 PID 6412）后用同一数据目录/端口启动开发构建桌面端（PID 35760），主窗口标题 `Model Proxy`，健康检查正常。UI 侧栏 WorkBuddy / dsh / claude-code / Codex 均为“就绪”；点击后看到 dsh：已启用、就绪、账号 yofc、模型数 7、上游 `https://ai-router.yofc.com`、协议 `openai-completions`（配置路径与上游路径均为界面只读诊断，不含 token）；claude-code：就绪、模型数 1、上游协议 `anthropic-messages`、凭据引用 `ANTHROPIC_AUTH_TOKEN`（只显示名称，不显示值）；Codex：就绪、模型数 2、账号 deepseek、provider `deepseek`、上游协议 `responses`、目录 `.../.codex/models.json`。
 - 截图（临时目录，未入库）：`desktop-main.png`（概览/侧栏四项就绪）、`desktop-dsh.png`、`desktop-claude-code.png`、`desktop-codex-2.png`（点击 Codex 后需等下一个 2s `/api/state` 轮询详情才更新，2.5s 后截图正确；这是现有只读 UI 的异步刷新行为）。均位于上述数据目录。CUA `getApp` 的访问审批超时（未授权、未重试），所用的是前几轮已有的 `%TEMP%\model-proxy-ui\automation.py`（开源 Pillow + Win32 截图/点击）；没有操作其他用户的窗口。
+- 验收完成后已停止临时桌面测试实例（PID 35760）并确认 5820 无监听；临时数据目录与截图保留供复核，开发 exe 在 `%TEMP%` 不在仓库中。
 
 ### 15.4 最终验证
 
