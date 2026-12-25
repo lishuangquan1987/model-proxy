@@ -220,24 +220,26 @@ func TestSourcePathPrecedenceAndProfileValidation(t *testing.T) {
 	t.Setenv("DSH_HOME", filepath.Join(tmp, "env-home"))
 	t.Setenv("DSH_PROFILE", "env-profile")
 	s := &source{}
-	configPath, credPath, err := s.paths()
+	configPath, homePatch, credPath, err := s.paths()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if configPath != filepath.Join(tmp, "env-home", "profiles", "env-profile", "cordis.patch.yml") ||
+		homePatch != filepath.Join(tmp, "env-home", "cordis.patch.yml") ||
 		credPath != filepath.Join(tmp, "env-home", ".credentials.yaml") {
-		t.Fatalf("env paths = %q %q", configPath, credPath)
+		t.Fatalf("env paths = %q %q %q", configPath, homePatch, credPath)
 	}
 	s = &source{home: filepath.Join(tmp, "cfg-home"), profile: "cfg-profile"}
-	configPath, _, err = s.paths()
+	configPath, homePatch, _, err = s.paths()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if configPath != filepath.Join(tmp, "cfg-home", "profiles", "cfg-profile", "cordis.patch.yml") {
-		t.Fatalf("override path = %q", configPath)
+	if configPath != filepath.Join(tmp, "cfg-home", "profiles", "cfg-profile", "cordis.patch.yml") ||
+		homePatch != filepath.Join(tmp, "cfg-home", "cordis.patch.yml") {
+		t.Fatalf("override paths = %q %q", configPath, homePatch)
 	}
 	s = &source{profile: "../escape"}
-	if _, _, err := s.paths(); err == nil {
+	if _, _, _, err := s.paths(); err == nil {
 		t.Fatal("profile traversal accepted")
 	}
 }
@@ -272,5 +274,140 @@ func TestSourceLoadsExplicitProviderRow(t *testing.T) {
 	}
 	if len(snap.Models) != 1 || snap.Models[0].ID != "team-model" || snap.Endpoint.APIKey != "team-token" {
 		t.Fatalf("snapshot = %#v", snap)
+	}
+}
+
+func TestDSHReasoningEffortsUnionWireValuesAndDefaults(t *testing.T) {
+	home := writeDSHConfig(t, `
+- name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      p:
+        apiKeyEnv: YOFC_API_KEY
+        api: openai-completions
+        baseURL: https://router.example
+        defaultContextWindow: 777
+        defaultMaxTokens: 555
+        models:
+          - id: no-thinking
+            reasoningEfforts: false
+          - id: custom-thinking
+            reasoningEfforts:
+              max: ultra
+              high:
+              low: null
+              medium: medium
+`)
+	writeDSHCredentials(t, home, "refs:\n  YOFC_API_KEY: token\n")
+	snap, err := (&source{}).Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Models) != 2 {
+		t.Fatalf("models = %#v", snap.Models)
+	}
+	noThinking := snap.Models[0]
+	if noThinking.ID != "no-thinking" || noThinking.ContextWindow != 777 ||
+		noThinking.MaxOutput != 555 || noThinking.Capabilities.Reasoning ||
+		len(noThinking.Capabilities.Efforts) != 0 {
+		t.Fatalf("no-thinking = %#v", noThinking)
+	}
+	thinking := snap.Models[1]
+	if !thinking.Capabilities.Reasoning ||
+		strings.Join(thinking.Capabilities.Efforts, ",") != "medium,ultra" {
+		t.Fatalf("custom thinking = %#v", thinking)
+	}
+}
+
+func TestDSHReadsHomePatchAndProviderRowWinsDictionary(t *testing.T) {
+	home := writeDSHConfig(t, dshSuccessConfig)
+	writeDSHCredentials(t, home, "refs:\n  YOFC_API_KEY: token\n")
+	homePatch := `
+- name: "@deepseek-ai/dsh-llm-pi-ai/provider"
+  config:
+    provider: yofc
+    apiKeyEnv: YOFC_API_KEY
+    api: openai-completions
+    baseURL: https://override.example/v1
+    models:
+      - id: override-model
+`
+	if err := os.WriteFile(filepath.Join(home, "cordis.patch.yml"), []byte(homePatch), 0600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := (&source{}).Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Models) != 1 || snap.Models[0].ID != "override-model" ||
+		snap.Endpoint.BaseURL != "https://override.example/v1" {
+		t.Fatalf("home patch did not override profile dictionary: %#v / %#v", snap.Models, snap.Endpoint)
+	}
+}
+
+func TestMergeDSHRoutesReplacesDictionaryAndRowOrderWins(t *testing.T) {
+	first, err := parsePatchRows([]byte(`
+- name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      old: {apiKeyEnv: K, api: openai-completions, baseURL: https://old.example, models: [{id: old-model}]}
+      shared: {apiKeyEnv: K, api: openai-completions, baseURL: https://dict.example, models: [{id: dict-model}]}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := parsePatchRows([]byte(`
+- name: "@deepseek-ai/dsh-llm-pi-ai/provider"
+  config:
+    provider: shared
+    apiKeyEnv: K
+    api: openai-completions
+    baseURL: https://row.example
+    models: [{id: row-model}]
+- name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      new: {apiKeyEnv: K, api: openai-completions, baseURL: https://new.example, models: [{id: new-model}]}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := mergeDSHRoutes([][]patchRow{first, second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := routes["old"]; ok {
+		t.Fatal("replaced dictionary kept old route")
+	}
+	if routes["new"].BaseURL != "https://new.example" || routes["new"].Models[0].ID != "new-model" {
+		t.Fatalf("new dictionary route = %#v", routes["new"])
+	}
+	if routes["shared"].BaseURL != "https://row.example" || routes["shared"].Models[0].ID != "row-model" {
+		t.Fatalf("provider row did not override dictionary: %#v", routes["shared"])
+	}
+}
+
+func TestDSHParseErrorDoesNotLeakConfigValue(t *testing.T) {
+	home := writeDSHConfig(t, strings.Replace(dshSuccessConfig, "contextWindow: 1000000", "contextWindow: SYNTHETIC_REVIEW_SECRET_987654321", 1))
+	writeDSHCredentials(t, home, "refs:\n  YOFC_API_KEY: token\n")
+	_, err := (&source{}).Load(context.Background())
+	var le *localagent.LoadError
+	if !errors.As(err, &le) || le.State != core.StateDegraded {
+		t.Fatalf("error = %#v", err)
+	}
+	if strings.Contains(le.Message, "SYNTHETIC_REVIEW_SECRET") ||
+		strings.Contains(le.Message, "cannot unmarshal") {
+		t.Fatalf("raw YAML decode text leaked to message: %q", le.Message)
+	}
+	for _, d := range le.Details {
+		if strings.Contains(d.Value, "SYNTHETIC_REVIEW_SECRET") {
+			t.Fatalf("raw YAML value leaked to detail: %#v", d)
+		}
+	}
+}
+
+func TestDSHCanonicalBaseURL(t *testing.T) {
+	if got := canonicalBaseURL("HTTPS://Router.Example/v1/"); got != "https://router.example/v1" {
+		t.Fatalf("canonicalBaseURL = %q", got)
 	}
 }

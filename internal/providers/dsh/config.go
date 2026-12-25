@@ -89,7 +89,7 @@ func (s *source) SetConfig(_ context.Context, raw json.RawMessage) error {
 	return nil
 }
 
-func (s *source) paths() (configPath, credentialsPath string, err error) {
+func (s *source) paths() (profilePatch, homePatch, credentialsPath string, err error) {
 	s.mu.RLock()
 	home, profile := s.home, s.profile
 	s.mu.RUnlock()
@@ -99,7 +99,7 @@ func (s *source) paths() (configPath, credentialsPath string, err error) {
 	if home == "" {
 		userHome, err := os.UserHomeDir()
 		if err != nil {
-			return "", "", fmt.Errorf("resolve DSH home: %w", err)
+			return "", "", "", fmt.Errorf("resolve DSH home: %w", err)
 		}
 		home = filepath.Join(userHome, ".dsh")
 	}
@@ -110,9 +110,10 @@ func (s *source) paths() (configPath, credentialsPath string, err error) {
 		profile = "desktop"
 	}
 	if profile == "." || profile == ".." || strings.ContainsAny(profile, `/\`) {
-		return "", "", errors.New("DSH profile name contains a path separator")
+		return "", "", "", errors.New("DSH profile name contains a path separator")
 	}
 	return filepath.Join(home, "profiles", profile, "cordis.patch.yml"),
+		filepath.Join(home, "cordis.patch.yml"),
 		filepath.Join(home, ".credentials.yaml"), nil
 }
 
@@ -123,20 +124,54 @@ type patchRow struct {
 }
 
 type piAIProviderSpec struct {
-	DisplayName string      `yaml:"displayName"`
-	APIKeyEnv   string      `yaml:"apiKeyEnv"`
-	API         string      `yaml:"api"`
-	BaseURL     string      `yaml:"baseURL"`
-	Models      []modelSpec `yaml:"models"`
+	DisplayName          string      `yaml:"displayName"`
+	APIKeyEnv            string      `yaml:"apiKeyEnv"`
+	API                  string      `yaml:"api"`
+	BaseURL              string      `yaml:"baseURL"`
+	Models               []modelSpec `yaml:"models"`
+	DefaultContextWindow int         `yaml:"defaultContextWindow"`
+	DefaultMaxTokens     int         `yaml:"defaultMaxTokens"`
 }
 
 type modelSpec struct {
-	ID               string            `yaml:"id"`
-	Name             string            `yaml:"name"`
-	ContextWindow    int               `yaml:"contextWindow"`
-	MaxTokens        int               `yaml:"maxTokens"`
-	Input            []string          `yaml:"input"`
-	ReasoningEfforts map[string]string `yaml:"reasoningEfforts"`
+	ID               string           `yaml:"id"`
+	Name             string           `yaml:"name"`
+	ContextWindow    int              `yaml:"contextWindow"`
+	MaxTokens        int              `yaml:"maxTokens"`
+	Input            []string         `yaml:"input"`
+	ReasoningEfforts reasoningEfforts `yaml:"reasoningEfforts"`
+}
+
+type reasoningEfforts struct {
+	Disabled bool
+	Values   map[string]*string
+}
+
+// UnmarshalYAML 接受 DSH 的 false | map<string, string|null> 联合。
+func (r *reasoningEfforts) UnmarshalYAML(node *yaml.Node) error {
+	if node == nil {
+		return nil
+	}
+	if node.Kind == yaml.ScalarNode {
+		var b bool
+		if node.Tag == "!!null" {
+			r.Values = nil
+			return nil
+		}
+		if err := node.Decode(&b); err != nil {
+			return errors.New("reasoningEfforts must be false or a mapping")
+		}
+		if b {
+			return errors.New("reasoningEfforts must be false or a mapping")
+		}
+		r.Disabled = true
+		r.Values = nil
+		return nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return errors.New("reasoningEfforts must be false or a mapping")
+	}
+	return node.Decode(&r.Values)
 }
 
 type piAIConfig struct {
@@ -159,29 +194,45 @@ func (s *source) Load(ctx context.Context) (localagent.Snapshot, error) {
 			return localagent.Snapshot{}, err
 		}
 	}
-	configPath, credentialsPath, err := s.paths()
+	profilePatch, homePatch, credentialsPath, err := s.paths()
 	if err != nil {
 		return localagent.Snapshot{}, localagent.LoadErrorf(core.StateDegraded, "%v", err)
 	}
 	details := []core.Detail{
-		{Label: "DSH 配置", Value: configPath},
+		{Label: "DSH 配置", Value: profilePatch},
+		{Label: "DSH 用户配置", Value: homePatch},
 		{Label: "DSH 凭据", Value: credentialsPath},
 	}
-	data, err := os.ReadFile(configPath)
-	if errors.Is(err, os.ErrNotExist) {
+	var layers [][]patchRow
+	foundPatch := false
+	for _, path := range []string{profilePatch, homePatch} {
+		data, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return localagent.Snapshot{}, &localagent.LoadError{
+				State: core.StateDegraded, Message: "无法读取 DSH 模型配置", Details: details, Cause: err,
+			}
+		}
+		rows, err := parsePatchRows(data)
+		if err != nil {
+			return localagent.Snapshot{}, &localagent.LoadError{
+				State: core.StateDegraded, Message: "DSH 模型配置无效", Details: details, Cause: err,
+			}
+		}
+		layers = append(layers, rows)
+		foundPatch = true
+	}
+	if !foundPatch {
 		return localagent.Snapshot{}, &localagent.LoadError{
-			State: core.StateNeedsLogin, Message: "未找到 DSH 的模型配置: " + configPath, Details: details,
+			State: core.StateNeedsLogin, Message: "未找到 DSH 的模型配置", Details: details,
 		}
 	}
+	routes, err := mergeDSHRoutes(layers)
 	if err != nil {
 		return localagent.Snapshot{}, &localagent.LoadError{
-			State: core.StateDegraded, Message: "无法读取 DSH 模型配置", Details: details, Cause: err,
-		}
-	}
-	routes, err := parseDSHRoutes(data)
-	if err != nil {
-		return localagent.Snapshot{}, &localagent.LoadError{
-			State: core.StateDegraded, Message: "DSH 模型配置无效: " + err.Error(), Details: details, Cause: err,
+			State: core.StateDegraded, Message: "DSH 模型配置无效", Details: details, Cause: err,
 		}
 	}
 	if len(routes) == 0 {
@@ -195,6 +246,7 @@ func (s *source) Load(ctx context.Context) (localagent.Snapshot, error) {
 		spec   piAIProviderSpec
 		host   string
 		apiKey string
+		base   string
 	}
 	var chosen *chosenRoute
 	var models []core.Model
@@ -250,8 +302,8 @@ func (s *source) Load(ctx context.Context) (localagent.Snapshot, error) {
 			}
 		}
 		if chosen == nil {
-			chosen = &chosenRoute{name: name, spec: spec, host: host, apiKey: apiKey}
-		} else if chosen.spec.BaseURL != spec.BaseURL || chosen.apiKey != apiKey {
+			chosen = &chosenRoute{name: name, spec: spec, host: host, apiKey: apiKey, base: canonicalBaseURL(spec.BaseURL)}
+		} else if chosen.base != canonicalBaseURL(spec.BaseURL) || chosen.apiKey != apiKey {
 			return localagent.Snapshot{}, &localagent.LoadError{
 				State: core.StateDegraded, Details: details,
 				Message: "DSH 存在多个不同端点的模型路由，v1 仅支持单个 openai-completions 路由",
@@ -259,7 +311,7 @@ func (s *source) Load(ctx context.Context) (localagent.Snapshot, error) {
 		}
 		routeNames = append(routeNames, name)
 		for _, ms := range spec.Models {
-			models = append(models, dshModel(ms))
+			models = append(models, dshModel(ms, spec.DefaultContextWindow, spec.DefaultMaxTokens))
 		}
 		details = append(details, core.Detail{Label: "上游", Value: host})
 		if spec.APIKeyEnv != "" {
@@ -302,7 +354,7 @@ func readCredentialRefs(path string) (map[string]string, error) {
 	return f.Refs, nil
 }
 
-func parseDSHRoutes(data []byte) (map[string]piAIProviderSpec, error) {
+func parsePatchRows(data []byte) ([]patchRow, error) {
 	var rows []patchRow
 	if err := yaml.Unmarshal(data, &rows); err != nil {
 		return nil, err
@@ -320,27 +372,54 @@ func parseDSHRoutes(data []byte) (map[string]piAIProviderSpec, error) {
 		}
 	}
 	flatten(rows)
-	routes := map[string]piAIProviderSpec{}
-	for _, row := range flat {
-		switch row.Name {
-		case "@deepseek-ai/dsh-llm-pi-ai":
-			var cfg piAIConfig
-			if err := row.Config.Decode(&cfg); err != nil {
-				return nil, fmt.Errorf("llm-pi-ai providers: %w", err)
+	return flat, nil
+}
+
+func parseDSHRoutes(data []byte) (map[string]piAIProviderSpec, error) {
+	rows, err := parsePatchRows(data)
+	if err != nil {
+		return nil, err
+	}
+	return mergeDSHRoutes([][]patchRow{rows})
+}
+
+func mergeDSHRoutes(layers [][]patchRow) (map[string]piAIProviderSpec, error) {
+	dictionary := map[string]piAIProviderSpec{}
+	rows := map[string]piAIProviderSpec{}
+	for _, layer := range layers {
+		for _, row := range layer {
+			switch row.Name {
+			case "@deepseek-ai/dsh-llm-pi-ai":
+				var cfg piAIConfig
+				if row.Config.Kind != 0 {
+					if err := row.Config.Decode(&cfg); err != nil {
+						return nil, fmt.Errorf("llm-pi-ai providers: %w", err)
+					}
+				}
+				// A providers dictionary declaration replaces the complete dictionary from earlier layers.
+				dictionary = make(map[string]piAIProviderSpec, len(cfg.Providers))
+				for name, spec := range cfg.Providers {
+					dictionary[name] = spec
+				}
+			case "@deepseek-ai/dsh-llm-pi-ai/provider":
+				var rowConfig piAIProviderRow
+				if err := row.Config.Decode(&rowConfig); err != nil {
+					return nil, fmt.Errorf("llm-pi-ai provider row: %w", err)
+				}
+				if rowConfig.Provider == "" {
+					return nil, errors.New("llm-pi-ai provider row has no provider name")
+				}
+				rows[rowConfig.Provider] = rowConfig.piAIProviderSpec
 			}
-			for name, spec := range cfg.Providers {
-				routes[name] = spec
-			}
-		case "@deepseek-ai/dsh-llm-pi-ai/provider":
-			var rowConfig piAIProviderRow
-			if err := row.Config.Decode(&rowConfig); err != nil {
-				return nil, fmt.Errorf("llm-pi-ai provider row: %w", err)
-			}
-			if rowConfig.Provider == "" {
-				return nil, errors.New("llm-pi-ai provider row has no provider name")
-			}
-			routes[rowConfig.Provider] = rowConfig.piAIProviderSpec
 		}
+	}
+	routes := map[string]piAIProviderSpec{}
+	for name, spec := range dictionary {
+		routes[name] = spec
+	}
+	// Provider rows are inserted entries and outrank a same-route dictionary entry after composition.
+	for name, spec := range rows {
+		routes[name] = spec
 	}
 	return routes, nil
 }
@@ -360,12 +439,37 @@ func validateBaseURL(raw string) (string, error) {
 	return u.Scheme + "://" + u.Host, nil
 }
 
-func dshModel(ms modelSpec) core.Model {
+func canonicalBaseURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return strings.TrimSpace(raw)
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	return u.String()
+}
+
+func dshModel(ms modelSpec, defaultContextWindow, defaultMaxTokens int) core.Model {
+	if defaultContextWindow <= 0 {
+		defaultContextWindow = 1_000_000
+	}
+	if defaultMaxTokens <= 0 {
+		defaultMaxTokens = 128_000
+	}
+	contextWindow := ms.ContextWindow
+	if contextWindow <= 0 {
+		contextWindow = defaultContextWindow
+	}
+	maxTokens := ms.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = defaultMaxTokens
+	}
 	m := core.Model{
 		ID:            ms.ID,
 		Name:          ms.Name,
-		ContextWindow: ms.ContextWindow,
-		MaxOutput:     ms.MaxTokens,
+		ContextWindow: contextWindow,
+		MaxOutput:     maxTokens,
 		Capabilities:  core.ModelCapabilities{Tools: true},
 	}
 	if m.Name == "" {
@@ -376,9 +480,13 @@ func dshModel(ms modelSpec) core.Model {
 			m.Capabilities.Images = true
 		}
 	}
-	if len(ms.ReasoningEfforts) > 0 {
-		for effort := range ms.ReasoningEfforts {
-			if effort == "" || effort == "off" {
+	if !ms.ReasoningEfforts.Disabled {
+		for level, wire := range ms.ReasoningEfforts.Values {
+			if level == "" || level == "off" || wire == nil {
+				continue
+			}
+			effort := strings.TrimSpace(*wire)
+			if effort == "" {
 				continue
 			}
 			m.Capabilities.Reasoning = true
