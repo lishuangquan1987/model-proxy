@@ -170,6 +170,7 @@ func TestManifestPrefersNewestOverFastStaleMirror(t *testing.T) {
 		_, _ = io.WriteString(w, manifestJSON("0.1.0"))
 	}))
 	defer stale.Close()
+	freshBody := fmt.Sprintf(`{"version":"0.2.1","notes":"test notes","url":%q,"size":456,"signature":"sig","signature2":"sig2"}`, testAsset)
 	fresh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-staleHit:
@@ -179,7 +180,7 @@ func TestManifestPrefersNewestOverFastStaleMirror(t *testing.T) {
 		// 旧缓存先到；新清单慢一些，但仍在竞速窗口内。
 		select {
 		case <-time.After(200 * time.Millisecond):
-			_, _ = io.WriteString(w, manifestJSON("0.2.1"))
+			_, _ = io.WriteString(w, freshBody)
 		case <-r.Context().Done():
 		}
 	}))
@@ -201,8 +202,12 @@ func TestManifestPrefersNewestOverFastStaleMirror(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read manifest: %v", err)
 	}
-	if got := string(body); got != manifestJSON("0.2.1") {
+	if got := string(body); got != freshBody {
 		t.Fatalf("manifest = %q, want newest version 0.2.1, not the fast stale 0.1.0", got)
+	}
+	// Open 的续传/截断判断用选中清单的 size，不能沿用先到的旧缓存 size。
+	if got := s.expectedSize(testAsset); got != 456 {
+		t.Fatalf("expectedSize = %d, want 456 from the selected manifest", got)
 	}
 }
 
@@ -222,7 +227,9 @@ func TestManifestPicksHighestOfSeveralValidMirrors(t *testing.T) {
 			srv.Close()
 		}
 	}()
-	s := &Source{Repo: testRepo, Target: testTarget, Mirrors: mirrors}
+	// 全部镜像都已作答时应当立即决定，不能总是空等 RankGrace。
+	s := &Source{Repo: testRepo, Target: testTarget, Mirrors: mirrors, RankGrace: 5 * time.Second}
+	start := time.Now()
 	rc, err := s.Manifest(context.Background(), false)
 	if err != nil {
 		t.Fatalf("Manifest: %v", err)
@@ -234,6 +241,47 @@ func TestManifestPicksHighestOfSeveralValidMirrors(t *testing.T) {
 	}
 	if got := string(body); got != manifestJSON("0.10.0") {
 		t.Fatalf("manifest = %q, want highest stable version 0.10.0", got)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("Manifest took %v with all mirrors answered, want no wait for RankGrace", elapsed)
+	}
+}
+
+func TestManifestCancelledDuringGrace(t *testing.T) {
+	fastHit := make(chan struct{}, 1)
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case fastHit <- struct{}{}:
+		default:
+		}
+		_, _ = io.WriteString(w, manifestJSON("0.2.1"))
+	}))
+	defer fast.Close()
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer slow.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-fastHit
+		// 给 Manifest 时间收到首个合法响应并进入 RankGrace 等待。
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+	}()
+	s := &Source{
+		Repo: testRepo, Target: testTarget,
+		Mirrors:   []string{fast.URL, slow.URL},
+		RankGrace: 10 * time.Second,
+	}
+	rc, err := s.Manifest(ctx, false)
+	if rc != nil {
+		_ = rc.Close()
+		t.Fatal("Manifest returned a manifest after its context was cancelled")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Manifest error = %v, want context.Canceled", err)
 	}
 }
 

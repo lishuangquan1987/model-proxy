@@ -72,8 +72,8 @@ type Source struct {
 	SampleBytes int64
 	// ProbeTimeout 是单个镜像吞吐探测（连接 + 读取样本）的上限；默认 8 秒。
 	ProbeTimeout time.Duration
-	// RankGrace 是首个镜像探测成功后，继续等待其它镜像上缴结果的时间；默认 2 秒。
-	// 超时未返回的慢镜像不参与本次排名。
+	// RankGrace 是首个合法清单响应 / 首个镜像探测成功后，继续等待其它镜像上缴
+	// 结果的时间；默认 2 秒。超时未返回的慢镜像不参与本次排名。
 	RankGrace time.Duration
 	// IdleTimeout 是下载响应体两次收到数据之间允许的最长间隔；默认 30 秒。
 	// 超过后取消当前镜像请求，由 mirrorReader 换下一个镜像续传。持续传输的慢
