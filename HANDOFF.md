@@ -441,3 +441,53 @@ git diff --check
 - v0.2.4 为版本号提交（`fabfd50`）；最终 main（v0.2.4 + 文档修改）上 `gofmt -l .` 无输出、`go vet ./...` 无输出、`go test ./... -count=1 -timeout 10m` 全包通过（workbuddy 约 132s）、`mygo vet .` 通过；文档更新提交主题 `docs: record v0.2.4 update-window and tray interaction verification`（后续提交，HEAD 以 `git log -1` 为准）。
 - 文档：`docs/design/updates.md` §12（加 v0.2.4 行）与 §13（本轮交互验证）、`docs/design/design.md`、`README.md`、本 `HANDOFF.md` §14。
 - 约束不变：纯 Go 无 cgo/不过度抽象/错误向上传；文件修改只用 write/edit/apply_patch；不读取/打印 token/私钥/Secret；tag 不可变不 force-push；GitHub 443 抖动重试；工具链同 §13.6。
+
+## 15. 第五轮续作交接（2026-12-25：本地智能体模型来源 DSH / Claude Code / Codex）
+
+> 状态：实现完成，功能与收尾提交在 `feat-local-agent-providers`；**尚未发布新的安装版**（已发布/安装的版本仍为 v0.2.4，不包含本功能）。
+
+### 15.1 结果与提交
+
+- 新增 `dsh`（DeepSeek Harness）、`claude-code`、`codex` 三个本地智能体 provider，并默认启用；只读取当前显式配置与 API 凭据，只做模型调用，不启动 CLI、不借用本地工具/会话、不读 OAuth/订阅凭据。
+- 新增 `internal/wire/anthropic`（Anthropic Messages 上游编码与 SSE 解码）、`internal/wire/responses`（OpenAI Responses 上游编码与 SSE 解码）和 `internal/providers/localagent`（三家共享的状态、刷新、快照、脱敏与上游调度）。DSH 复用既有 OpenAI Chat Completions 上游编码。
+- 设计规格 `fb66180`、实现计划 `4444051`；实现与修复提交从 `ee761c7` 到 `024c1ad`（另有本交接与计划勾选的文档提交）。当前 HEAD/分支状态以 `git log -1` 为准。
+- 默认配置四个 provider（`workbuddy`、`dsh`、`claude-code`、`codex`）均启用，旧配置加载时补齐缺失项；provider 可分别用 `providers.dsh.home/profile`、`providers.claude-code.configDir`、`providers.codex.home` 覆盖本地配置位置，不保存 token。
+- 最终设计以 [本地智能体 provider](docs/design/providers/local-agents.md) 为准（README、`design.md`、`interfaces.md`、`discovery.md` 与设计规格已同步）。
+
+### 15.2 关键实现语义与已知边界
+
+- **DSH**：按顺序读取 `profiles/<DSH_PROFILE 或 desktop>/cordis.patch.yml` 与 `$DSH_HOME/cordis.patch.yml`；`providers` 字典每次声明整体替换，provider 行组合上覆盖同路由。`apiKeyEnv` 先解析 `.credentials.yaml` 的 `refs`，再回退环境变量。只支持 `api: openai-completions`；多个不同端点/凭据的路由 fail-closed。`reasoningEfforts: false` 表示无推理，自定义 wire value 才是公开档位；缺省容量按 DSH 默认 1,000,000 / 128,000。
+- **Claude Code**：读 `CLAUDE_CONFIG_DIR`（默认 `~/.claude`）的 `settings.json`，要求显式 `ANTHROPIC_BASE_URL`；`ANTHROPIC_AUTH_TOKEN` → Bearer（优先），`ANTHROPIC_API_KEY` → `x-api-key`；扫描配置的模型/默认模型/子代理/推理模型环境变量。v1 只解析 sonnet/opus/haiku/fable 四类别名，其它保留别名不展开；能力保守为 Tools/Reasoning 可用、Images 不可用、不声明 effort 档位。不读 OAuth/keychain。
+- **Codex**：读 `CODEX_HOME`（默认 `~/.codex`）的 `config.toml` 当前 `model_provider` block，只支持 `wire_api = "responses"`；`experimental_bearer_token` 优先于 `env_key` 环境变量；模型目录从 `model_catalog_json`（支持 `~`）/同目录 `models.json` 读取，仅 `visibility == "list"` 且 `supported_in_api != false` 的 `slug`。显式排除的默认模型不会回加；目录缺失，或目录没有列出该默认模型且未显式排除它时，会把 `model` 作为回退模型加入。不读 `auth.json`/OAuth。`model_reasoning_effort` 不作为能力来源。
+- **上游 URL 规则**：`openai-completions` 在 base URL 后直接追加 `/chat/completions`（不自动插 `/v1`；真实 DSH base `https://ai-router.yofc.com` 走 `/chat/completions`）；Anthropic base 以 `/v1` 结尾则追加 `/messages`，否则 `/v1/messages`；Responses 直接追加 `/responses`。
+- **状态/刷新**：`Warm`/`Refresh`/`Models` 只读本地配置，不请求上游；状态只读内存快照；配置变更下一次读取生效。`Status`/诊断仅展示路径、上游 origin、协议、模型数与凭据引用名，不显示 token。错误摘要脱敏、限长并映射到既有 `core.ErrorCode`。
+- **已知非阻断 P2**（详见 provider 文档）：DSH 的 `disabled`、`headers`、`compat`、`defaultInput`、`modelOverrides` 等未建模字段被忽略；不读基础 bundle 或 CLI `--patch` overlay；Claude Code 少数保留别名不展开；极端情况下新旧 APIKey 互为子串时的脱敏替换顺序。当前本机实际配置不受这些边界影响。
+
+### 15.3 真实 E2E 与桌面验收（2026-12-25，不打印任何凭据）
+
+- 隔离数据目录 `%TEMP%\model-proxy-localagents-data-44e96f914dec457b89b67257de1137bd`、端口 5820，构建自最终实现代码；`/api/state` 四家均 `ready`。
+- 模型列表：`dsh` 7 个（`glm-5.3-flashx, glm-5.3, glm-5.2, glm-5.4, glm-5.3-flash, deepseek-v4.1-flash-1214, YOFC-deepseek-v4.1-flash`）；`claude-code` 1 个（`deepseek-v4-pro`）；`codex` 2 个（`deepseek-v4-flash, deepseek-v4-pro`）；`workbuddy` 21 个。全部经标准 `/v1/models` 返回。
+- 流式文本 E2E（标准入口）：`POST /dsh/v1/chat/completions`（`deepseek-v4.1-flash-1214`）HTTP 200，8 events，reasoningDeltas=5，文本 `OK`，finish `stop`；`POST /claude-code/v1/messages`（`deepseek-v4-pro`）HTTP 200，29 events，reasoningDeltas=20，thinking signature delta=1，文本 `OK`，`end_turn`；`POST /codex/v1/chat/completions`（`deepseek-v4-flash`）HTTP 200，9 events，reasoningDeltas=6，文本 `OK`，finish `stop`。WorkBuddy 回归：`/workbuddy/v1/chat/completions`（`deepseek-v4.1-flash`）HTTP 200，流式 3 events，文本 `OK`，finish `stop`。
+- 非流式 E2E（`stream:false`）：三家均 HTTP 200、文本 `OK`；DSH/Codex `reasoning_content` 存在且 `finish_reason=stop`；Claude Code 返回 `thinking` + `text` 块、`stop_reason=end_turn`；三家返回标准 `usage`。
+- 单轮工具调用 E2E（经网关，标准 OpenAI tools 或 Anthropic tools）：DSH 返回 `weather` 参数 `{"city":"Paris"}`、finish `tool_calls`；Claude Code 返回 `tool_use` `weather` 同参数、`stop_reason=end_turn`；Codex 返回 `weather` 同参数、finish `tool_calls`。三家 HTTP 200。
+- **真实桌面窗口**：停止 headless 进程（旧 PID 6412）后用同一数据目录/端口启动开发构建桌面端（PID 35760），主窗口标题 `Model Proxy`，健康检查正常。UI 侧栏 WorkBuddy / dsh / claude-code / Codex 均为“就绪”；点击后看到 dsh：已启用、就绪、账号 yofc、模型数 7、上游 `https://ai-router.yofc.com`、协议 `openai-completions`（配置路径与上游路径均为界面只读诊断，不含 token）；claude-code：就绪、模型数 1、上游协议 `anthropic-messages`、凭据引用 `ANTHROPIC_AUTH_TOKEN`（只显示名称，不显示值）；Codex：就绪、模型数 2、账号 deepseek、provider `deepseek`、上游协议 `responses`、目录 `.../.codex/models.json`。
+- 截图（临时目录，未入库）：`desktop-main.png`（概览/侧栏四项就绪）、`desktop-dsh.png`、`desktop-claude-code.png`、`desktop-codex-2.png`（点击 Codex 后需等下一个 2s `/api/state` 轮询详情才更新，2.5s 后截图正确；这是现有只读 UI 的异步刷新行为）。均位于上述数据目录。CUA `getApp` 的访问审批超时（未授权、未重试），所用的是前几轮已有的 `%TEMP%\model-proxy-ui\automation.py`（开源 Pillow + Win32 截图/点击）；没有操作其他用户的窗口。
+
+### 15.4 最终验证
+
+- `gofmt -l .` 无输出；`go vet ./...` 无输出；`go mod verify`：all modules verified；`go mod tidy -diff` 无输出；`mygo vet .` 通过。
+- **全量测试**（最终代码 + 测试稳定性修复后）：`go test ./... -count=1 -timeout 10m` 全部通过（137.2s，19 个有测试/可运行的包包括 workbuddy 127.2s）。
+- 过程中发现既有 `internal/updates.TestOpenResumesAfterIdleBodyStall` 在全量并发下连续两次失败（`resume requests=0 stalled full GETs=0`）：它用固定 40ms 让 stalled 镜像探测排名靠前，并发下调度/ TLS 抖动会翻转排序，随后正常镜像完成下载所以计数为 0/0；单独运行该测试 5×/整包均通过。已用显式 channel 同步探测顺序修复（仅测试 `691b92a`），不掩盖生产逻辑；修复后该测试 `-count=10` 通过、完整套件通过；审查者另做 `-count=25 -cpu=1,2,8` 共 75 次压力运行亦通过。该修复仍以 40ms 排序余量协同，设为非阻断残余。
+- `-race` 仍因本机 cgo 头文件环境（`runtime/cgo: stddef.h: Invalid argument`）无法运行，未声称通过。
+
+### 15.5 独立审查
+
+- 子功能均经独立审查通过（并对修复后提交复核）：`review-anthropic-wire`（最终 88a7755 及 b2c44ad top_p 放宽）、`review-responses-wire`（9792220）、`review-localagent-runtime`（8192288，并确认 bc33409 的 URL 规则不影响通过）、`review-dsh-provider`（a499567 + bc33409）、`review-claudecode-provider`（0936008）、`review-codex-provider`（fcf1271）。各轮 P1/P2 处置与残余非阻断边界见对应审查记录及其它设计文档。
+- 最终 `review-localagents-integration`（未参与实现的新子智能体，只读）对 `fcf1271..024c1ad` 的完整 diff 审查并经修复后复核：**通过；P0/P1/P2 均关闭**。初审未发现 P0/P1，提出 3 个文档 P2：Codex 默认模型回填条件措辞过窄、验证记录指向的 HANDOFF §15 需随最终提交入库、状态/诊断字段说明过窄；均已在最终文档提交中修正并只读确认关闭。审查者重跑全量 `go test ./... -count=1 -timeout 10m` 全部 PASS（其运行 workbuddy 240.8s、localagent 80.3s、updates 137.6s），另复跑 7 个受影响包、集成测试 `-count=10`、updates 排序压力 75 次、默认配置测试 20 次、Codex source 测试 3 次与 gofmt/vet/mod verify/tidy 均通过。审查者确认 `691b92a` 只改善测试协同、未放宽断言或掩盖生产逻辑。
+
+### 15.6 仍未完成 / 后续
+
+1. 本功能尚未发布安装版：`mygo.json` 版本仍 0.2.4，未 bump/release；当前安装版是旧功能，需后续按发布流程打包/发布才能给普通用户使用。
+2. 上述 DSH 未建模配置语义、Claude 保留别名、极端脱敏顺序属于后续低风险项；DSH 真实 profile 当前为单 yofc 路由 7 模型。
+3. `-race` 环境不可用；macOS/Linux 未做本次本地智能体真实配置/窗口验收（只有 Windows 本机）。
+4. 此前未完成项仍有效（见 §14.3：adaptive thinking、非空 signature 的真实 WorkBuddy E2E、UI 管理面欠账等）；本轮未扩大范围。

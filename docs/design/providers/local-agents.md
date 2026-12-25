@@ -24,7 +24,7 @@ OpenAI SDK 的 `base_url` 填到 `/v1`，例如 `http://127.0.0.1:5678/dsh/v1`�
 
 路径优先级统一为：provider 配置块里的覆盖字段（`home` / `profile` / `configDir`）→ 对应环境变量 → 平台默认用户目录。读取本地文件是只读操作；`Warm`、`Refresh` 与 `Models` 不会探测上游，也不发起生成请求。
 
-凭据只在进程内存的快照里使用，不写回 Model Proxy 的 `config.json`，也不会出现在 `/api/state`、诊断、错误摘要或用量记录中。状态、诊断只展示配置路径、上游 `scheme://host`、协议和模型数量；错误文本会脱敏和限长。
+凭据只在进程内存的快照里使用，不写回 Model Proxy 的 `config.json`，也不会出现在 `/api/state`、诊断、错误摘要或用量记录中。状态、诊断展示配置路径、模型目录路径、上游 `scheme://host`、协议、模型数量、路由名与凭据引用名（只显示引用名称，不显示值）；错误文本会脱敏和限长。
 
 ### `dsh`（DeepSeek Harness）
 
@@ -77,7 +77,7 @@ OpenAI SDK 的 `base_url` 填到 `/v1`，例如 `http://127.0.0.1:5678/dsh/v1`�
 
 - **配置位置**：`CODEX_HOME`（默认 `~/.codex`）下的 `config.toml`；provider 配置可覆盖 `home`。读取顶层 `model_provider` 指向的 `[model_providers.<name>]`，只支持 `wire_api = "responses"`，其它值 `degraded`。不读取 `auth.json` 或 ChatGPT OAuth 登录态。
 - **凭据**：优先 `experimental_bearer_token`，其次 `env_key` 指名环境变量的值；都没有则 `needs_login`。两个来源都只作为 Bearer token 发给当前 provider 的 `base_url`，不改用其它登录态。
-- **模型目录**：`model_catalog_json` 可填绝对路径、相对 `CODEX_HOME` 的路径或 `~/...`；缺省读 `<CODEX_HOME>/models.json`。只暴露 `visibility == "list"` 且未被 `supported_in_api: false` 排除的条目，`slug` 是模型 ID；元数据取 `display_name`、`context_window`、`max_output_tokens`、`input_modalities` 含 `image`、`supported_reasoning_levels[].effort`。目录里被显式排除的默认模型不会回加。目录缺失（不是目录存在但没有该模型）才回退为 `model` 指定的单个模型；回退只声明 `Tools=true`，不伪造上下文、推理或 effort 档位。
+- **模型目录**：`model_catalog_json` 可填绝对路径、相对 `CODEX_HOME` 的路径或 `~/...`；缺省读 `<CODEX_HOME>/models.json`。只暴露 `visibility == "list"` 且未被 `supported_in_api: false` 排除的条目，`slug` 是模型 ID；元数据取 `display_name`、`context_window`、`max_output_tokens`、`input_modalities` 含 `image`、`supported_reasoning_levels[].effort`。目录里被显式排除的默认模型不会回加；若目录缺失，或目录没有列出该默认模型且未显式排除它，会把 `config.toml` 的 `model` 作为回退模型加入。回退只声明 `Tools=true`，不伪造上下文、推理或 effort 档位。
 - **协议与路径**：上游复用 `internal/wire/responses` 的 OpenAI Responses 流式协议；在 base URL 后直接追加 `/responses`，不自动插入 `/v1`。
 
 示例（仅结构）：
