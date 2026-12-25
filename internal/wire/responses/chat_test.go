@@ -163,10 +163,6 @@ func sseReader(blocks ...string) *bufio.Reader {
 	return bufio.NewReader(strings.NewReader(strings.Join(blocks, "\n\n") + "\n\n"))
 }
 
-func event(t, data string) string {
-	return "data: " + data
-}
-
 func collect(t *testing.T, r *bufio.Reader) ([]core.StreamEvent, error) {
 	t.Helper()
 	var events []core.StreamEvent
@@ -315,5 +311,156 @@ func TestDecodeSSEIncompleteFailedAndEmitError(t *testing.T) {
 	})
 	if !errors.Is(err, sentinel) || calls != 1 {
 		t.Fatalf("emit error = %v calls=%d", err, calls)
+	}
+}
+
+func TestEncodeChatRequestPreservesNonLeadingSystemInOrder(t *testing.T) {
+	req := core.ChatRequest{
+		Model: "m",
+		Messages: []core.Message{
+			{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: "u0"}}},
+			{Role: core.RoleSystem, Parts: []core.Part{
+				{Type: core.PartText, Text: "mid"},
+				{Type: core.PartImage, Image: &core.Image{URL: "https://img.example/x.png"}},
+			}},
+			{Role: core.RoleDeveloper, Parts: []core.Part{{Type: core.PartText, Text: "dev"}}},
+			{Role: core.RoleAssistant, Parts: []core.Part{{Type: core.PartText, Text: "answer"}}},
+		},
+	}
+	b, err := EncodeChatRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decodeMap(t, b)
+	if _, ok := got["instructions"]; ok {
+		t.Fatalf("non-leading system moved into instructions: %#v", got["instructions"])
+	}
+	input := got["input"].([]any)
+	if len(input) != 4 {
+		t.Fatalf("input = %#v", input)
+	}
+	wantRoles := []string{"user", "system", "developer", "assistant"}
+	for i, want := range wantRoles {
+		if input[i].(map[string]any)["role"] != want {
+			t.Fatalf("input[%d] role = %v, want %s", i, input[i].(map[string]any)["role"], want)
+		}
+	}
+	content := input[1].(map[string]any)["content"].([]any)
+	if len(content) != 2 || content[1].(map[string]any)["type"] != "input_image" {
+		t.Fatalf("mid-conversation system content = %#v", content)
+	}
+	if input[3].(map[string]any)["content"].([]any)[0].(map[string]any)["type"] != "output_text" {
+		t.Fatalf("assistant content = %#v", input[3])
+	}
+}
+
+func TestDecodeSSECallIDFromAuthoritativeDoneEvent(t *testing.T) {
+	events, err := collect(t, sseReader(
+		`data: {"type":"response.created","response":{"id":"r","model":"m"}}`,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_item","type":"function_call","name":"clock"}}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_item","output_index":0,"delta":"{}"}`,
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_item","type":"function_call","call_id":"call_real","name":"clock","arguments":"{}"}}`,
+		`data: {"type":"response.completed","response":{"id":"r","status":"completed"}}`,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 4 || events[1].Kind != core.EventToolCallStart ||
+		events[1].ToolCallID != "call_real" || events[1].ToolName != "clock" {
+		t.Fatalf("events = %#v", events)
+	}
+	if events[2].Kind != core.EventToolCallDelta || events[2].ArgsDelta != "{}" ||
+		events[3].FinishReason != core.FinishToolCalls {
+		t.Fatalf("tail events = %#v", events[2:])
+	}
+}
+
+func TestDecodeSSEMissingFunctionCallMetadataFails(t *testing.T) {
+	_, err := collect(t, sseReader(
+		`data: {"type":"response.created","response":{"id":"r","model":"m"}}`,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_item","type":"function_call"}}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_item","output_index":0,"delta":"{}"}`,
+		`data: {"type":"response.completed","response":{"id":"r","status":"completed"}}`,
+	))
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != core.CodeUpstreamUnavailable ||
+		!strings.Contains(ce.Message, "call_id") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestDecodeSSERequiresTerminalEvent(t *testing.T) {
+	var events []core.StreamEvent
+	err := DecodeSSE(sseReader(
+		`data: {"type":"response.created","response":{"id":"r","model":"m"}}`,
+		`data: {"type":"response.output_text.delta","delta":"partial"}`,
+	), func(e core.StreamEvent) error {
+		events = append(events, e)
+		return nil
+	})
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != core.CodeUpstreamUnavailable {
+		t.Fatalf("error = %v", err)
+	}
+	for _, e := range events {
+		if e.Kind == core.EventFinish {
+			t.Fatalf("truncated responses stream emitted finish: %#v", events)
+		}
+	}
+}
+
+func TestDecodeSSEMultilineDataReadErrorAndLaterEmitFailure(t *testing.T) {
+	events, err := collect(t, bufio.NewReader(strings.NewReader(
+		`data: {"type":"response.completed",`+"\n"+
+			`data: "response":{"id":"r","status":"completed"}}`+"\n\n")))
+	if err != nil || len(events) != 2 || events[0].Kind != core.EventStart || events[1].Kind != core.EventFinish {
+		t.Fatalf("multiline events = %#v, err=%v", events, err)
+	}
+
+	reader := &responsesFailAfterReader{data: []byte(`data: {"type":"response.created","response":{"id":"r","model":"m"}}` + "\n\n")}
+	_, err = collect(t, bufio.NewReader(reader))
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("read error = %v", err)
+	}
+
+	sentinel := errors.New("sink failed later")
+	calls := 0
+	err = DecodeSSE(sseReader(
+		`data: {"type":"response.created","response":{"id":"r","model":"m"}}`,
+		`data: {"type":"response.output_text.delta","delta":"hi"}`,
+		`data: {"type":"response.completed","response":{"id":"r","status":"completed"}}`,
+	), func(core.StreamEvent) error {
+		calls++
+		if calls == 2 {
+			return sentinel
+		}
+		return nil
+	})
+	if !errors.Is(err, sentinel) || calls != 2 {
+		t.Fatalf("later emit error = %v calls=%d", err, calls)
+	}
+}
+
+type responsesFailAfterReader struct {
+	data []byte
+}
+
+func (r *responsesFailAfterReader) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	return 0, errors.New("boom")
+}
+
+func TestDecodeSSEIncompleteContentFilter(t *testing.T) {
+	events, err := collect(t, sseReader(
+		`data: {"type":"response.created","response":{"id":"r","model":"m"}}`,
+		`data: {"type":"response.incomplete","response":{"id":"r","status":"incomplete","incomplete_details":{"reason":"content_filter"}}}`,
+	))
+	if err != nil || len(events) != 2 || events[1].Kind != core.EventFinish ||
+		events[1].FinishReason != core.FinishContent {
+		t.Fatalf("events = %#v, err=%v", events, err)
 	}
 }

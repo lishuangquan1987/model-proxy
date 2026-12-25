@@ -11,7 +11,6 @@ import (
 	"io"
 	"strings"
 
-	"github.com/google/uuid"
 	"github.com/lishuangquan/model-proxy/internal/core"
 )
 
@@ -59,16 +58,17 @@ func EncodeChatRequest(req core.ChatRequest) ([]byte, error) {
 	}
 
 	var instructions []string
+	leading := true
 	for i, m := range req.Messages {
-		if m.Role == core.RoleSystem || m.Role == core.RoleDeveloper {
+		if leading && (m.Role == core.RoleSystem || m.Role == core.RoleDeveloper) && textOnly(m) {
 			for _, p := range m.Parts {
-				if p.Type != core.PartText {
-					return nil, fmt.Errorf("messages[%d]: %w", i, invalidRequest("system messages only support text parts"))
+				if p.Text != "" {
+					instructions = append(instructions, p.Text)
 				}
-				instructions = append(instructions, p.Text)
 			}
 			continue
 		}
+		leading = false
 		items, err := encodeMessage(m)
 		if err != nil {
 			return nil, fmt.Errorf("messages[%d]: %w", i, err)
@@ -106,6 +106,10 @@ func encodeMessage(m core.Message) ([]any, error) {
 	case core.RoleAssistant:
 		role = "assistant"
 	case core.RoleUser, core.RoleTool:
+	case core.RoleSystem:
+		role = "system"
+	case core.RoleDeveloper:
+		role = "developer"
 	default:
 		return nil, invalidRequest("unsupported message role " + string(m.Role))
 	}
@@ -175,6 +179,15 @@ func encodeMessage(m core.Message) ([]any, error) {
 	}
 	flush()
 	return items, nil
+}
+
+func textOnly(m core.Message) bool {
+	for _, p := range m.Parts {
+		if p.Type != core.PartText {
+			return false
+		}
+	}
+	return true
 }
 
 func compactToolArguments(raw json.RawMessage) (json.RawMessage, error) {
@@ -254,13 +267,14 @@ type sseEvent struct {
 }
 
 type responseTool struct {
-	itemID    string
-	callID    string
-	name      string
-	index     int
-	started   bool
-	args      []string
-	delivered bool
+	itemID      string
+	callID      string
+	callIDFinal bool
+	name        string
+	index       int
+	started     bool
+	args        []string
+	delivered   bool
 }
 
 // DecodeSSE 读取 OpenAI Responses SSE，并把增量解码为统一的流式事件。
@@ -289,11 +303,8 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 		if t := toolsByIndex[outputIndex]; t != nil {
 			return t
 		}
-		t := &responseTool{index: toolCount, itemID: itemID, callID: itemID}
+		t := &responseTool{index: toolCount, itemID: itemID}
 		toolCount++
-		if t.callID == "" {
-			t.callID = "call_" + uuid.NewString()
-		}
 		toolsByIndex[outputIndex] = t
 		if itemID != "" {
 			toolsByItem[itemID] = t
@@ -304,7 +315,7 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 		if t.started {
 			return nil
 		}
-		if t.name == "" {
+		if t.name == "" || !t.callIDFinal {
 			return nil
 		}
 		t.started = true
@@ -331,6 +342,14 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 		if finished {
 			return nil
 		}
+		for _, t := range toolsByIndex {
+			if !t.started {
+				return &core.Error{
+					Code:    core.CodeUpstreamUnavailable,
+					Message: "responses SSE: function_call is missing call_id or name",
+				}
+			}
+		}
 		if err := ensureStart(); err != nil {
 			return err
 		}
@@ -356,6 +375,7 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 			t := findTool(ev.Item.ID, ev.OutputIndex)
 			if ev.Item.CallID != "" {
 				t.callID = ev.Item.CallID
+				t.callIDFinal = true
 			}
 			if ev.Item.Name != "" {
 				t.name = ev.Item.Name
@@ -417,11 +437,18 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 				return nil
 			}
 			t := findTool(ev.Item.ID, ev.OutputIndex)
-			if t.callID == "" && ev.Item.CallID != "" {
+			if !t.callIDFinal && ev.Item.CallID != "" {
 				t.callID = ev.Item.CallID
+				t.callIDFinal = true
 			}
 			if t.name == "" {
 				t.name = ev.Item.Name
+			}
+			if !t.started {
+				if len(t.args) == 0 && ev.Item.Arguments != "" {
+					t.args = append(t.args, ev.Item.Arguments)
+				}
+				return startTool(t)
 			}
 			if err := startTool(t); err != nil {
 				return err
@@ -480,6 +507,9 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 					return err
 				}
 				pending = nil
+				if finished {
+					return nil
+				}
 			}
 		} else if strings.HasPrefix(trimmed, "data:") {
 			pending = append(pending, strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")))
@@ -499,7 +529,7 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 	if finished {
 		return nil
 	}
-	return finish(core.FinishStop)
+	return &core.Error{Code: core.CodeUpstreamUnavailable, Message: "responses SSE: stream ended before a terminal response event"}
 }
 
 func responseStreamError(code, message string) error {
