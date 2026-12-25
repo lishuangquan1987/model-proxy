@@ -24,7 +24,7 @@ import (
 
 // Version 是服务版本，/healthz 与 CLI --version 共用；发布构建用
 // `MYGO_LDFLAGS=-X github.com/lishuangquan/model-proxy/internal/server.Version=<version>` 覆盖。
-var Version = "0.2.1"
+var Version = "0.2.2"
 
 const (
 	maskedAPIKey = "****"
