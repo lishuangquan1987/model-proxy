@@ -1,0 +1,319 @@
+package responses
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/lishuangquan/model-proxy/internal/core"
+)
+
+func decodeMap(t *testing.T, b []byte) map[string]any {
+	t.Helper()
+	var got map[string]any
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestEncodeChatRequestMessagesAndOptions(t *testing.T) {
+	maxTokens, maxCompletion := 100, 900
+	temp, topP := 0.2, 0.8
+	req := core.ChatRequest{
+		Model:               "deepseek-v4-flash",
+		MaxTokens:           &maxTokens,
+		MaxCompletionTokens: &maxCompletion,
+		Temperature:         &temp,
+		TopP:                &topP,
+		Reasoning:           &core.Reasoning{Effort: "high"},
+		Messages: []core.Message{
+			{Role: core.RoleSystem, Parts: []core.Part{{Type: core.PartText, Text: "sys one"}}},
+			{Role: core.RoleDeveloper, Parts: []core.Part{{Type: core.PartText, Text: "sys two"}}},
+			{Role: core.RoleUser, Parts: []core.Part{
+				{Type: core.PartText, Text: "hello"},
+				{Type: core.PartImage, Image: &core.Image{URL: "data:image/png;base64,AAAA", Detail: "high"}},
+			}},
+			{Role: core.RoleAssistant, Parts: []core.Part{
+				{Type: core.PartThinking, Text: "hidden", Thinking: &core.Thinking{Signature: "unused"}},
+				{Type: core.PartText, Text: "calling"},
+				{Type: core.PartToolCall, ToolCall: &core.ToolCall{
+					ID: "call_1", Name: "weather", Arguments: json.RawMessage(`{"city":"Paris"}`),
+				}},
+			}},
+			{Role: core.RoleUser, Parts: []core.Part{
+				{Type: core.PartToolResult, ToolResult: &core.ToolResult{CallID: "call_1", Content: "sunny", IsError: true}},
+			}},
+			{Role: core.RoleAssistant, Parts: []core.Part{{Type: core.PartText, Text: "done"}}},
+		},
+		Tools: []core.Tool{{
+			Name: "weather", Description: "Get weather", Schema: json.RawMessage(`{"type":"object"}`),
+		}},
+		ToolChoice: &core.ToolChoice{Mode: core.ToolChoiceRequired},
+	}
+	b, err := EncodeChatRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decodeMap(t, b)
+	if got["model"] != "deepseek-v4-flash" || got["stream"] != true || got["store"] != false {
+		t.Fatalf("model/stream/store = %v/%v/%v", got["model"], got["stream"], got["store"])
+	}
+	if got["instructions"] != "sys one\n\nsys two" {
+		t.Fatalf("instructions = %q", got["instructions"])
+	}
+	if got["max_output_tokens"] != float64(900) || got["temperature"] != 0.2 || got["top_p"] != 0.8 {
+		t.Fatalf("limits = %v/%v/%v", got["max_output_tokens"], got["temperature"], got["top_p"])
+	}
+	if got["reasoning"].(map[string]any)["effort"] != "high" || got["tool_choice"] != "required" {
+		t.Fatalf("reasoning/tool_choice = %#v/%v", got["reasoning"], got["tool_choice"])
+	}
+	input := got["input"].([]any)
+	if len(input) != 5 {
+		t.Fatalf("input len = %d, want 5: %#v", len(input), input)
+	}
+	user := input[0].(map[string]any)
+	content := user["content"].([]any)
+	if user["role"] != "user" || len(content) != 2 ||
+		content[0].(map[string]any)["type"] != "input_text" ||
+		content[1].(map[string]any)["type"] != "input_image" ||
+		content[1].(map[string]any)["detail"] != "high" {
+		t.Fatalf("user input = %#v", user)
+	}
+	assistant := input[1].(map[string]any)
+	if assistant["role"] != "assistant" ||
+		assistant["content"].([]any)[0].(map[string]any)["type"] != "output_text" {
+		t.Fatalf("assistant message = %#v", assistant)
+	}
+	fn := input[2].(map[string]any)
+	if fn["type"] != "function_call" || fn["call_id"] != "call_1" || fn["name"] != "weather" ||
+		fn["arguments"] != `{"city":"Paris"}` {
+		t.Fatalf("function_call = %#v", fn)
+	}
+	out := input[3].(map[string]any)
+	if out["type"] != "function_call_output" || out["call_id"] != "call_1" || out["output"] != "sunny" {
+		t.Fatalf("function_call_output = %#v", out)
+	}
+	if input[4].(map[string]any)["role"] != "assistant" ||
+		input[4].(map[string]any)["content"].([]any)[0].(map[string]any)["text"] != "done" {
+		t.Fatalf("last assistant message = %#v", input[4])
+	}
+	tool := got["tools"].([]any)[0].(map[string]any)
+	if tool["type"] != "function" || tool["name"] != "weather" || tool["parameters"] == nil {
+		t.Fatalf("tool = %#v", tool)
+	}
+	if strings.Contains(string(b), "hidden") {
+		t.Fatal("encoding leaked assistant thinking into responses input")
+	}
+}
+
+func TestEncodeChatRequestToolChoiceAndValidation(t *testing.T) {
+	req := core.ChatRequest{
+		Model:      "m",
+		Tools:      []core.Tool{{Name: "weather", Schema: json.RawMessage(`{"type":"object"}`)}},
+		ToolChoice: &core.ToolChoice{Mode: core.ToolChoiceTool, Name: "weather"},
+	}
+	b, err := EncodeChatRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := decodeMap(t, b)
+	choice := got["tool_choice"].(map[string]any)
+	if choice["type"] != "function" || choice["name"] != "weather" {
+		t.Fatalf("tool_choice = %#v", choice)
+	}
+	req.ToolChoice = &core.ToolChoice{Mode: core.ToolChoiceNone}
+	b, err = EncodeChatRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = decodeMap(t, b)
+	if _, ok := got["tools"]; ok {
+		t.Fatalf("tool_choice none must omit tools: %#v", got["tools"])
+	}
+	req.Tools = nil
+	req.ToolChoice = &core.ToolChoice{Mode: core.ToolChoiceRequired}
+	if _, err := EncodeChatRequest(req); err == nil {
+		t.Fatal("required tool choice without tools succeeded")
+	}
+	req.Tools = []core.Tool{{Name: "weather", Schema: json.RawMessage(`[]`)}}
+	req.ToolChoice = nil
+	if _, err := EncodeChatRequest(req); err == nil {
+		t.Fatal("invalid tool JSON schema succeeded")
+	}
+}
+
+func TestEncodeChatRequestRejectsBadToolArguments(t *testing.T) {
+	req := core.ChatRequest{
+		Model: "m",
+		Messages: []core.Message{{Role: core.RoleAssistant, Parts: []core.Part{{
+			Type: core.PartToolCall, ToolCall: &core.ToolCall{ID: "x", Name: "t", Arguments: json.RawMessage(`[]`)},
+		}}}},
+	}
+	_, err := EncodeChatRequest(req)
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != core.CodeInvalidRequest {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func sseReader(blocks ...string) *bufio.Reader {
+	return bufio.NewReader(strings.NewReader(strings.Join(blocks, "\n\n") + "\n\n"))
+}
+
+func event(t, data string) string {
+	return "data: " + data
+}
+
+func collect(t *testing.T, r *bufio.Reader) ([]core.StreamEvent, error) {
+	t.Helper()
+	var events []core.StreamEvent
+	err := DecodeSSE(r, func(e core.StreamEvent) error {
+		events = append(events, e)
+		return nil
+	})
+	return events, err
+}
+
+func TestDecodeSSEReasoningTextAndCompleted(t *testing.T) {
+	events, err := collect(t, sseReader(
+		`data: {"type":"response.created","response":{"id":"resp_1","model":"deepseek-flash","status":"in_progress"}}`,
+		`data: {"type":"response.in_progress","response":{"id":"resp_1","model":"deepseek-flash"}}`,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning"}}`,
+		`data: {"type":"response.reasoning_text.delta","item_id":"rs_1","output_index":0,"delta":"thin"}`,
+		`data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"delta":"king"}`,
+		`data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"delta":"OK"}`,
+		`data: {"type":"response.completed","response":{"id":"resp_1","model":"deepseek-flash","status":"completed","output":[{"type":"reasoning"},{"type":"message"}]}}`,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 5 {
+		t.Fatalf("events = %#v", events)
+	}
+	if events[0].Kind != core.EventStart || events[0].MessageID != "resp_1" || events[0].Model != "deepseek-flash" {
+		t.Fatalf("start = %#v", events[0])
+	}
+	if events[1].Kind != core.EventReasoningDelta || events[1].Text != "thin" ||
+		events[2].Kind != core.EventReasoningDelta || events[2].Text != "king" ||
+		events[3].Kind != core.EventTextDelta || events[3].Text != "OK" {
+		t.Fatalf("content events = %#v", events[1:4])
+	}
+	if events[4].Kind != core.EventFinish || events[4].FinishReason != core.FinishStop {
+		t.Fatalf("finish = %#v", events[4])
+	}
+}
+
+func TestDecodeSSEFunctionCallAndArgumentsDone(t *testing.T) {
+	events, err := collect(t, sseReader(
+		`data: {"type":"response.created","response":{"id":"resp_1","model":"deepseek-flash"}}`,
+		`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"weather","arguments":""}}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"{\"city\":"}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":1,"delta":"\"Paris\"}"}`,
+		`data: {"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":1,"arguments":"{\"city\":\"Paris\"}"}`,
+		`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"weather","arguments":"{\"city\":\"Paris\"}"}}`,
+		`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"reasoning"},{"type":"function_call"}]}}`,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 5 {
+		t.Fatalf("events = %#v", events)
+	}
+	if events[0].Kind != core.EventStart || events[1].Kind != core.EventToolCallStart ||
+		events[1].ToolCallID != "call_1" || events[1].ToolName != "weather" ||
+		events[1].Index == nil || *events[1].Index != 0 {
+		t.Fatalf("start events = %#v", events[:2])
+	}
+	if events[2].Kind != core.EventToolCallDelta || events[2].ArgsDelta != `{"city":` ||
+		events[3].Kind != core.EventToolCallDelta || events[3].ArgsDelta != `"Paris"}` {
+		t.Fatalf("argument events = %#v", events[2:4])
+	}
+	if events[4].Kind != core.EventFinish || events[4].FinishReason != core.FinishToolCalls {
+		t.Fatalf("finish = %#v", events[4])
+	}
+}
+
+func TestDecodeSSEFunctionCallWithoutDeltasUsesDoneArguments(t *testing.T) {
+	events, err := collect(t, sseReader(
+		`data: {"type":"response.created","response":{"id":"resp_1","model":"m"}}`,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"clock"}}`,
+		`data: {"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"arguments":"{\"tz\":\"UTC\"}"}`,
+		`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed"}}`,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 4 || events[1].Kind != core.EventToolCallStart ||
+		events[2].Kind != core.EventToolCallDelta || events[2].ArgsDelta != `{"tz":"UTC"}` ||
+		events[3].FinishReason != core.FinishToolCalls {
+		t.Fatalf("events = %#v", events)
+	}
+}
+
+func TestDecodeSSEParallelToolsUseSequentialIndexes(t *testing.T) {
+	events, err := collect(t, sseReader(
+		`data: {"type":"response.created","response":{"id":"resp_1","model":"m"}}`,
+		`data: {"type":"response.output_item.added","output_index":2,"item":{"id":"fc_a","type":"function_call","call_id":"call_a","name":"alpha"}}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_a","output_index":2,"delta":"{}"}`,
+		`data: {"type":"response.output_item.added","output_index":5,"item":{"id":"fc_b","type":"function_call","call_id":"call_b","name":"beta"}}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_b","output_index":5,"delta":"{}"}`,
+		`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed"}}`,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var starts []core.StreamEvent
+	for _, e := range events {
+		if e.Kind == core.EventToolCallStart {
+			starts = append(starts, e)
+		}
+	}
+	if len(starts) != 2 || *starts[0].Index != 0 || starts[0].ToolCallID != "call_a" ||
+		*starts[1].Index != 1 || starts[1].ToolCallID != "call_b" {
+		t.Fatalf("tool starts = %#v", starts)
+	}
+	last := events[len(events)-1]
+	if last.Kind != core.EventFinish || last.FinishReason != core.FinishToolCalls {
+		t.Fatalf("last = %#v", last)
+	}
+}
+
+func TestDecodeSSEIncompleteFailedAndEmitError(t *testing.T) {
+	events, err := collect(t, sseReader(
+		`data: {"type":"response.created","response":{"id":"r","model":"m"}}`,
+		`data: {"type":"response.output_text.delta","delta":"partial"}`,
+		`data: {"type":"response.incomplete","response":{"id":"r","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if events[len(events)-1].FinishReason != core.FinishLength {
+		t.Fatalf("incomplete finish = %#v", events[len(events)-1])
+	}
+
+	_, err = collect(t, sseReader(`data: {"type":"response.failed","response":{"id":"r","error":{"code":"rate_limit_exceeded","message":"slow down"}}}`))
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != core.CodeRateLimited {
+		t.Fatalf("failed error = %v", err)
+	}
+	_, err = collect(t, sseReader(`data: {"type":"error","code":"invalid_request_error","message":"bad"}`))
+	if !errors.As(err, &ce) || ce.Code != core.CodeInvalidRequest {
+		t.Fatalf("error event = %v", err)
+	}
+
+	sentinel := errors.New("sink stopped")
+	calls := 0
+	err = DecodeSSE(sseReader(
+		`data: {"type":"response.created","response":{"id":"r","model":"m"}}`,
+		`data: {"type":"response.output_text.delta","delta":"hello"}`,
+	), func(core.StreamEvent) error {
+		calls++
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) || calls != 1 {
+		t.Fatalf("emit error = %v calls=%d", err, calls)
+	}
+}
