@@ -143,7 +143,7 @@ internal/providers/workbuddy/
 ### 对齐 core 接口
 
 - `Meta()`：id `workbuddy`；v1 名称固定 `WorkBuddy`。
-- `Status(ctx)`：只读进程内缓存态，100ms 预算，不读盘、不发网络。给出 `State`（`ready` / `needs_login` / `degraded` / `unavailable`）、脱敏账号标签、凭据文件路径与格式（明文/加密）、Electron 路径等 `Details`；绝不包含 token。
+- `Status(ctx)`：只读进程内缓存态，100ms 预算，不读盘、不发网络。服务启动时后台调用可选的 `Warm(ctx)` 读取凭据并预热缓存（不拉模型目录、不发上游请求）；失败先等 5s、之后逐次退避至最长 30s 重试，成功后每 30s 重读本地凭据以反映登录/换号或凭据内容更新，运行时关闭会取消并等待在途预热及 Electron 查询。因此仅轮询 `/api/state` 也能从 `needs_login` 变为 `ready`，不必先请求 `/models`。`Status` 给出 `State`（`ready` / `needs_login` / `degraded` / `unavailable`）、脱敏账号标签、凭据文件路径与格式（明文/加密）、Electron 路径等 `Details`；绝不包含 token。
 - `Models(ctx)`：优先内存/磁盘缓存（未过期）；过期则尝试上游拉取，失败回退最近缓存，再失败回退内置快照，并如实标注 `Source`（`live` / `cache` / `fallback`）。
 - `Chat(ctx, req, emit)`：
   1. `service` 已完成别名、白名单与能力校验，`req.Model` 为上游模型 id；

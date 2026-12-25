@@ -30,12 +30,21 @@ type Provider struct {
 	authFile    string
 	electronBin string
 	lastErr     string
+	lastErrKind lastErrKind
 	logger      *slog.Logger
 
 	mu            sync.RWMutex
 	refreshMu     sync.Mutex
 	refreshFlight *providerRefreshFlight
 }
+
+type lastErrKind uint8
+
+const (
+	lastErrNone lastErrKind = iota
+	lastErrAuth
+	lastErrOther
+)
 
 type providerRefreshFlight struct {
 	done chan struct{}
@@ -181,12 +190,35 @@ func (p *Provider) setLastErr(message string) {
 	cleaned := truncateSummaryBytes(strings.TrimSpace(sanitizeSummary(message)), maxErrorSummaryByteCount)
 	p.mu.Lock()
 	p.lastErr = cleaned
+	p.lastErrKind = lastErrOther
 	p.mu.Unlock()
 }
 
 func (p *Provider) clearLastErr() {
 	p.mu.Lock()
 	p.lastErr = ""
+	p.lastErrKind = lastErrNone
+	p.mu.Unlock()
+}
+
+// setAuthErr 只替换空状态或已经过期的凭据错误，避免后台预热覆盖随后发生的模型/聊天错误。
+func (p *Provider) setAuthErr(message string) {
+	cleaned := truncateSummaryBytes(strings.TrimSpace(sanitizeSummary(message)), maxErrorSummaryByteCount)
+	p.mu.Lock()
+	if p.lastErrKind == lastErrNone || p.lastErrKind == lastErrAuth {
+		p.lastErr = cleaned
+		p.lastErrKind = lastErrAuth
+	}
+	p.mu.Unlock()
+}
+
+// clearAuthErr 仅在最近错误来自凭据读取时清除；其它操作的错误由该操作自己的成功结果清除。
+func (p *Provider) clearAuthErr() {
+	p.mu.Lock()
+	if p.lastErrKind == lastErrAuth {
+		p.lastErr = ""
+		p.lastErrKind = lastErrNone
+	}
 	p.mu.Unlock()
 }
 
@@ -259,6 +291,24 @@ func formatOf(enc bool) string {
 	return "plaintext"
 }
 
+// Warm 在后台读取并缓存 WorkBuddy 凭据，让只读的 Status 不必等到第一次模型请求才初始化。
+func (p *Provider) Warm(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if p.auth == nil {
+		err := errors.New("WorkBuddy credential store is not initialized")
+		p.setAuthErr(err.Error())
+		return err
+	}
+	if _, err := p.auth.Load(ctx); err != nil {
+		p.setAuthErr(err.Error())
+		return err
+	}
+	p.clearAuthErr()
+	return nil
+}
+
 // Models 返回当前可用模型目录；凭据加载失败仍返回缓存或内置快照，并把错误记录到内存状态。
 func (p *Provider) Models(ctx context.Context) (core.Catalog, error) {
 	if ctx == nil {
@@ -266,11 +316,11 @@ func (p *Provider) Models(ctx context.Context) (core.Catalog, error) {
 	}
 	var a *Auth
 	if p.auth == nil {
-		p.setLastErr("WorkBuddy credential store is not initialized")
+		p.setAuthErr("WorkBuddy credential store is not initialized")
 	} else {
 		loaded, err := p.auth.Load(ctx)
 		if err != nil {
-			p.setLastErr(err.Error())
+			p.setAuthErr(err.Error())
 			a = nil
 		} else {
 			a = loaded
@@ -424,8 +474,13 @@ func (p *Provider) SetConfig(ctx context.Context, raw json.RawMessage) error {
 	return nil
 }
 
-// Close 是幂等的无操作实现；Provider 不持有需要关闭的后台资源。
-func (p *Provider) Close() error { return nil }
+// Close 幂等取消并等待 Provider 的在途 Electron 密钥查询，供运行时关闭和测试清理使用。
+func (p *Provider) Close() error {
+	if p.locator != nil {
+		p.locator.Close()
+	}
+	return nil
+}
 
 var _ core.Provider = (*Provider)(nil)
 var _ core.Refresher = (*Provider)(nil)

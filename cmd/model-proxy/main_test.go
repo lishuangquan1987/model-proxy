@@ -2,13 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/lishuangquan/model-proxy/internal/core"
 	"github.com/lishuangquan/model-proxy/internal/server"
 )
 
@@ -107,5 +111,153 @@ func TestRunStopsWhenSingleInstanceLockNotAcquired(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("data dir must not be created when lock is denied (stat err = %v)", err)
+	}
+}
+
+// 启动时只轮询后台状态，不能因为尚未调用 /models 就一直显示 needs_login。
+func TestSetupRuntimeWarmsWorkBuddyCredentialStatus(t *testing.T) {
+	authPath := filepath.Join(t.TempDir(), "workbuddy-desktop.info")
+	expires := time.Now().Add(time.Hour).UnixMilli()
+	doc := fmt.Sprintf(`{"auth":{"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","expiresAt":%d,"domain":"www.workbuddy.cn"},"account":{"uid":"synthetic-user-123456"}}`, expires)
+	if err := os.WriteFile(authPath, []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WORKBUDDY_AUTH_FILE", authPath)
+	t.Setenv("WORKBUDDY_ELECTRON_BIN", "")
+
+	portListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := portListener.Addr().(*net.TCPAddr).Port
+	if err := portListener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := setupRuntime(cliOptions{dataDir: t.TempDir(), host: "127.0.0.1", port: port, headless: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		rt.warmCancel()
+		rt.warmWG.Wait()
+		_ = rt.ln.Close()
+		closeProviders(rt.prov)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		st, err := rt.svc.Status(context.Background(), "workbuddy")
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		if st.State == core.StateReady {
+			if st.Account == "" {
+				t.Fatalf("ready status has no masked account: %+v", st)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("startup did not warm WorkBuddy credential status without a model request: %+v", st)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestSetupRuntimeRetriesWarmAndPollsSuccessfulCredentialState(t *testing.T) {
+	oldInitial, oldPoll := providerWarmInitialRetry, providerWarmPollInterval
+	providerWarmInitialRetry = 10 * time.Millisecond
+	providerWarmPollInterval = 25 * time.Millisecond
+	defer func() {
+		providerWarmInitialRetry = oldInitial
+		providerWarmPollInterval = oldPoll
+	}()
+
+	authPath := filepath.Join(t.TempDir(), "workbuddy-desktop.info")
+	t.Setenv("WORKBUDDY_AUTH_FILE", authPath)
+	t.Setenv("WORKBUDDY_ELECTRON_BIN", "")
+	portListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := portListener.Addr().(*net.TCPAddr).Port
+	if err := portListener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := setupRuntime(cliOptions{dataDir: t.TempDir(), host: "127.0.0.1", port: port, headless: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		rt.warmCancel()
+		rt.warmWG.Wait()
+		_ = rt.ln.Close()
+		closeProviders(rt.prov)
+	}()
+
+	// 先缺少凭据：首次预热失败后的后台退避不能就此停在 needs_login。
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st, err := rt.svc.Status(context.Background(), "workbuddy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.State == core.StateNeedsLogin && st.Message != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing credential did not produce a checked needs_login state: %+v", st)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	writeMainTestAuth(t, authPath, "synthetic-user-123456")
+	waitMainTestStatus(t, rt, core.StateReady, "synthetic-user first login")
+
+	// 成功也不停止轮询：桌面端换号后，仅 /api/state 轮询也要反映新账号。
+	writeMainTestAuth(t, authPath, "synthetic-user-654321")
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		st, err := rt.svc.Status(context.Background(), "workbuddy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.State == core.StateReady && st.Account == "syn****321" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("successful credential polling did not observe the new account: %+v", st)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func writeMainTestAuth(t *testing.T, path, uid string) {
+	t.Helper()
+	expires := time.Now().Add(time.Hour).UnixMilli()
+	doc := fmt.Sprintf(`{"auth":{"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","expiresAt":%d,"domain":"www.workbuddy.cn"},"account":{"uid":%q}}`, expires, uid)
+	if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// 状态缓存按文件身份/mtime 决定是否重读，显式推进修改时间避免测试时钟粒度造成歧义。
+	future := time.Now().Add(time.Second)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitMainTestStatus(t *testing.T, rt *appRuntime, want core.State, label string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		st, err := rt.svc.Status(context.Background(), "workbuddy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.State == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: status = %+v, want %q", label, st, want)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

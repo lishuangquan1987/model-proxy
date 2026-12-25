@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -100,15 +101,70 @@ func resolveDataDir(raw string) (string, error) {
 
 // appRuntime 是 headless 与桌面两条入口共享的网关运行时；关闭顺序由调用方保证。
 type appRuntime struct {
-	dataDir string
-	cfg     *gateway.ConfigStore
-	store   *usage.Store
-	svc     *gateway.Service
-	prov    map[string]core.Provider
-	srv     *http.Server
-	ln      net.Listener
-	addr    string
-	baseURL string
+	dataDir    string
+	cfg        *gateway.ConfigStore
+	store      *usage.Store
+	svc        *gateway.Service
+	prov       map[string]core.Provider
+	srv        *http.Server
+	ln         net.Listener
+	addr       string
+	baseURL    string
+	warmCancel context.CancelFunc
+	warmWG     *sync.WaitGroup
+}
+
+type providerWarmer interface {
+	Warm(context.Context) error
+}
+
+const providerWarmTimeout = 25 * time.Second
+
+// 仅测试调整：启动失败先等 5s 再逐次退避至 30s；成功后在后台每 30s 重新读取本地凭据，
+// 让登录/换号无需先发模型请求也会反映到状态。这里只读本地凭据，不拉目录、不发上游。
+var (
+	providerWarmInitialRetry = 5 * time.Second
+	providerWarmPollInterval = 30 * time.Second
+)
+
+// warmProviders 异步预热支持 Warm 的 Provider；只影响状态展示，不阻塞监听和窗口启动。
+func warmProviders(ctx context.Context, providers map[string]core.Provider) *sync.WaitGroup {
+	var wg sync.WaitGroup
+	for id, provider := range providers {
+		warmer, ok := provider.(providerWarmer)
+		if !ok {
+			continue
+		}
+		wg.Add(1)
+		go func(id string, warmer providerWarmer) {
+			defer wg.Done()
+			delay := providerWarmInitialRetry
+			for {
+				warmCtx, cancel := context.WithTimeout(ctx, providerWarmTimeout)
+				err := warmer.Warm(warmCtx)
+				cancel()
+				if err == nil {
+					delay = providerWarmPollInterval
+				} else {
+					slog.Debug("provider warmup failed", "provider", id)
+				}
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				if err != nil && delay < providerWarmPollInterval {
+					delay *= 2
+					if delay > providerWarmPollInterval {
+						delay = providerWarmPollInterval
+					}
+				}
+			}
+		}(id, warmer)
+	}
+	return &wg
 }
 
 // setupRuntime 完成配置加载、CLI 覆盖校验与原子持久化、监听绑定、用量存储与 Provider 装配。
@@ -213,17 +269,27 @@ func setupRuntime(opts cliOptions) (*appRuntime, error) {
 		// 不设置 WriteTimeout：数据面 SSE 长连接会被写超时误杀。
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	warmCtx, warmCancel := context.WithCancel(context.Background())
+	warmable := make(map[string]core.Provider, len(prov))
+	for id, p := range prov {
+		if gateway.CommonOf(cfgNow.Providers[id]).Enabled {
+			warmable[id] = p
+		}
+	}
+	warmWG := warmProviders(warmCtx, warmable)
 	bound = true
 	return &appRuntime{
-		dataDir: opts.dataDir,
-		cfg:     cfg,
-		store:   store,
-		svc:     svc,
-		prov:    prov,
-		srv:     srv,
-		ln:      ln,
-		addr:    addr,
-		baseURL: apiBaseURL(cfgNow.Server.Host, cfgNow.Server.Port),
+		dataDir:    opts.dataDir,
+		cfg:        cfg,
+		store:      store,
+		svc:        svc,
+		prov:       prov,
+		srv:        srv,
+		ln:         ln,
+		addr:       addr,
+		baseURL:    apiBaseURL(cfgNow.Server.Host, cfgNow.Server.Port),
+		warmCancel: warmCancel,
+		warmWG:     warmWG,
 	}, nil
 }
 
@@ -244,6 +310,8 @@ func (rt *appRuntime) start(headless bool, onUnexpected func()) <-chan error {
 
 // shutdown 按当前配置的宽限时间等待在途请求，再关闭 Provider 并返回 Serve/Shutdown 错误。
 func (rt *appRuntime) shutdown(errCh <-chan error) error {
+	rt.warmCancel()
+	rt.warmWG.Wait()
 	graceMs := rt.cfg.Get().Server.ShutdownGraceMs
 	if graceMs <= 0 {
 		graceMs = 10000
@@ -273,6 +341,8 @@ func runHeadless(opts cliOptions) error {
 	defer stop()
 	select {
 	case err := <-errCh:
+		rt.warmCancel()
+		rt.warmWG.Wait()
 		closeProviders(rt.prov)
 		if err == nil || errors.Is(err, http.ErrServerClosed) {
 			return nil

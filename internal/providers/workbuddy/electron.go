@@ -32,6 +32,11 @@ type ElectronLocator struct {
 	key    []byte
 	loaded bool
 	flight *atRestFlight
+	// lifecycleCtx 绑定到 Provider 生命周期；Close 取消它并等待全部在途查询退出。
+	lifecycleCtx    context.Context
+	lifecycleCancel context.CancelFunc
+	closed          bool
+	flights         map[*atRestFlight]struct{}
 	// explicitPath 只经由 setExplicitPath 修改；变化后递增 configVersion，避免旧查询结果覆盖新配置的 key 缓存。
 	explicitPath  string
 	configVersion uint64
@@ -72,10 +77,16 @@ func waitAtRestKey(ctx context.Context, flight *atRestFlight) ([]byte, error) {
 	}
 }
 
+var errElectronLocatorClosed = errors.New("WorkBuddy Electron key lookup is closed")
+
 // AtRestKey 返回用于解密凭据的 32 字节 key。并发调用共享一次 Electron 查询；
 // 成功结果只保存在内存，失败不缓存以便安装路径修正后可重试。
 func (l *ElectronLocator) AtRestKey(ctx context.Context) ([]byte, error) {
 	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, errElectronLocatorClosed
+	}
 	if l.loaded {
 		key := append([]byte(nil), l.key...)
 		l.mu.Unlock()
@@ -85,6 +96,10 @@ func (l *ElectronLocator) AtRestKey(ctx context.Context) ([]byte, error) {
 		l.mu.Unlock()
 		return nil, err
 	}
+	if l.lifecycleCtx == nil {
+		l.lifecycleCtx, l.lifecycleCancel = context.WithCancel(context.Background())
+	}
+	lifecycleCtx := l.lifecycleCtx
 	if flight := l.flight; flight != nil {
 		l.mu.Unlock()
 		return waitAtRestKey(ctx, flight)
@@ -125,6 +140,10 @@ func (l *ElectronLocator) AtRestKey(ctx context.Context) ([]byte, error) {
 	}
 	flight := &atRestFlight{done: make(chan struct{})}
 	l.flight = flight
+	if l.flights == nil {
+		l.flights = make(map[*atRestFlight]struct{})
+	}
+	l.flights[flight] = struct{}{}
 	configVersion := l.configVersion
 	l.mu.Unlock()
 
@@ -140,7 +159,7 @@ func (l *ElectronLocator) AtRestKey(ctx context.Context) ([]byte, error) {
 		return path, err
 	}
 	go func() {
-		key, err := fetchAtRestKey(resolve, run, timeout)
+		key, err := fetchAtRestKey(lifecycleCtx, resolve, run, timeout)
 		l.mu.Lock()
 		flight.key, flight.err = key, err
 		if l.configVersion == configVersion {
@@ -152,11 +171,30 @@ func (l *ElectronLocator) AtRestKey(ctx context.Context) ([]byte, error) {
 				l.flight = nil
 			}
 		}
+		delete(l.flights, flight)
 		close(flight.done)
 		l.mu.Unlock()
 	}()
 
 	return waitAtRestKey(ctx, flight)
+}
+
+// Close 取消并等待所有在途 Electron 密钥查询退出；重复调用是幂等的。
+func (l *ElectronLocator) Close() {
+	l.mu.Lock()
+	l.closed = true
+	cancel := l.lifecycleCancel
+	flights := make([]*atRestFlight, 0, len(l.flights))
+	for flight := range l.flights {
+		flights = append(flights, flight)
+	}
+	l.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	for _, flight := range flights {
+		<-flight.done
+	}
 }
 
 // resolvedBinaryPath 返回最近一次实际成功解析到的 Electron 路径；尚未解析时为空。
@@ -166,9 +204,9 @@ func (l *ElectronLocator) resolvedBinaryPath() string {
 	return l.resolvedPath
 }
 
-func fetchAtRestKey(locate func(context.Context) (string, error), run func(context.Context, string) ([]byte, error), timeout time.Duration) ([]byte, error) {
+func fetchAtRestKey(parent context.Context, locate func(context.Context) (string, error), run func(context.Context, string) ([]byte, error), timeout time.Duration) ([]byte, error) {
 	// 查询使用独立超时 context，避免首个调用者取消导致共享结果被永久缓存为失败。
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	exe, err := locate(ctx)
 	if err != nil {
