@@ -747,6 +747,8 @@ func TestOpenResumesAfterIdleBodyStall(t *testing.T) {
 		payload[i] = byte(i * 3)
 	}
 	stop := make(chan struct{})
+	stalledProbeDone := make(chan struct{})
+	var stalledProbeOnce sync.Once
 	var resumed atomic.Int32
 	var stalledHits atomic.Int32
 	stalled := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -754,6 +756,7 @@ func TestOpenResumesAfterIdleBodyStall(t *testing.T) {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write(payload)
+			stalledProbeOnce.Do(func() { close(stalledProbeDone) })
 			return
 		}
 		stalledHits.Add(1)
@@ -782,7 +785,14 @@ func TestOpenResumesAfterIdleBodyStall(t *testing.T) {
 			return
 		}
 		if rangeHeader != "" {
-			time.Sleep(40 * time.Millisecond) // 让 stalled 镜头的探测排名靠前
+			// 等待 stalled 探测确实完成后再作答，把 40ms 延迟作为固定次位差，
+			// 避免全量并发下 TLS/调度抖动让正常镜像意外排到前面。
+			select {
+			case <-stalledProbeDone:
+			case <-r.Context().Done():
+				return
+			}
+			time.Sleep(40 * time.Millisecond)
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write(payload)
