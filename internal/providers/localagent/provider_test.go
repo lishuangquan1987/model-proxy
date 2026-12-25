@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,10 @@ type testSource struct {
 	loads  int
 	sets   int
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func (s *testSource) Load(context.Context) (Snapshot, error) {
 	s.mu.Lock()
@@ -148,6 +153,12 @@ func TestProviderConfigurableAndDiagnose(t *testing.T) {
 	_ = p.Close()
 	if st := p.Status(context.Background()); st.State != core.StateUnavailable {
 		t.Fatalf("status after Close = %#v", st)
+	}
+	if err := p.Warm(context.Background()); err == nil {
+		t.Fatal("Warm after Close succeeded")
+	}
+	if _, err := p.Models(context.Background()); err == nil {
+		t.Fatal("Models after Close succeeded")
 	}
 }
 
@@ -404,11 +415,206 @@ func TestProviderChatCanceledAndEmitFailure(t *testing.T) {
 }
 
 func TestSanitizeText(t *testing.T) {
-	in := "Bearer abc.def x-api-key: topsecret ?token=inline sk-123456"
+	in := `Bearer abc.def x-api-key: topsecret ?token=inline sk-123456
+Authorization: Basic dXNlcjpwYXNz
+{"password":"jsonsecret","authorization":"authsecret"}
+https://user:pass@example.test/path?client_secret=clientvalue&x=anyvalue
+password=plainsecret`
 	got := sanitizeText(in, "abc.def")
-	for _, bad := range []string{"abc.def", "topsecret", "inline", "sk-123456"} {
+	for _, bad := range []string{
+		"abc.def", "topsecret", "inline", "sk-123456", "dXNlcjpwYXNz",
+		"jsonsecret", "authsecret", "user:pass", "clientvalue", "anyvalue", "plainsecret",
+	} {
 		if strings.Contains(got, bad) {
 			t.Fatalf("sanitized text still contains %q: %q", bad, got)
 		}
 	}
+}
+
+func TestProviderRejectsSuccessWithoutSSEContentType(t *testing.T) {
+	for _, contentType := range []string{"text/html", "application/problem+json", "application/json", ""} {
+		t.Run(contentType, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if contentType != "" {
+					w.Header().Set("Content-Type", contentType)
+				} else {
+					w.Header()["Content-Type"] = nil
+				}
+				w.WriteHeader(http.StatusOK)
+				if contentType != "" {
+					_, _ = io.WriteString(w, "<html>not an event stream</html>")
+				}
+			}))
+			defer srv.Close()
+			p := New(core.Meta{ID: "x"}, srv.Client(), &testSource{snap: testSnapshot(srv.URL)})
+			if err := p.Warm(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			err := p.Chat(context.Background(), core.ChatRequest{Model: "m1"}, func(core.StreamEvent) error { return nil })
+			var ce *core.Error
+			if !errors.As(err, &ce) || ce.Code != core.CodeUpstreamUnavailable ||
+				!strings.Contains(ce.Message, "Content-Type") {
+				t.Fatalf("error = %v", err)
+			}
+		})
+	}
+}
+
+func TestProviderInvalidBaseURLDegradesAtWarm(t *testing.T) {
+	snap := testSnapshot("not-a-url")
+	p := New(core.Meta{ID: "x"}, nil, &testSource{snap: snap})
+	if err := p.Warm(context.Background()); err == nil {
+		t.Fatal("Warm accepted invalid base URL")
+	}
+	if st := p.Status(context.Background()); st.State != core.StateDegraded || st.Message == "" {
+		t.Fatalf("status = %#v", st)
+	}
+	if _, err := p.Models(context.Background()); err == nil {
+		t.Fatal("Models accepted invalid base URL")
+	}
+}
+
+func TestProviderStreamErrorsAreNormalizedAndSanitized(t *testing.T) {
+	t.Run("responses failed message", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			streamBody(w, "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"r\",\"error\":{\"code\":\"server_error\",\"message\":\"bad secret-token-12345\"}}}\n\n", "")
+		}))
+		defer srv.Close()
+		snap := testSnapshot(srv.URL)
+		snap.Endpoint.Protocol = ProtocolResponses
+		p := New(core.Meta{ID: "x"}, srv.Client(), &testSource{snap: snap})
+		if err := p.Warm(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		err := p.Chat(context.Background(), core.ChatRequest{Model: "m1"}, func(core.StreamEvent) error { return nil })
+		var ce *core.Error
+		if !errors.As(err, &ce) || ce.Code != core.CodeUpstreamUnavailable {
+			t.Fatalf("error = %v", err)
+		}
+		if strings.Contains(ce.Message, "secret-token-12345") {
+			t.Fatalf("error leaked token: %s", ce.Message)
+		}
+	})
+	t.Run("malformed openai sse", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			streamBody(w, "data: {not-json}\n\n", "")
+		}))
+		defer srv.Close()
+		p := New(core.Meta{ID: "x"}, srv.Client(), &testSource{snap: testSnapshot(srv.URL)})
+		if err := p.Warm(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		err := p.Chat(context.Background(), core.ChatRequest{Model: "m1"}, func(core.StreamEvent) error { return nil })
+		var ce *core.Error
+		if !errors.As(err, &ce) || ce.Code != core.CodeUpstreamUnavailable {
+			t.Fatalf("error = %v", err)
+		}
+	})
+}
+
+func TestProviderEmitErrorWinsOverCancellation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		streamBody(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"model\":\"m1\"}}\n\n", "")
+	}))
+	defer srv.Close()
+	snap := testSnapshot(srv.URL)
+	snap.Endpoint.Protocol = ProtocolResponses
+	p := New(core.Meta{ID: "x"}, srv.Client(), &testSource{snap: snap})
+	if err := p.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sentinel := errors.New("sink stopped")
+	err := p.Chat(ctx, core.ChatRequest{Model: "m1"}, func(core.StreamEvent) error {
+		cancel()
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("error = %v, want sink error", err)
+	}
+}
+
+func TestProviderNetworkErrorDropsURLSecrets(t *testing.T) {
+	snap := testSnapshot("https://user:pa%24%24@example.test/v1?client_secret=clientvalue&x=anyvalue")
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, &url.Error{Op: "Post", URL: r.URL.String(), Err: errors.New("dial failed")}
+	})}
+	p := New(core.Meta{ID: "x"}, client, &testSource{snap: snap})
+	if err := p.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	err := p.Chat(context.Background(), core.ChatRequest{Model: "m1"}, func(core.StreamEvent) error { return nil })
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != core.CodeUpstreamUnavailable {
+		t.Fatalf("error = %v", err)
+	}
+	for _, bad := range []string{"client_secret", "clientvalue", "anyvalue", "pa%24%24"} {
+		if strings.Contains(ce.Message, bad) {
+			t.Fatalf("network error leaked %q: %s", bad, ce.Message)
+		}
+	}
+}
+
+func TestProviderClonesEffortsAndSanitizesDetailsWithKey(t *testing.T) {
+	snap := testSnapshot("http://127.0.0.1:1")
+	snap.Models[0].Capabilities.Efforts = []string{"low"}
+	snap.Details = append(snap.Details, core.Detail{Label: "调试", Value: "raw secret-token-12345"})
+	p := New(core.Meta{ID: "x"}, nil, &testSource{snap: snap})
+	if err := p.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := p.Models(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat.Models[0].Capabilities.Efforts[0] = "changed"
+	again, err := p.Models(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Models[0].Capabilities.Efforts[0] != "low" {
+		t.Fatalf("Models alias allowed caller to mutate snapshot: %#v", again.Models)
+	}
+	for _, d := range p.Status(context.Background()).Details {
+		if strings.Contains(d.Value, "secret-token-12345") {
+			t.Fatalf("status detail leaked API key: %#v", d)
+		}
+	}
+}
+
+func TestProviderDerivesCodeForDirectLoadError(t *testing.T) {
+	p := New(core.Meta{ID: "x"}, nil, &testSource{
+		snap: testSnapshot("http://127.0.0.1:1"),
+		err:  &LoadError{State: core.StateNeedsLogin, Message: "missing login"},
+	})
+	err := p.Warm(context.Background())
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != core.CodeNeedsLogin {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestProviderConcurrentWarmAndModels(t *testing.T) {
+	p := New(core.Meta{ID: "x"}, nil, &testSource{snap: testSnapshot("http://127.0.0.1:1")})
+	if err := p.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				if (worker+j)%2 == 0 {
+					if err := p.Warm(context.Background()); err != nil {
+						t.Errorf("Warm: %v", err)
+					}
+				} else if _, err := p.Models(context.Background()); err != nil {
+					t.Errorf("Models: %v", err)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

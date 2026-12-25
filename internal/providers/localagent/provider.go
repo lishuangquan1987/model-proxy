@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -104,10 +105,14 @@ const (
 )
 
 var (
-	bearerPattern       = regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._~+/=\-]+`)
-	apiKeyHeaderPattern = regexp.MustCompile(`(?i)(x[-_]api[-_]key\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)`)
-	querySecretPattern  = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|key|sig|signature|password|secret)=)[^&\s#"']+`)
-	skTokenPattern      = regexp.MustCompile(`(?i)\bsk-[A-Za-z0-9._-]{4,}`)
+	bearerPattern        = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+`)
+	apiKeyHeaderPattern  = regexp.MustCompile(`(?i)(x[-_]api[-_]key\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)`)
+	querySecretPattern   = regexp.MustCompile(`(?i)([?&][^=\s&"']+=)[^&\s#"']+`)
+	skTokenPattern       = regexp.MustCompile(`(?i)\bsk-[A-Za-z0-9._-]+`)
+	jsonSecretPattern    = regexp.MustCompile(`(?i)("(?:x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password|authorization)"\s*:\s*")([^"]*)(")`)
+	authorizationPattern = regexp.MustCompile(`(?i)(\bauthorization\s*[:=]\s*)(?:Bearer\s+|Basic\s+)?("[^"]*"|'[^']*'|[^\s,;]+)`)
+	plainSecretPattern   = regexp.MustCompile(`(?i)(\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|api[_-]?key|token|secret|password)\b\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&"',;}\]]+)`)
+	urlUserInfoPattern   = regexp.MustCompile(`(?i)(https?://)[^/\s:@]+:[^@\s]+@`)
 )
 
 // Provider 实现一个由本地配置驱动的 core.Provider。
@@ -123,6 +128,7 @@ type Provider struct {
 	message  string
 	account  string
 	details  []core.Detail
+	closed   bool
 }
 
 // New 构造本地配置 provider；Source 的配置读取由调用方负责隔离到本机文件。
@@ -164,8 +170,7 @@ func (p *Provider) Models(ctx context.Context) (core.Catalog, error) {
 	if err != nil {
 		return core.Catalog{}, err
 	}
-	models := append([]core.Model(nil), snap.Models...)
-	return core.Catalog{Models: models, Source: core.SourceLive, FetchedAt: time.Now().UTC()}, nil
+	return core.Catalog{Models: cloneModels(snap.Models), Source: core.SourceLive, FetchedAt: time.Now().UTC()}, nil
 }
 
 // Diagnose 返回最近一次成功加载的诊断明细和当前错误；不含凭据。
@@ -196,6 +201,7 @@ func (p *Provider) SetConfig(ctx context.Context, raw json.RawMessage) error {
 // Close 释放最近一次快照中的内存凭据；无后台资源需要停止。
 func (p *Provider) Close() error {
 	p.mu.Lock()
+	p.closed = true
 	p.snapshot = nil
 	p.state = core.StateUnavailable
 	p.message = "provider closed"
@@ -211,30 +217,42 @@ func (p *Provider) reload(ctx context.Context) (*Snapshot, error) {
 	}
 	p.reloadMu.Lock()
 	defer p.reloadMu.Unlock()
+	p.mu.RLock()
+	closed := p.closed
+	p.mu.RUnlock()
+	if closed {
+		return nil, &core.Error{Code: core.CodeProviderDisabled, Message: "provider closed"}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	snap, err := p.source.Load(ctx)
 	if err != nil {
 		// A canceled caller must not turn an otherwise healthy status into degraded.
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if ctx.Err() != nil {
 			return nil, err
 		}
-		if err := p.recordLoadError(err, snap.Details); err != nil {
-			return nil, err
-		}
+		return nil, p.recordLoadError(err, snap.Details)
 	}
 	if err := validateSnapshot(snap); err != nil {
-		p.recordFailure(core.StateDegraded, err.Error(), snap.Details)
-		return nil, &core.Error{Code: core.CodeUnsupported, Message: err.Error(), Cause: err}
+		message := sanitizeText(err.Error(), snap.Endpoint.APIKey)
+		p.recordFailure(core.StateDegraded, message, snap.Details)
+		return nil, &core.Error{Code: core.CodeUnsupported, Message: message, Cause: err}
 	}
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, &core.Error{Code: core.CodeProviderDisabled, Message: "provider closed"}
+	}
 	copySnap := snap
+	copySnap.Models = cloneModels(snap.Models)
+	cleanDetails := sanitizeDetails(snap.Details, snap.Endpoint.APIKey)
+	copySnap.Details = cleanDetails
 	p.snapshot = &copySnap
 	p.state = core.StateReady
 	p.message = ""
-	p.account = sanitizeText(snap.Account, "")
-	p.details = append([]core.Detail(nil), sanitizeDetails(snap.Details)...)
+	p.account = sanitizeText(snap.Account, snap.Endpoint.APIKey)
+	p.details = append([]core.Detail(nil), cleanDetails...)
 	p.mu.Unlock()
 	return &copySnap, nil
 }
@@ -255,11 +273,19 @@ func (p *Provider) recordLoadError(err error, fallbackDetails []core.Detail) err
 			details = le.Details
 		}
 	}
-	message = sanitizeText(message, "")
+	secret := p.currentAPIKey()
+	message = sanitizeText(message, secret)
 	p.recordFailure(state, message, details)
 	code := core.CodeUpstreamUnavailable
 	if le != nil && le.Code != "" {
 		code = le.Code
+	} else {
+		switch state {
+		case core.StateNeedsLogin:
+			code = core.CodeNeedsLogin
+		case core.StateDegraded, core.StateUnavailable:
+			code = core.CodeUpstreamUnavailable
+		}
 	}
 	cause := err
 	if le != nil && le.Cause != nil {
@@ -276,12 +302,25 @@ func (p *Provider) recordFailure(state core.State, message string, details []cor
 		state = core.StateDegraded
 	}
 	p.mu.Lock()
+	secret := ""
+	if p.snapshot != nil {
+		secret = p.snapshot.Endpoint.APIKey
+	}
 	p.snapshot = nil
 	p.state = state
 	p.message = truncateText(message)
 	p.account = ""
-	p.details = append([]core.Detail(nil), sanitizeDetails(details)...)
+	p.details = append([]core.Detail(nil), sanitizeDetails(details, secret)...)
 	p.mu.Unlock()
+}
+
+func (p *Provider) currentAPIKey() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.snapshot == nil {
+		return ""
+	}
+	return p.snapshot.Endpoint.APIKey
 }
 
 func validateSnapshot(snap Snapshot) error {
@@ -292,6 +331,9 @@ func validateSnapshot(snap Snapshot) error {
 	}
 	if strings.TrimSpace(snap.Endpoint.BaseURL) == "" {
 		return errors.New("upstream base URL is empty")
+	}
+	if _, err := upstreamURL(snap.Endpoint.Protocol, snap.Endpoint.BaseURL); err != nil {
+		return err
 	}
 	if len(snap.Models) == 0 {
 		return errors.New("local configuration has no chat models")
@@ -313,6 +355,9 @@ func validateSnapshot(snap Snapshot) error {
 func (p *Provider) Chat(ctx context.Context, req core.ChatRequest, emit core.EventSink) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if emit == nil {
+		emit = func(core.StreamEvent) error { return nil }
 	}
 	p.mu.RLock()
 	snap := p.snapshot
@@ -366,29 +411,76 @@ func (p *Provider) Chat(ctx context.Context, req core.ChatRequest, emit core.Eve
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return &core.Error{
-			Code:    core.CodeUpstreamUnavailable,
-			Message: sanitizeText(string(endpoint.Protocol)+" upstream request failed: "+err.Error(), endpoint.APIKey),
-			Cause:   err,
-		}
+		return upstreamRequestError(endpoint, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return upstreamHTTPError(endpoint, response)
 	}
-	if strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "application/json") {
+	mediaType, _, mediaErr := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if mediaErr != nil || !strings.EqualFold(mediaType, "text/event-stream") {
 		return &core.Error{
 			Code:    core.CodeUpstreamUnavailable,
-			Message: string(endpoint.Protocol) + " upstream returned JSON instead of an event stream",
+			Message: sanitizeText(fmt.Sprintf("%s upstream returned Content-Type %q instead of text/event-stream", endpoint.Protocol, response.Header.Get("Content-Type")), endpoint.APIKey),
 		}
 	}
-	if err := decode(bufio.NewReader(response.Body), emit); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	var emitErr error
+	sink := func(e core.StreamEvent) error {
+		err := emit(e)
+		if err != nil && emitErr == nil {
+			emitErr = err
 		}
 		return err
 	}
+	if err := decode(bufio.NewReader(response.Body), sink); err != nil {
+		if emitErr != nil {
+			return emitErr
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return normalizeDecodeError(err, endpoint)
+	}
+	if emitErr != nil {
+		return emitErr
+	}
 	return nil
+}
+
+func normalizeDecodeError(err error, endpoint Endpoint) error {
+	var ce *core.Error
+	if errors.As(err, &ce) {
+		clean := *ce
+		clean.Message = sanitizeText(ce.Message, endpoint.APIKey)
+		clean.Cause = ce
+		return &clean
+	}
+	return &core.Error{
+		Code:    core.CodeUpstreamUnavailable,
+		Message: sanitizeText(string(endpoint.Protocol)+" upstream stream failed: "+err.Error(), endpoint.APIKey),
+		Cause:   err,
+	}
+}
+
+func upstreamRequestError(endpoint Endpoint, err error) error {
+	root := err
+	for root != nil {
+		var urlErr *url.Error
+		if !errors.As(root, &urlErr) || urlErr.Err == nil {
+			break
+		}
+		// net/http errors embed the full request URL, which may contain query secrets.
+		root = urlErr.Err
+	}
+	message := err.Error()
+	if root != nil {
+		message = root.Error()
+	}
+	return &core.Error{
+		Code:    core.CodeUpstreamUnavailable,
+		Message: sanitizeText(string(endpoint.Protocol)+" upstream request failed: "+message, endpoint.APIKey),
+		Cause:   err,
+	}
 }
 
 func setAuthHeader(request *http.Request, endpoint Endpoint) {
@@ -481,10 +573,10 @@ func httpStatusErrorCode(status int) core.ErrorCode {
 	}
 }
 
-func sanitizeDetails(details []core.Detail) []core.Detail {
+func sanitizeDetails(details []core.Detail, secret string) []core.Detail {
 	out := make([]core.Detail, len(details))
 	for i, d := range details {
-		out[i] = core.Detail{Label: sanitizeText(d.Label, ""), Value: sanitizeText(d.Value, "")}
+		out[i] = core.Detail{Label: sanitizeText(d.Label, secret), Value: sanitizeText(d.Value, secret)}
 	}
 	return out
 }
@@ -494,10 +586,24 @@ func sanitizeText(s, secret string) string {
 		s = strings.ReplaceAll(s, secret, "[redacted]")
 	}
 	s = bearerPattern.ReplaceAllString(s, "Bearer [redacted]")
+	s = jsonSecretPattern.ReplaceAllString(s, `${1}[redacted]${3}`)
 	s = apiKeyHeaderPattern.ReplaceAllString(s, "${1}[redacted]")
 	s = querySecretPattern.ReplaceAllString(s, "${1}[redacted]")
+	s = authorizationPattern.ReplaceAllString(s, "${1}[redacted]")
+	s = plainSecretPattern.ReplaceAllString(s, "${1}[redacted]")
 	s = skTokenPattern.ReplaceAllString(s, "sk-[redacted]")
+	s = urlUserInfoPattern.ReplaceAllString(s, "${1}[redacted]@")
 	return truncateText(strings.TrimSpace(s))
+}
+
+func cloneModels(models []core.Model) []core.Model {
+	out := make([]core.Model, len(models))
+	for i, m := range models {
+		clean := m
+		clean.Capabilities.Efforts = append([]string(nil), m.Capabilities.Efforts...)
+		out[i] = clean
+	}
+	return out
 }
 
 func truncateText(s string) string {
