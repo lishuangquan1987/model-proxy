@@ -417,17 +417,96 @@ func TestProviderChatCanceledAndEmitFailure(t *testing.T) {
 func TestSanitizeText(t *testing.T) {
 	in := `Bearer abc.def x-api-key: topsecret ?token=inline sk-123456
 Authorization: Basic dXNlcjpwYXNz
+Authorization: Digest username="user", response="deadbeefsecret"
+Authorization: Token synthetic-token-value
 {"password":"jsonsecret","authorization":"authsecret"}
+{"client_secret":"synthetic-client-value","private_key":"privsecret"}
 https://user:pass@example.test/path?client_secret=clientvalue&x=anyvalue
+https://tokenonly@example.test/path
 password=plainsecret`
 	got := sanitizeText(in, "abc.def")
 	for _, bad := range []string{
 		"abc.def", "topsecret", "inline", "sk-123456", "dXNlcjpwYXNz",
-		"jsonsecret", "authsecret", "user:pass", "clientvalue", "anyvalue", "plainsecret",
+		"deadbeefsecret", "synthetic-token-value", "jsonsecret", "authsecret",
+		"synthetic-client-value", "privsecret", "user:pass", "clientvalue",
+		"anyvalue", "tokenonly", "plainsecret",
 	} {
 		if strings.Contains(got, bad) {
 			t.Fatalf("sanitized text still contains %q: %q", bad, got)
 		}
+	}
+}
+
+type blockingFailureSource struct {
+	started chan struct{}
+	release chan struct{}
+	snap    Snapshot
+	err     error
+}
+
+func (s *blockingFailureSource) Load(context.Context) (Snapshot, error) {
+	close(s.started)
+	<-s.release
+	return s.snap, s.err
+}
+
+func (s *blockingFailureSource) ConfigFields() []core.ConfigField { return nil }
+func (s *blockingFailureSource) GetConfig() json.RawMessage       { return nil }
+func (s *blockingFailureSource) SetConfig(context.Context, json.RawMessage) error {
+	return nil
+}
+
+func TestCloseWinsOverInFlightFailedLoad(t *testing.T) {
+	snap := testSnapshot("http://127.0.0.1:1")
+	snap.Endpoint.APIKey = "new-secret-token"
+	src := &blockingFailureSource{
+		started: make(chan struct{}), release: make(chan struct{}), snap: snap,
+		err: &LoadError{
+			State: core.StateDegraded, Message: "bad new-secret-token",
+			Details: []core.Detail{{Label: "调试", Value: "new-secret-token"}},
+		},
+	}
+	p := New(core.Meta{ID: "x"}, nil, src)
+	done := make(chan error, 1)
+	go func() { done <- p.Warm(context.Background()) }()
+	<-src.started
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	close(src.release)
+	<-done
+	if st := p.Status(context.Background()); st.State != core.StateUnavailable ||
+		st.Message != "provider closed" || len(st.Details) != 0 {
+		t.Fatalf("Close was overwritten by failed reload: %#v", st)
+	}
+	src2 := &testSource{snap: testSnapshot("http://127.0.0.1:1")}
+	p2 := New(core.Meta{ID: "x"}, nil, src2)
+	_ = p2.Warm(context.Background())
+	_ = p2.Close()
+	if err := p2.SetConfig(context.Background(), json.RawMessage(`{}`)); err == nil {
+		t.Fatal("SetConfig after Close succeeded")
+	}
+}
+
+func TestProviderFailedLoadRedactsNewAPIKey(t *testing.T) {
+	snap := testSnapshot("http://127.0.0.1:1")
+	snap.Endpoint.APIKey = "new-secret-token"
+	src := &testSource{
+		snap: snap,
+		err: &LoadError{
+			State: core.StateDegraded, Message: "bad new-secret-token",
+			Details: []core.Detail{{Label: "调试", Value: "new-secret-token"}},
+		},
+	}
+	p := New(core.Meta{ID: "x"}, nil, src)
+	_ = p.Warm(context.Background())
+	st := p.Status(context.Background())
+	all := st.Message
+	for _, d := range st.Details {
+		all += d.Label + d.Value
+	}
+	if strings.Contains(all, "new-secret-token") {
+		t.Fatalf("failed load leaked new API key: %#v", st)
 	}
 }
 

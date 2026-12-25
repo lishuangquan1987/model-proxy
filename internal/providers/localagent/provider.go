@@ -109,10 +109,10 @@ var (
 	apiKeyHeaderPattern  = regexp.MustCompile(`(?i)(x[-_]api[-_]key\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)`)
 	querySecretPattern   = regexp.MustCompile(`(?i)([?&][^=\s&"']+=)[^&\s#"']+`)
 	skTokenPattern       = regexp.MustCompile(`(?i)\bsk-[A-Za-z0-9._-]+`)
-	jsonSecretPattern    = regexp.MustCompile(`(?i)("(?:x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password|authorization)"\s*:\s*")([^"]*)(")`)
-	authorizationPattern = regexp.MustCompile(`(?i)(\bauthorization\s*[:=]\s*)(?:Bearer\s+|Basic\s+)?("[^"]*"|'[^']*'|[^\s,;]+)`)
-	plainSecretPattern   = regexp.MustCompile(`(?i)(\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|api[_-]?key|token|secret|password)\b\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&"',;}\]]+)`)
-	urlUserInfoPattern   = regexp.MustCompile(`(?i)(https?://)[^/\s:@]+:[^@\s]+@`)
+	jsonSecretPattern    = regexp.MustCompile(`(?i)("(?:x-api-key|api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|authorization)"\s*:\s*")([^"]*)(")`)
+	authorizationPattern = regexp.MustCompile(`(?i)(\b(?:proxy-)?authorization\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\r\n]+)`)
+	plainSecretPattern   = regexp.MustCompile(`(?i)(\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|session[_-]?token|api[_-]?key|api[_-]?secret|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password)\b\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&"',;}\]]+)`)
+	urlUserInfoPattern   = regexp.MustCompile(`(?i)(https?://)[^/\s@]+@`)
 )
 
 // Provider 实现一个由本地配置驱动的 core.Provider。
@@ -191,6 +191,12 @@ func (p *Provider) GetConfig() json.RawMessage { return p.source.GetConfig() }
 
 // SetConfig 更新配置位置后立即重新读取本地配置；错误通过返回值和 Status 同时可见。
 func (p *Provider) SetConfig(ctx context.Context, raw json.RawMessage) error {
+	p.mu.RLock()
+	closed := p.closed
+	p.mu.RUnlock()
+	if closed {
+		return &core.Error{Code: core.CodeProviderDisabled, Message: "provider closed"}
+	}
 	if err := p.source.SetConfig(ctx, raw); err != nil {
 		return err
 	}
@@ -232,11 +238,11 @@ func (p *Provider) reload(ctx context.Context) (*Snapshot, error) {
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		return nil, p.recordLoadError(err, snap.Details)
+		return nil, p.recordLoadError(err, snap.Details, snap.Endpoint.APIKey)
 	}
 	if err := validateSnapshot(snap); err != nil {
-		message := sanitizeText(err.Error(), snap.Endpoint.APIKey)
-		p.recordFailure(core.StateDegraded, message, snap.Details)
+		message := sanitizeKeys(err.Error(), p.currentAPIKey(), snap.Endpoint.APIKey)
+		p.recordFailure(core.StateDegraded, message, snap.Details, snap.Endpoint.APIKey)
 		return nil, &core.Error{Code: core.CodeUnsupported, Message: message, Cause: err}
 	}
 	p.mu.Lock()
@@ -257,7 +263,7 @@ func (p *Provider) reload(ctx context.Context) (*Snapshot, error) {
 	return &copySnap, nil
 }
 
-func (p *Provider) recordLoadError(err error, fallbackDetails []core.Detail) error {
+func (p *Provider) recordLoadError(err error, fallbackDetails []core.Detail, newSecret string) error {
 	state := core.StateDegraded
 	message := err.Error()
 	details := fallbackDetails
@@ -273,9 +279,8 @@ func (p *Provider) recordLoadError(err error, fallbackDetails []core.Detail) err
 			details = le.Details
 		}
 	}
-	secret := p.currentAPIKey()
-	message = sanitizeText(message, secret)
-	p.recordFailure(state, message, details)
+	message = sanitizeKeys(message, p.currentAPIKey(), newSecret)
+	p.recordFailure(state, message, details, newSecret)
 	code := core.CodeUpstreamUnavailable
 	if le != nil && le.Code != "" {
 		code = le.Code
@@ -294,7 +299,7 @@ func (p *Provider) recordLoadError(err error, fallbackDetails []core.Detail) err
 	return &core.Error{Code: code, Message: message, Cause: cause}
 }
 
-func (p *Provider) recordFailure(state core.State, message string, details []core.Detail) {
+func (p *Provider) recordFailure(state core.State, message string, details []core.Detail, newSecret string) {
 	if state == "" {
 		state = core.StateDegraded
 	}
@@ -302,15 +307,20 @@ func (p *Provider) recordFailure(state core.State, message string, details []cor
 		state = core.StateDegraded
 	}
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	secret := ""
 	if p.snapshot != nil {
 		secret = p.snapshot.Endpoint.APIKey
 	}
+	message = sanitizeKeys(message, secret, newSecret)
 	p.snapshot = nil
 	p.state = state
 	p.message = truncateText(message)
 	p.account = ""
-	p.details = append([]core.Detail(nil), sanitizeDetails(details, secret)...)
+	p.details = append([]core.Detail(nil), sanitizeDetails(details, secret, newSecret)...)
 	p.mu.Unlock()
 }
 
@@ -573,17 +583,23 @@ func httpStatusErrorCode(status int) core.ErrorCode {
 	}
 }
 
-func sanitizeDetails(details []core.Detail, secret string) []core.Detail {
+func sanitizeDetails(details []core.Detail, secrets ...string) []core.Detail {
 	out := make([]core.Detail, len(details))
 	for i, d := range details {
-		out[i] = core.Detail{Label: sanitizeText(d.Label, secret), Value: sanitizeText(d.Value, secret)}
+		out[i] = core.Detail{Label: sanitizeKeys(d.Label, secrets...), Value: sanitizeKeys(d.Value, secrets...)}
 	}
 	return out
 }
 
 func sanitizeText(s, secret string) string {
-	if secret != "" {
-		s = strings.ReplaceAll(s, secret, "[redacted]")
+	return sanitizeKeys(s, secret)
+}
+
+func sanitizeKeys(s string, secrets ...string) string {
+	for _, secret := range secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
 	}
 	s = bearerPattern.ReplaceAllString(s, "Bearer [redacted]")
 	s = jsonSecretPattern.ReplaceAllString(s, `${1}[redacted]${3}`)
