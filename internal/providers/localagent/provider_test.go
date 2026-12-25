@@ -1,0 +1,414 @@
+package localagent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/lishuangquan/model-proxy/internal/core"
+)
+
+type testSource struct {
+	mu     sync.Mutex
+	snap   Snapshot
+	err    error
+	fields []core.ConfigField
+	cfg    json.RawMessage
+	loads  int
+	sets   int
+}
+
+func (s *testSource) Load(context.Context) (Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loads++
+	if s.err != nil {
+		return s.snap, s.err
+	}
+	out := s.snap
+	out.Models = append([]core.Model(nil), s.snap.Models...)
+	out.Details = append([]core.Detail(nil), s.snap.Details...)
+	return out, nil
+}
+
+func (s *testSource) ConfigFields() []core.ConfigField { return s.fields }
+func (s *testSource) GetConfig() json.RawMessage       { return s.cfg }
+func (s *testSource) SetConfig(_ context.Context, raw json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sets++
+	s.cfg = append(json.RawMessage(nil), raw...)
+	return nil
+}
+
+func testSnapshot(base string) Snapshot {
+	return Snapshot{
+		Models:   []core.Model{{ID: "m1", Name: "Model One", Capabilities: core.ModelCapabilities{Tools: true}}},
+		Endpoint: Endpoint{Protocol: ProtocolOpenAIChat, BaseURL: base, APIKey: "secret-token-12345"},
+		Account:  "local",
+		Details:  []core.Detail{{Label: "配置", Value: "fixture"}, {Label: "模型数", Value: "1"}},
+	}
+}
+
+func TestProviderWarmStatusModelsAndReload(t *testing.T) {
+	src := &testSource{snap: testSnapshot("http://127.0.0.1:1")}
+	p := New(core.Meta{ID: "dsh", Name: "DSH"}, http.DefaultClient, src)
+	if got := p.Status(context.Background()).State; got != core.StateUnavailable {
+		t.Fatalf("initial state = %q", got)
+	}
+	if err := p.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st := p.Status(context.Background())
+	if st.State != core.StateReady || st.Account != "local" || len(st.Details) != 2 || st.Message != "" {
+		t.Fatalf("ready status = %#v", st)
+	}
+	cat, err := p.Models(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.Models) != 1 || cat.Models[0].ID != "m1" || cat.Source != core.SourceLive {
+		t.Fatalf("catalog = %#v", cat)
+	}
+	cat.Models[0].ID = "mutated"
+	again, _ := p.Models(context.Background())
+	if again.Models[0].ID != "m1" {
+		t.Fatal("Models returned an alias of the stored snapshot")
+	}
+
+	src.mu.Lock()
+	src.snap.Models = []core.Model{{ID: "m2"}}
+	src.mu.Unlock()
+	again, err = p.Models(context.Background())
+	if err != nil || again.Models[0].ID != "m2" {
+		t.Fatalf("reloaded catalog = %#v, err=%v", again, err)
+	}
+
+	src.mu.Lock()
+	src.err = LoadErrorf(core.StateNeedsLogin, "settings have no token")
+	src.mu.Unlock()
+	if err := p.Warm(context.Background()); err == nil {
+		t.Fatal("Warm succeeded with missing login")
+	} else {
+		var ce *core.Error
+		if !errors.As(err, &ce) || ce.Code != core.CodeNeedsLogin {
+			t.Fatalf("Warm error = %v", err)
+		}
+	}
+	st = p.Status(context.Background())
+	if st.State != core.StateNeedsLogin || st.Message != "settings have no token" || st.Account != "" {
+		t.Fatalf("login status = %#v", st)
+	}
+	if _, err := p.Models(context.Background()); err == nil {
+		t.Fatal("Models returned a stale catalogue after failed reload")
+	}
+}
+
+func TestProviderConfigurableAndDiagnose(t *testing.T) {
+	src := &testSource{
+		snap:   testSnapshot("http://127.0.0.1:1"),
+		fields: []core.ConfigField{{Name: "home", Label: "配置目录", Type: "string"}},
+		cfg:    json.RawMessage(`{"home":"before"}`),
+	}
+	p := New(core.Meta{ID: "x"}, nil, src)
+	if fields := p.ConfigFields(); len(fields) != 1 || fields[0].Name != "home" {
+		t.Fatalf("fields = %#v", fields)
+	}
+	if got := string(p.GetConfig()); got != `{"home":"before"}` {
+		t.Fatalf("GetConfig = %s", got)
+	}
+	if err := p.SetConfig(context.Background(), json.RawMessage(`{"home":"after"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if src.sets != 1 || string(src.cfg) != `{"home":"after"}` {
+		t.Fatalf("SetConfig did not delegate: %d %s", src.sets, src.cfg)
+	}
+	if err := p.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if details := p.Diagnose(context.Background()); len(details) != 2 || details[0].Value != "fixture" {
+		t.Fatalf("diagnose = %#v", details)
+	}
+	src.mu.Lock()
+	src.err = LoadErrorf(core.StateDegraded, "bad local config")
+	src.mu.Unlock()
+	_ = p.Warm(context.Background())
+	details := p.Diagnose(context.Background())
+	if len(details) == 0 || details[len(details)-1].Label != "最近错误" {
+		t.Fatalf("diagnose after error = %#v", details)
+	}
+
+	_ = p.Close()
+	if st := p.Status(context.Background()); st.State != core.StateUnavailable {
+		t.Fatalf("status after Close = %#v", st)
+	}
+}
+
+func TestProviderRejectsEmptySnapshot(t *testing.T) {
+	snap := testSnapshot("http://127.0.0.1:1")
+	snap.Models = nil
+	p := New(core.Meta{ID: "x"}, nil, &testSource{snap: snap})
+	err := p.Warm(context.Background())
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != core.CodeUnsupported {
+		t.Fatalf("error = %v", err)
+	}
+	if st := p.Status(context.Background()); st.State != core.StateDegraded || st.Message == "" {
+		t.Fatalf("status = %#v", st)
+	}
+}
+
+func TestUpstreamURL(t *testing.T) {
+	cases := []struct {
+		protocol Protocol
+		base     string
+		want     string
+	}{
+		{ProtocolOpenAIChat, "https://router.example", "https://router.example/v1/chat/completions"},
+		{ProtocolOpenAIChat, "https://router.example/v1/", "https://router.example/v1/chat/completions"},
+		{ProtocolAnthropic, "https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic/v1/messages"},
+		{ProtocolAnthropic, "https://api.anthropic.com/v1", "https://api.anthropic.com/v1/messages"},
+		{ProtocolResponses, "https://api.deepseek.com/", "https://api.deepseek.com/responses"},
+		{ProtocolResponses, "http://127.0.0.1:1234/api/v1", "http://127.0.0.1:1234/api/v1/responses"},
+	}
+	for _, tc := range cases {
+		got, err := upstreamURL(tc.protocol, tc.base)
+		if err != nil || got != tc.want {
+			t.Errorf("upstreamURL(%q, %q) = %q, %v; want %q", tc.protocol, tc.base, got, err, tc.want)
+		}
+	}
+	for _, base := range []string{"", "not-a-url", "ftp://host/file"} {
+		if _, err := upstreamURL(ProtocolOpenAIChat, base); err == nil {
+			t.Errorf("upstreamURL accepted %q", base)
+		}
+	}
+	if _, err := upstreamURL("unknown", "https://host"); err == nil {
+		t.Fatal("upstreamURL accepted unknown protocol")
+	}
+}
+
+func streamBody(w http.ResponseWriter, text string, finish string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = io.WriteString(w, text)
+	if finish != "" {
+		_, _ = io.WriteString(w, finish)
+	}
+}
+
+func TestProviderChatDispatchesThreeProtocols(t *testing.T) {
+	cases := []struct {
+		name      string
+		protocol  Protocol
+		basePath  string
+		auth      AuthMode
+		wantPath  string
+		handler   func(*testing.T, *http.Request) string
+		bodyCheck func(*testing.T, map[string]any)
+	}{
+		{
+			name: "openai chat", protocol: ProtocolOpenAIChat, wantPath: "/v1/chat/completions", auth: AuthBearer,
+			handler: func(t *testing.T, r *http.Request) string {
+				if got := r.Header.Get("Authorization"); got != "Bearer secret-token-12345" {
+					t.Errorf("Authorization = %q", got)
+				}
+				return "data: {\"id\":\"c1\",\"model\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+					"data: {\"id\":\"c1\",\"model\":\"m1\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+					"data: [DONE]\n\n"
+			},
+			bodyCheck: func(t *testing.T, body map[string]any) {
+				if body["stream"] != true || body["model"] != "m1" {
+					t.Errorf("openai body = %#v", body)
+				}
+			},
+		},
+		{
+			name: "anthropic", protocol: ProtocolAnthropic, basePath: "/anthropic", wantPath: "/anthropic/v1/messages", auth: AuthXAPIKey,
+			handler: func(t *testing.T, r *http.Request) string {
+				if got := r.Header.Get("x-api-key"); got != "secret-token-12345" {
+					t.Errorf("x-api-key = %q", got)
+				}
+				if got := r.Header.Get("Authorization"); got != "" {
+					t.Errorf("unexpected Authorization = %q", got)
+				}
+				if got := r.Header.Get("anthropic-version"); got != "2023-06-01" {
+					t.Errorf("anthropic-version = %q", got)
+				}
+				return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"m1\"}}\n\n" +
+					"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n" +
+					"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+					"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" +
+					"data: {\"type\":\"message_stop\"}\n\n"
+			},
+			bodyCheck: func(t *testing.T, body map[string]any) {
+				if body["stream"] != true || body["max_tokens"].(float64) < 1 {
+					t.Errorf("anthropic body = %#v", body)
+				}
+			},
+		},
+		{
+			name: "responses", protocol: ProtocolResponses, basePath: "/v1", wantPath: "/v1/responses", auth: AuthBearer,
+			handler: func(t *testing.T, r *http.Request) string {
+				if got := r.Header.Get("Authorization"); got != "Bearer secret-token-12345" {
+					t.Errorf("Authorization = %q", got)
+				}
+				return "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"m1\"}}\n\n" +
+					"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n" +
+					"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n"
+			},
+			bodyCheck: func(t *testing.T, body map[string]any) {
+				if body["stream"] != true || body["store"] != false || body["model"] != "m1" {
+					t.Errorf("responses body = %#v", body)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tc.wantPath {
+					t.Errorf("path = %q, want %q", r.URL.Path, tc.wantPath)
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read body: %v", err)
+				}
+				var decoded map[string]any
+				if err := json.Unmarshal(body, &decoded); err != nil {
+					t.Errorf("decode body: %v", err)
+				}
+				tc.bodyCheck(t, decoded)
+				streamBody(w, tc.handler(t, r), "")
+			}))
+			defer srv.Close()
+			snap := testSnapshot(srv.URL + tc.basePath)
+			snap.Endpoint.Protocol = tc.protocol
+			snap.Endpoint.Auth = tc.auth
+			p := New(core.Meta{ID: "x"}, srv.Client(), &testSource{snap: snap})
+			if err := p.Warm(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			var events []core.StreamEvent
+			if err := p.Chat(context.Background(), core.ChatRequest{Model: "m1"}, func(e core.StreamEvent) error {
+				events = append(events, e)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(events) < 3 || events[0].Kind != core.EventStart || events[len(events)-1].Kind != core.EventFinish {
+				t.Fatalf("events = %#v", events)
+			}
+			foundText := false
+			for _, e := range events {
+				if e.Kind == core.EventTextDelta && e.Text == "hi" {
+					foundText = true
+				}
+			}
+			if !foundText {
+				t.Fatalf("missing text event: %#v", events)
+			}
+		})
+	}
+}
+
+func TestProviderChatHTTPErrorCodesAndRedaction(t *testing.T) {
+	cases := []struct {
+		status int
+		code   core.ErrorCode
+	}{
+		{http.StatusUnauthorized, core.CodeNeedsLogin},
+		{http.StatusPaymentRequired, core.CodeRateLimited},
+		{http.StatusTooManyRequests, core.CodeRateLimited},
+		{http.StatusForbidden, core.CodePermission},
+		{http.StatusBadRequest, core.CodeInvalidRequest},
+		{http.StatusUnprocessableEntity, core.CodeInvalidRequest},
+		{http.StatusNotFound, core.CodeNotFound},
+		{http.StatusInternalServerError, core.CodeUpstreamUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, `{"error":{"message":"bad secret-token-12345 Bearer abc ?token=xyz sk-abcdef"}}`)
+			}))
+			defer srv.Close()
+			snap := testSnapshot(srv.URL)
+			p := New(core.Meta{ID: "x"}, srv.Client(), &testSource{snap: snap})
+			if err := p.Warm(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			err := p.Chat(context.Background(), core.ChatRequest{Model: "m1"}, func(core.StreamEvent) error { return nil })
+			var ce *core.Error
+			if !errors.As(err, &ce) || ce.Code != tc.code {
+				t.Fatalf("error = %v, want %q", err, tc.code)
+			}
+			for _, needle := range []string{"secret-token-12345", "Bearer abc", "?token=xyz", "sk-abcdef"} {
+				if strings.Contains(err.Error(), needle) || strings.Contains(p.Status(context.Background()).Message, needle) {
+					t.Fatalf("error leaked %q: %v", needle, err)
+				}
+			}
+		})
+	}
+}
+
+func TestProviderChatCanceledAndEmitFailure(t *testing.T) {
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	p := New(core.Meta{ID: "x"}, srv.Client(), &testSource{snap: testSnapshot(srv.URL)})
+	if err := p.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- p.Chat(ctx, core.ChatRequest{Model: "m1"}, func(core.StreamEvent) error { return nil })
+	}()
+	<-started
+	cancel()
+	err := <-errCh
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled error = %v", err)
+	}
+
+	// The server sends one text delta; the caller's sink stops and that error must be returned.
+	streamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		streamBody(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"model\":\"m1\"}}\n\n"+
+			"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n", "")
+	}))
+	defer streamSrv.Close()
+	snap := testSnapshot(streamSrv.URL)
+	snap.Endpoint.Protocol = ProtocolResponses
+	p = New(core.Meta{ID: "x"}, streamSrv.Client(), &testSource{snap: snap})
+	_ = p.Warm(context.Background())
+	sentinel := errors.New("sink stopped")
+	err = p.Chat(context.Background(), core.ChatRequest{Model: "m1"}, func(core.StreamEvent) error { return sentinel })
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("sink error = %v", err)
+	}
+}
+
+func TestSanitizeText(t *testing.T) {
+	in := "Bearer abc.def x-api-key: topsecret ?token=inline sk-123456"
+	got := sanitizeText(in, "abc.def")
+	for _, bad := range []string{"abc.def", "topsecret", "inline", "sk-123456"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("sanitized text still contains %q: %q", bad, got)
+		}
+	}
+}
