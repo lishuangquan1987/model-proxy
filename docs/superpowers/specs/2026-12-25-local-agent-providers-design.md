@@ -35,11 +35,14 @@ DSH 的 WorkBuddy 连接器提供的模型继续由已有的 `/workbuddy` 提供
 路径优先级为 provider 配置覆盖 → 对应应用的环境变量 → 平台默认用户目录。配置读取是本地只读操作，
 不做网络探测。默认路径：
 
-- DSH：`DSH_HOME`（默认 `~/.dsh`）+ `profiles/<DSH_PROFILE 或 desktop>/cordis.patch.yml`，
-  凭据从 `<DSH_HOME>/.credentials.yaml` 的 `refs` 按 `apiKeyEnv` 名称解析；refs 优先于进程环境变量。
-  读取 `@deepseek-ai/dsh-llm-pi-ai` 的 `providers`，以及 `@deepseek-ai/dsh-llm-pi-ai/provider` 路由行。
+- DSH：`DSH_HOME`（默认 `~/.dsh`）+ `profiles/<DSH_PROFILE 或 desktop>/cordis.patch.yml` 与更高优先级的
+  `<DSH_HOME>/cordis.patch.yml`；凭据从 `<DSH_HOME>/.credentials.yaml` 的 `refs` 按 `apiKeyEnv` 名称解析；
+  refs 优先于进程环境变量。读取 `@deepseek-ai/dsh-llm-pi-ai` 的 `providers` 字典（每次声明整体替换上一层）
+  与 `@deepseek-ai/dsh-llm-pi-ai/provider` 路由行（组合顺序上覆盖同路由）。不读取基础 bundle 或 CLI overlay。
   v1 只支持 `api: openai-completions`；其它 `api` 明确报不支持。模型元数据取 `id/name/contextWindow/
-  maxTokens/input/reasoningEfforts`，缺省能力保守处理。
+  maxTokens/input/reasoningEfforts`（reasoningEfforts 的 wire value 作为公开档位；false 表示无推理），
+  缺省容量按 DSH 默认 1,000,000 / 128,000。`disabled`、`headers`、`compat` 等未建模字段见实现文档的
+  范围限制。
 - Claude Code：`CLAUDE_CONFIG_DIR`（默认 `~/.claude`）下的 `settings.json`。读取 `env.ANTHROPIC_BASE_URL`、
   `ANTHROPIC_AUTH_TOKEN` 或 `ANTHROPIC_API_KEY`，以及配置的模型 ID。存在 `ANTHROPIC_BASE_URL` 时才接入；
   只支持显式配置的 API 通道，不读取 OAuth/keychain。`ANTHROPIC_AUTH_TOKEN` 使用 Bearer 鉴权，
@@ -57,7 +60,8 @@ provider 配置可以覆盖读取位置：`dsh` 支持 `home`、`profile`，`cla
 
 ## 上游协议
 
-- DSH 的 `openai-completions` 复用现有 `internal/wire/openai` 的请求编码与 SSE 解码。
+- DSH 的 `openai-completions` 复用现有 `internal/wire/openai` 的请求编码与 SSE 解码；在配置的 base URL
+  后直接追加 `/chat/completions`，不自动补 `/v1`（与 OpenAI SDK/DSH 行为一致）。
 - 新增 `internal/wire/anthropic`：将 `core.ChatRequest` 编成 Anthropic Messages 流式请求，并把 SSE
   转成统一事件。保留 system、图片、工具与 tool_result、thinking/signature；输出文本、推理、工具调用与
   结束原因。上游缺少 `max_tokens` 时使用 4096；thinking budget 与它满足 Anthropic 的约束。
@@ -96,7 +100,8 @@ Configurable`：
 - 真实 E2E：用当前 DSH、Claude Code、Codex 配置分别通过 `/dsh/v1`、`/claude-code/v1`、`/codex/v1`
   发起一个小的 OpenAI 或 Anthropic 协议请求，验证流式响应与模型列表；不打印凭据。WorkBuddy 仍保持可用。
 - 全量 `gofmt`、`go vet ./...`、`go test ./... -count=1 -timeout 10m`，随后进行独立审查；更新设计文档与
-  README 中 provider 表和接入示例。
+  README 中 provider 表和接入示例。最终实现与上述收敛规则的偏差、真实 E2E 证据和已知非阻断边界记录在
+  `docs/design/providers/local-agents.md` 与 `HANDOFF.md`。
 
 ## 非目标
 

@@ -2,16 +2,16 @@
 
 把本机已登录应用的模型，暴露成 **OpenAI / Anthropic 兼容**接口，供其他 Agent 使用。
 
-> 当前处于**实现阶段**：M1+M2 数据面（OpenAI/Anthropic 协议、WorkBuddy provider、Gin 服务与消耗统计）和软件更新基础设施（签名更新源、更新 API、发布流水线）已实现；M3 桌面主窗口/设置页/应用内更新接线已落地并经两轮独立审查合并（Provider 启停等其余管理端点待后续增量）。已发布 `v0.1.0`、`v0.2.0`、`v0.2.1`、`v0.2.2`、`v0.2.3`、`v0.2.4`；Windows 安装版已完成 v0.2.2→v0.2.3 的自动检查→镜像下载→Ed25519 验签→替换→重启与失败回滚 E2E，以及 v0.2.2→v0.2.4 的真实更新窗口按钮链路和托盘/设置/主题交互验证（开源 Pillow+Win32 系统输入，非 CUA；详见 [软件更新](docs/design/updates.md) §12/§13）。真实 Claude Code 多轮工具调用通过；默认 adaptive thinking 未映射、非空 thinking signature 往返未验证（见 [核心接口](docs/design/interfaces.md) §8），协议兼容问题本轮按要求未继续验证。
+> 当前处于**实现阶段**：M1+M2 数据面（OpenAI/Anthropic 协议、WorkBuddy provider、Gin 服务与消耗统计）和软件更新基础设施（签名更新源、更新 API、发布流水线）已实现；M3 桌面主窗口/设置页/应用内更新接线已落地并经两轮独立审查合并（Provider 启停等其余管理端点待后续增量）。已发布 `v0.1.0`、`v0.2.0`、`v0.2.1`、`v0.2.2`、`v0.2.3`、`v0.2.4`；Windows 安装版已完成 v0.2.2→v0.2.3 的自动检查→镜像下载→Ed25519 验签→替换→重启与失败回滚 E2E，以及 v0.2.2→v0.2.4 的真实更新窗口按钮链路和托盘/设置/主题交互验证（开源 Pillow+Win32 系统输入，非 CUA；详见 [软件更新](docs/design/updates.md) §12/§13）。真实 Claude Code 多轮工具调用通过；默认 adaptive thinking 未映射、非空 thinking signature 往返未验证（见 [核心接口](docs/design/interfaces.md) §8），协议兼容问题本轮按要求未继续验证。**本地智能体 provider（`dsh`、`claude-code`、`codex`）已实现并通过当前本机配置的真实模型列表、流式/非流式与工具调用 E2E；该分支功能尚未发布为安装版**，见 [本地智能体 provider](docs/design/providers/local-agents.md)。
 
 ## 它解决什么问题
 
-很多本地客户端（WorkBuddy、以后的 Coder 等）已经在本机登录，并自带一批可用模型，但没有对外提供标准的模型 API。`model-proxy` 做五件事：
+很多本地客户端（WorkBuddy、DeepSeek Harness、Claude Code、Codex 等）已经在本机登录或配置了可用模型，但没有对外提供标准的模型 API。`model-proxy` 做五件事：
 
 1. **读取本机登录态**：直接复用本机客户端的登录凭据，不需要另外申请 API Key；
 2. **协议兼容**：对 Agent 同时提供 OpenAI 与 Anthropic 两种协议；
 3. **可视化管理**：用 Go + Gin + MyGo（`mygo-antdesign v2.0.0-rc.2`）做一个桌面客户端，布局参考 JetBrains Toolbox App；每个 provider 可单独启用/禁用，点开就能看到状态、模型、接入方式和日志；
-4. **本地发现**：自动探测本机已安装的模型来源（WorkBuddy、coder、codex 等），按状态展示并按需启用；
+4. **本地模型来源**：除了 WorkBuddy 登录态，还可读取 DeepSeek Harness、Claude Code、Codex 当前显式配置的模型与端点，按统一 provider 展示；
 5. **消耗统计**：按请求内容和实际输出本地统计输入/输出 token（不读取上游 usage，但对客户端按本地口径合成标准 `usage` 字段），支持按日、provider、模型、协议汇总。
 
 对 Agent 来说就是**免 Key**：OpenAI / Anthropic SDK 里必填的 `api_key` 随便填一个占位符即可，真正的登录凭据只留在本机代理里，不会暴露给客户端。
@@ -32,6 +32,7 @@
 | 界面布局 | 参考 JetBrains Toolbox：左侧导航 + Provider 列表（逐个启用/禁用），右侧为选中项详情；UI 经 `/api/*` 调用；关窗隐藏到托盘，Gin 继续服务 |
 | 软件更新 | MyGo 内置签名更新（`mygo.Updater`）：GitHub Releases 发布、差量更新、验签与失败回滚；M3 已接入桌面设置页；v0.2.2→v0.2.3 自动更新/回滚 E2E、v0.2.2→v0.2.4 更新窗口按钮与 `App.Relaunch` 真实交互已完成（2026-12-25，v0.2.4） |
 | 首个 provider | `workbuddy`（WorkBuddy 桌面端，**v1 仅国内版**） |
+| 本地智能体 provider | `dsh`（DeepSeek Harness）、`claude-code`（Claude Code）、`codex`（Codex）：只做模型调用，读取当前显式 API 配置，不借用 CLI 工具或 OAuth 登录态，见 [本地智能体 provider](docs/design/providers/local-agents.md) |
 
 ## 入口一览
 
@@ -48,9 +49,14 @@ http://127.0.0.1:5678/workbuddy/v1/chat/completions
 http://127.0.0.1:5678/workbuddy/v1/messages
 http://127.0.0.1:5678/workbuddy/v1/messages/count_tokens
 http://127.0.0.1:5678/workbuddy/v1/models
+
+# 本地智能体 provider（同样的标准协议，前缀换成 dsh / claude-code / codex）
+http://127.0.0.1:5678/dsh/v1/models
+http://127.0.0.1:5678/claude-code/v1/messages
+http://127.0.0.1:5678/codex/v1/chat/completions
 ```
 
-以后加 `coder`，自然多出 `/coder/v1/...`，无需改协议代码和 UI 页面。
+新增 provider 只需注册 `/{provider}/v1/...` 前缀，协议转换、日志与 UI 无需改动；三个本地智能体 provider 的配置、模型来源与范围限制见 [本地智能体 provider](docs/design/providers/local-agents.md)。
 
 ## 文档索引
 
@@ -66,6 +72,7 @@ http://127.0.0.1:5678/workbuddy/v1/models
 - [界面与交互](docs/design/ui.md)：Toolbox 式布局、Provider 启用/禁用、详情页、状态同步与验收
 - [软件更新](docs/design/updates.md)：MyGo 签名更新机制、密钥与发布流程、应用内接入与回滚
 - [WorkBuddy Provider](docs/design/providers/workbuddy.md)：登录凭据、AAD 逐字节定义与测试向量、上游协议与差异隔离
+- [本地智能体 provider](docs/design/providers/local-agents.md)：DSH / Claude Code / Codex 的配置读取、上游协议、能力与限制
 
 ## 参考与致谢
 

@@ -1,6 +1,6 @@
 # 本地应用发现
 
-桌面客户端除了读取已配置的 provider，还应该能发现本机安装了哪些模型来源，例如 WorkBuddy、coder、codex 等。用户不需要手填凭据路径；界面上直接展示“已安装且可用”“已安装未登录”“已安装但暂未支持”。
+桌面客户端除了读取已配置的 provider，还应该能发现本机安装了哪些模型来源，例如 WorkBuddy 等。用户不需要手填凭据路径；界面上直接展示“已安装且可用”“已安装未登录”“已安装但暂未支持”。（当前 `dsh` / `claude-code` / `codex` 是按显式配置直接接入的 provider，不参与本页的自动发现；见 [本地智能体 provider](providers/local-agents.md)。）
 
 > 本文已按 [澄清结论](../clarifications.md) 定稿：A17、A24、A25 等结论已体现在探测与状态规则中。v1 仅接入 WorkBuddy 国内版，国际版后续再支持。
 
