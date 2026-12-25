@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/lishuangquan/model-proxy/internal/server"
 )
 
 func TestMain(m *testing.M) {
@@ -22,7 +24,7 @@ func TestRunVersionAndHelp(t *testing.T) {
 	if err := run([]string{"--version"}, &stdout, &stderr); err != nil {
 		t.Fatalf("--version: %v", err)
 	}
-	if got := strings.TrimSpace(stdout.String()); got != "model-proxy 0.1.0" {
+	if got := strings.TrimSpace(stdout.String()); got != "model-proxy "+server.Version {
 		t.Fatalf("--version stdout = %q", got)
 	}
 
