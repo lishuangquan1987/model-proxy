@@ -99,7 +99,8 @@ func EncodeChatRequest(req core.ChatRequest) ([]byte, error) {
 			if len(bytes.TrimSpace(schema)) == 0 {
 				schema = json.RawMessage(`{}`)
 			}
-			if !json.Valid(schema) {
+			trimmed := bytes.TrimSpace(schema)
+			if !json.Valid(trimmed) || trimmed[0] != '{' {
 				return nil, invalidRequest("invalid JSON schema for tool " + t.Name)
 			}
 			body.Tools = append(body.Tools, requestTool{
@@ -121,6 +122,15 @@ func EncodeChatRequest(req core.ChatRequest) ([]byte, error) {
 	}
 	body.Thinking = thinking
 	if thinking != nil {
+		if req.ToolChoice != nil && (req.ToolChoice.Mode == core.ToolChoiceRequired || req.ToolChoice.Mode == core.ToolChoiceTool) {
+			return nil, invalidRequest("thinking does not support forced tool_choice")
+		}
+		if req.TopK != nil {
+			return nil, invalidRequest("thinking does not support top_k")
+		}
+		if req.TopP != nil && *req.TopP != 1 {
+			return nil, invalidRequest("thinking does not support top_p other than 1")
+		}
 		one := 1.0
 		body.Temperature = &one
 	}
@@ -142,6 +152,9 @@ func encodeSystem(m core.Message) ([]map[string]any, error) {
 		if p.Type != core.PartText {
 			return nil, invalidRequest("system messages only support text parts")
 		}
+		if p.Text == "" {
+			continue
+		}
 		out = append(out, map[string]any{"type": "text", "text": p.Text})
 	}
 	return out, nil
@@ -152,6 +165,9 @@ func encodeContent(parts []core.Part) ([]any, error) {
 	for _, p := range parts {
 		switch p.Type {
 		case core.PartText:
+			if p.Text == "" {
+				continue
+			}
 			out = append(out, map[string]any{"type": "text", "text": p.Text})
 		case core.PartImage:
 			if p.Image == nil {
@@ -379,6 +395,7 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 		toolCount    int
 		toolsByBlock = map[int]*toolState{}
 		pendingData  []string
+		terminal     bool
 	)
 	start := func(id, model string) error {
 		if started {
@@ -402,6 +419,9 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 		var ev sseEvent
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
 			return fmt.Errorf("anthropic SSE: %w", err)
+		}
+		if ev.Error.Type != "" || ev.Error.Message != "" {
+			return anthropicStreamError(ev.Error.Type, ev.Error.Message)
 		}
 		switch ev.Type {
 		case "message_start":
@@ -469,6 +489,7 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 				stopSequence = *ev.Delta.StopSequence
 			}
 		case "message_stop":
+			terminal = true
 			return finish()
 		case "error":
 			return anthropicStreamError(ev.Error.Type, ev.Error.Message)
@@ -485,6 +506,9 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 					return err
 				}
 				pendingData = nil
+				if terminal {
+					return nil
+				}
 			}
 		} else if strings.HasPrefix(trimmed, "data:") {
 			pendingData = append(pendingData, strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")))
@@ -501,7 +525,10 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 			return err
 		}
 	}
-	return finish()
+	if !terminal {
+		return &core.Error{Code: core.CodeUpstreamUnavailable, Message: "anthropic SSE: stream ended before message_stop"}
+	}
+	return nil
 }
 
 func anthropicFinish(reason, stopSequence string) (core.FinishReason, string) {
@@ -531,6 +558,8 @@ func anthropicStreamError(kind, message string) error {
 	case "not_found_error":
 		code = core.CodeNotFound
 	case "rate_limit_error":
+		code = core.CodeRateLimited
+	case "billing_error":
 		code = core.CodeRateLimited
 	case "overloaded_error", "api_error":
 		code = core.CodeUpstreamUnavailable

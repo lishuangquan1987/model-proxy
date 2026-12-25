@@ -39,7 +39,6 @@ func TestEncodeChatRequestMessagesToolsAndThinking(t *testing.T) {
 		TopP:        &topP,
 		TopK:        &topK,
 		Stop:        []string{"END"},
-		Reasoning:   &core.Reasoning{BudgetTokens: 2048},
 		Messages: []core.Message{
 			{Role: core.RoleSystem, Parts: []core.Part{{Type: core.PartText, Text: "sys one"}}},
 			{Role: core.RoleDeveloper, Parts: []core.Part{{Type: core.PartText, Text: "sys two"}}},
@@ -74,7 +73,7 @@ func TestEncodeChatRequestMessagesToolsAndThinking(t *testing.T) {
 	if got["model"] != "deepseek-v4-pro" || got["stream"] != true {
 		t.Fatalf("model/stream = %v/%v", got["model"], got["stream"])
 	}
-	if numbers(t, got["max_tokens"]) != 4096 || numbers(t, got["temperature"]) != 1 {
+	if numbers(t, got["max_tokens"]) != 4096 || numbers(t, got["temperature"]) != 0.3 {
 		t.Fatalf("max_tokens/temperature = %v/%v", got["max_tokens"], got["temperature"])
 	}
 	if got["top_p"] != 0.9 || numbers(t, got["top_k"]) != 20 {
@@ -121,9 +120,54 @@ func TestEncodeChatRequestMessagesToolsAndThinking(t *testing.T) {
 	if tools[0].(map[string]any)["input_schema"] == nil || got["tool_choice"].(map[string]any)["type"] != "auto" {
 		t.Fatalf("tools/tool_choice = %#v / %#v", tools, got["tool_choice"])
 	}
-	thinking := got["thinking"].(map[string]any)
-	if thinking["type"] != "enabled" || numbers(t, thinking["budget_tokens"]) != 2048 {
-		t.Fatalf("thinking = %#v", thinking)
+}
+
+func TestEncodeChatRequestThinkingBudgetAndConstraints(t *testing.T) {
+	maxTokens := 4096
+	base := core.ChatRequest{
+		Model:     "m",
+		MaxTokens: &maxTokens,
+		Reasoning: &core.Reasoning{BudgetTokens: 2048},
+	}
+	b, err := EncodeChatRequest(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]any{}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["thinking"].(map[string]any)["type"] != "enabled" ||
+		numbers(t, got["thinking"].(map[string]any)["budget_tokens"]) != 2048 ||
+		numbers(t, got["temperature"]) != 1 {
+		t.Fatalf("thinking request = %#v", got)
+	}
+
+	topP := 0.9
+	invalid := base
+	invalid.TopP = &topP
+	if _, err := EncodeChatRequest(invalid); err == nil {
+		t.Fatal("thinking + top_p=0.9 succeeded")
+	}
+	topK := 20
+	invalid = base
+	invalid.TopK = &topK
+	if _, err := EncodeChatRequest(invalid); err == nil {
+		t.Fatal("thinking + top_k succeeded")
+	}
+	invalid = base
+	invalid.Tools = []core.Tool{{Name: "weather", Schema: json.RawMessage(`{"type":"object"}`)}}
+	invalid.ToolChoice = &core.ToolChoice{Mode: core.ToolChoiceRequired}
+	if _, err := EncodeChatRequest(invalid); err == nil {
+		t.Fatal("thinking + required tool choice succeeded")
+	}
+	invalid.ToolChoice = &core.ToolChoice{Mode: core.ToolChoiceTool, Name: "weather"}
+	if _, err := EncodeChatRequest(invalid); err == nil {
+		t.Fatal("thinking + named tool choice succeeded")
+	}
+	invalid.ToolChoice = &core.ToolChoice{Mode: core.ToolChoiceAuto}
+	if _, err := EncodeChatRequest(invalid); err != nil {
+		t.Fatalf("thinking + auto tool choice: %v", err)
 	}
 }
 
@@ -169,7 +213,6 @@ func TestEncodeChatRequestToolChoiceAndEffort(t *testing.T) {
 	req := core.ChatRequest{
 		Model:      "m",
 		MaxTokens:  &maxTokens,
-		Reasoning:  &core.Reasoning{Effort: "high"},
 		Tools:      []core.Tool{{Name: "weather", Schema: json.RawMessage(`{"type":"object"}`)}},
 		ToolChoice: &core.ToolChoice{Mode: core.ToolChoiceTool, Name: "weather"},
 	}
@@ -184,15 +227,9 @@ func TestEncodeChatRequestToolChoiceAndEffort(t *testing.T) {
 	if got["tool_choice"].(map[string]any)["type"] != "tool" || got["tool_choice"].(map[string]any)["name"] != "weather" {
 		t.Fatalf("tool_choice = %#v", got["tool_choice"])
 	}
-	if numbers(t, got["thinking"].(map[string]any)["budget_tokens"]) != 3072 {
-		t.Fatalf("thinking = %#v", got["thinking"])
-	}
-	if req.Reasoning.Effort != "high" {
-		t.Fatal("encoder modified caller request")
-	}
-
 	none := &core.ToolChoice{Mode: core.ToolChoiceNone}
 	req.ToolChoice = none
+	req.Reasoning = &core.Reasoning{Effort: "high"}
 	b, err = EncodeChatRequest(req)
 	if err != nil {
 		t.Fatal(err)
@@ -204,7 +241,14 @@ func TestEncodeChatRequestToolChoiceAndEffort(t *testing.T) {
 	if _, ok := got["tools"]; ok {
 		t.Fatalf("tool_choice none must omit tools: %#v", got["tools"])
 	}
+	if numbers(t, got["thinking"].(map[string]any)["budget_tokens"]) != 3072 {
+		t.Fatalf("thinking = %#v", got["thinking"])
+	}
+	if req.Reasoning.Effort != "high" {
+		t.Fatal("encoder modified caller request")
+	}
 
+	req.Reasoning = nil
 	req.ToolChoice = &core.ToolChoice{Mode: core.ToolChoiceRequired}
 	if _, err := EncodeChatRequest(req); err != nil {
 		t.Fatalf("required tool choice: %v", err)
@@ -384,5 +428,75 @@ func TestDecodeSSEErrorEventAndEmitFailure(t *testing.T) {
 	})
 	if !errors.Is(err, sentinel) || calls != 1 {
 		t.Fatalf("emit error = %v, calls=%d", err, calls)
+	}
+}
+
+func TestDecodeSSEMissingMessageStopFails(t *testing.T) {
+	cases := []string{
+		"",
+		`data: {"type":"message_start","message":{"id":"m","model":"x"}}` + "\n\n",
+		`data: {"type":"message_start","message":{"id":"m","model":"x"}}` + "\n\n" +
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}` + "\n\n" +
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}` + "\n\n",
+	}
+	for _, sse := range cases {
+		var events []core.StreamEvent
+		err := DecodeSSE(bufio.NewReader(strings.NewReader(sse)), func(e core.StreamEvent) error {
+			events = append(events, e)
+			return nil
+		})
+		var ce *core.Error
+		if !errors.As(err, &ce) || ce.Code != core.CodeUpstreamUnavailable {
+			t.Fatalf("error = %v", err)
+		}
+		for _, event := range events {
+			if event.Kind == core.EventFinish {
+				t.Fatalf("truncated stream emitted finish: %#v", events)
+			}
+		}
+	}
+}
+
+func TestDecodeSSEAnonymousErrorFrameAndBillingError(t *testing.T) {
+	for _, sse := range []string{
+		`data: {"error":{"message":"waiting for generation timed out"}}` + "\n\n",
+		`data: {"type":"error","error":{"type":"billing_error","message":"insufficient balance"}}` + "\n\n",
+	} {
+		var events []core.StreamEvent
+		err := DecodeSSE(bufio.NewReader(strings.NewReader(sse)), func(e core.StreamEvent) error {
+			events = append(events, e)
+			return nil
+		})
+		var ce *core.Error
+		if !errors.As(err, &ce) {
+			t.Fatalf("error = %v", err)
+		}
+		if len(events) != 0 {
+			t.Fatalf("error frame emitted events: %#v", events)
+		}
+	}
+	err := DecodeSSE(bufio.NewReader(strings.NewReader(
+		`data: {"type":"error","error":{"type":"billing_error","message":"insufficient balance"}}`+"\n\n")),
+		func(core.StreamEvent) error { return nil })
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != core.CodeRateLimited {
+		t.Fatalf("billing error = %v", err)
+	}
+}
+
+func TestEncodeSkipsEmptyTextBlocks(t *testing.T) {
+	req := core.ChatRequest{
+		Model: "m",
+		Messages: []core.Message{
+			{Role: core.RoleSystem, Parts: []core.Part{{Type: core.PartText, Text: ""}, {Type: core.PartText, Text: "keep"}}},
+			{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: ""}, {Type: core.PartText, Text: "hi"}}},
+		},
+	}
+	b, err := EncodeChatRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"text":""`) {
+		t.Fatalf("empty text block was encoded: %s", b)
 	}
 }
