@@ -91,7 +91,7 @@ func TestSourceTargetForRuntime(t *testing.T) {
 	}
 }
 
-func TestManifestChoosesFirstValidMirror(t *testing.T) {
+func TestManifestIgnoresInvalidAndSlowMirrors(t *testing.T) {
 	var fastHits, validHits atomic.Int32
 	htmlStarted := make(chan struct{})
 	var htmlOnce sync.Once
@@ -109,8 +109,8 @@ func TestManifestChoosesFirstValidMirror(t *testing.T) {
 		http.NotFound(w, r)
 	}))
 	defer notFound.Close()
-	// 有效但很慢的镜像：请求会一直挂到上下文取消；只有更快、同样有效的镜像
-	// 才能让 Manifest 返回，因此不会因为它而拖慢检查。
+	// 有效但很慢的镜像：请求会一直挂到上下文取消；Manifest 等 RankGrace 后
+	// 就采用已收到的合法清单，不会因为它而拖慢检查。
 	slowValid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
@@ -120,8 +120,7 @@ func TestManifestChoosesFirstValidMirror(t *testing.T) {
 	}))
 	defer slowValid.Close()
 	valid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 等 HTML 镜像确实收到请求再回答：否则 Manifest 收到首个合法响应就会
-		// cancel 其余请求，之前的断言依赖 goroutine 调度顺序而偶发失败。
+		// 等 HTML 镜像确实收到请求再回答：避免断言依赖 goroutine 调度顺序。
 		select {
 		case <-htmlStarted:
 		case <-r.Context().Done():
@@ -136,8 +135,9 @@ func TestManifestChoosesFirstValidMirror(t *testing.T) {
 	s := &Source{
 		Repo:   testRepo,
 		Target: testTarget,
-		// 无效镜像排在前面 + 一个永不返回的慢镜像，确认选择依据是“第一个合法响应”
-		Mirrors: []string{invalidHTML.URL, notFound.URL, slowValid.URL, valid.URL},
+		// 无效镜像排在前面 + 一个永不返回的慢镜像；只有 valid 返回合法清单。
+		Mirrors:   []string{invalidHTML.URL, notFound.URL, slowValid.URL, valid.URL},
+		RankGrace: 100 * time.Millisecond,
 	}
 	// valid 镜像要等 HTML 请求先到；两段请求在负载高 / 杀软扫描时可能超过 1 秒，
 	// 给 15 秒上限避免测试自身因过紧 deadline 偶发失败（正常路径仍毫秒级返回）。
@@ -157,6 +157,83 @@ func TestManifestChoosesFirstValidMirror(t *testing.T) {
 	}
 	if fastHits.Load() == 0 || validHits.Load() == 0 {
 		t.Fatalf("race did not query all candidates: html=%d valid=%d", fastHits.Load(), validHits.Load())
+	}
+}
+
+func TestManifestPrefersNewestOverFastStaleMirror(t *testing.T) {
+	staleHit := make(chan struct{}, 1)
+	stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case staleHit <- struct{}{}:
+		default:
+		}
+		_, _ = io.WriteString(w, manifestJSON("0.1.0"))
+	}))
+	defer stale.Close()
+	fresh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-staleHit:
+		case <-r.Context().Done():
+			return
+		}
+		// 旧缓存先到；新清单慢一些，但仍在竞速窗口内。
+		select {
+		case <-time.After(200 * time.Millisecond):
+			_, _ = io.WriteString(w, manifestJSON("0.2.1"))
+		case <-r.Context().Done():
+		}
+	}))
+	defer fresh.Close()
+
+	s := &Source{
+		Repo: testRepo, Target: testTarget,
+		Mirrors:   []string{stale.URL, fresh.URL},
+		RankGrace: 2 * time.Second,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rc, err := s.Manifest(ctx, false)
+	if err != nil {
+		t.Fatalf("Manifest: %v", err)
+	}
+	body, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	if got := string(body); got != manifestJSON("0.2.1") {
+		t.Fatalf("manifest = %q, want newest version 0.2.1, not the fast stale 0.1.0", got)
+	}
+}
+
+func TestManifestPicksHighestOfSeveralValidMirrors(t *testing.T) {
+	var servers []*httptest.Server
+	var mirrors []string
+	for _, version := range []string{"0.9.0", "0.10.0", "0.2.1", "0.10.0-rc.1"} {
+		version := version
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, manifestJSON(version))
+		}))
+		servers = append(servers, srv)
+		mirrors = append(mirrors, srv.URL)
+	}
+	defer func() {
+		for _, srv := range servers {
+			srv.Close()
+		}
+	}()
+	s := &Source{Repo: testRepo, Target: testTarget, Mirrors: mirrors}
+	rc, err := s.Manifest(context.Background(), false)
+	if err != nil {
+		t.Fatalf("Manifest: %v", err)
+	}
+	body, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	if got := string(body); got != manifestJSON("0.10.0") {
+		t.Fatalf("manifest = %q, want highest stable version 0.10.0", got)
 	}
 }
 

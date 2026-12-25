@@ -3,7 +3,9 @@
 // 安装包的更新清单与归档仍由 `mygo build` 生成并用 Ed25519 私钥签名；本包只
 // 决定“从哪里下载”。清单/归档地址来自 GitHub，逐个套上与 GitHub 加速相同的
 // 镜像前缀（本包 Mirrors()），由竞速选出更快的镜像：
-//   - 更新清单很小，第一个返回合法 JSON 的镜像获胜；
+//   - 更新清单很小，并发请求全部镜像；首个合法响应后最多再等 RankGrace（默认
+//     2 秒）收集其它响应，取其中版本号最高的清单。镜像可能缓存旧清单，不能
+//     直接采用最先到达的响应；
 //   - 归档 / 增量更新较大，先对全部镜像各取一段样本测吞吐，优先使用最快的
 //     镜像；打开失败时按吞吐排名依次尝试其余镜像。
 //
@@ -209,9 +211,11 @@ func (s *Source) httpClient() *http.Client {
 	return &c
 }
 
-// Manifest 实现 mygo.UpdateSource：并发请求全部镜像上的最新清单，首个返回
-// 200、≤1 MiB 且包含 version 与 url 字段的合法 JSON 获胜。prereleases 当前
-// 不启用：本更新源只追 GitHub 的正式最新版本。
+// Manifest 实现 mygo.UpdateSource：并发请求全部镜像上的最新清单，在返回 200、
+// ≤1 MiB 且包含非空 version 与 url 的合法 JSON 中取版本号最高者。首个合法响应
+// 之后最多再等 RankGrace（默认 2 秒）；全部镜像都已作答则立即决定。镜像可能
+// 缓存旧清单，响应最快的不一定是最新版本，所以不能直接采用第一个合法响应。
+// prereleases 当前不启用：本更新源只追 GitHub 的正式最新版本。
 func (s *Source) Manifest(ctx context.Context, _ bool) (io.ReadCloser, error) {
 	raw, err := s.manifestURL()
 	if err != nil {
@@ -225,69 +229,112 @@ func (s *Source) Manifest(ctx context.Context, _ bool) (io.ReadCloser, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type result struct {
-		body []byte
-		err  error
+		body    []byte
+		version string
+		err     error
 	}
 	ch := make(chan result, len(bases))
 	for _, base := range bases {
 		go func(u string) {
-			body, err := s.fetchManifest(runCtx, u)
-			ch <- result{body: body, err: err}
+			body, version, err := s.fetchManifest(runCtx, u)
+			ch <- result{body: body, version: version, err: err}
 		}(wrapURL(base, raw))
 	}
-	for range bases {
+	var (
+		best        []byte
+		bestVersion string
+		remaining   = len(bases)
+		grace       <-chan time.Time
+		timer       *time.Timer
+	)
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	take := func(body []byte, version string) {
+		if best == nil || compareVersions(version, bestVersion) > 0 {
+			best, bestVersion = body, version
+		}
+	}
+	for remaining > 0 {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-grace:
+			// 到点后先把已到达但还没取出的响应也纳入比较，再取消其余慢镜像。
+		drain:
+			for {
+				select {
+				case r := <-ch:
+					remaining--
+					if r.err == nil {
+						take(r.body, r.version)
+					}
+				default:
+					break drain
+				}
+			}
+			remaining = 0
 		case r := <-ch:
-			if r.err == nil {
-				cancel() // 其余镜像请求尽快停止；响应已读入内存，不依赖上下文存活
-				s.rememberAssets(r.body)
-				return io.NopCloser(bytes.NewReader(r.body)), nil
+			remaining--
+			if r.err != nil {
+				continue
+			}
+			take(r.body, r.version)
+			if grace == nil {
+				timer = time.NewTimer(s.rankGrace())
+				grace = timer.C
 			}
 		}
 	}
+	// 其余镜像请求尽快停止；响应已读入内存，不依赖上下文存活。
+	cancel()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return nil, errManifest
+	if best == nil {
+		return nil, errManifest
+	}
+	s.rememberAssets(best)
+	return io.NopCloser(bytes.NewReader(best)), nil
 }
 
-func (s *Source) fetchManifest(ctx context.Context, u string) ([]byte, error) {
+func (s *Source) fetchManifest(ctx context.Context, u string) ([]byte, string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, s.headerTimeout())
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("User-Agent", "model-proxy-updater")
 	resp, err := s.httpClient().Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("updates: manifest HTTP %d", resp.StatusCode)
+		return nil, "", fmt.Errorf("updates: manifest HTTP %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(data) > maxManifestBytes {
-		return nil, errors.New("updates: manifest too large")
+		return nil, "", errors.New("updates: manifest too large")
 	}
 	var header struct {
 		Version string `json:"version"`
 		URL     string `json:"url"`
 	}
 	if err := json.Unmarshal(data, &header); err != nil {
-		return nil, err // 镜像门户 HTML / 截断响应等
+		return nil, "", err // 镜像门户 HTML / 截断响应等
 	}
 	if header.Version == "" || header.URL == "" {
-		return nil, errors.New("updates: invalid manifest")
+		return nil, "", errors.New("updates: invalid manifest")
 	}
-	return data, nil
+	return data, header.Version, nil
 }
 
 // rememberAssets 记下清单里归档与增量更新的总字节数。MyGo 下载时会把

@@ -139,7 +139,7 @@ go tool mygo build -upload -version "$GITHUB_REF_NAME"
 
 本项目沿用已实测的 TOL 自动更新方案：
 
-- `internal/updates.Source` 实现 `mygo.UpdateSource`：清单并发 GET 全部镜像，首个 ≤1MiB、可解析 JSON 且 `version`/`url` 非空的响应获胜；归档/增量按 256 KiB 采样吞吐排名（首个成功后最多再等 2s），`wrapURL(base, raw) = base + raw` 与 ghx 镜像协议一致；`requestStream` 单独限制响应头超时 20s，`stalledBody` 空闲 30s 取消当前请求，`mirrorReader` 按 `Range: bytes=<offset>-` 续传（忽略 Range 返回 200 时丢弃已读前缀），按清单 `size` 识别提前 EOF。另保留 TOL 对门户 HTML、截断响应、`Content-Range` 校验与上下文取消的处理。
+- `internal/updates.Source` 实现 `mygo.UpdateSource`：清单并发 GET 全部镜像，在合法响应（200、≤1MiB、可解析 JSON 且 `version`/`url` 非空）中取 **版本号最高者**——首个合法响应后最多再等 `RankGrace`（默认 2s），全部镜像都已作答则立即决定；版本比较与 MyGo 一致（数字段按数值比较，预发布版本小于同号正式版，构建元数据忽略）。不能直接用第一个合法响应：镜像可能缓存旧清单，实测 `rapidgit.jjda.de5.net` 的 `latest` 清单带 `s-maxage=86400`、最快返回却仍是旧版本，会盖过其它镜像的新版本导致更新被漏掉（v0.2.0 安装版因此未能发现 v0.2.1；v0.2.2 修复）。归档/增量按 256 KiB 采样吞吐排名（首个成功后最多再等 2s），`wrapURL(base, raw) = base + raw` 与 ghx 镜像协议一致；`requestStream` 单独限制响应头超时 20s，`stalledBody` 空闲 30s 取消当前请求，`mirrorReader` 按 `Range: bytes=<offset>-` 续传（忽略 Range 返回 200 时丢弃已读前缀），按清单 `size` 识别提前 EOF。另保留 TOL 对门户 HTML、截断响应、`Content-Range` 校验与上下文取消的处理。
 - 镜像列表与 TOL `ghx.Mirrors()` 同源 16 个前缀，维护时同步复测；`url` 仅允许 `https://github.com/` 下 `.tar.gz`/`.delta`，信任来自 MyGo 的 Ed25519 签名验证。错误使用包内英文 error，由 updater 窗口的 `ErrorDetail` 直接展示。
 - `mygo.Updater.SetSource` 必须在 `mygo.App.Run()` 之前调用；`go run`/`go test` 开发构建 `Updater.Enabled()==false` 是预期行为。桌面默认入口（`cmd/model-proxy/desktop.go` 的 `runDesktop()`）先调用 `setupUpdater()` 再 `mygo.App.Run()`；`--headless` 路径不调用 `setupUpdater()`，也不创建窗口。
 - macOS 更新目标固定 `darwin-universal`；MVP 打包矩阵 `windows/amd64, darwin/universal, linux/amd64`。发布流水线各平台用 `mygo build`（不传 `-upload`）生成签名清单与归档，`gh release upload` 上传，`checksums` 作业生成唯一 `SHA256SUMS`。
