@@ -1,4 +1,4 @@
-// Command model-proxy 启动数据面 HTTP 网关（Gin 服务、鉴权、最小管理 API）的 headless 入口。
+// Command model-proxy 启动本地模型代理：默认创建桌面主窗口，--headless 时只运行 HTTP 网关。
 package main
 
 import (
@@ -33,54 +33,104 @@ func main() {
 	}
 }
 
+type cliOptions struct {
+	dataDir     string
+	host        string
+	port        int
+	headless    bool
+	showVersion bool
+}
+
 func run(args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("model-proxy", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	dataDir := fs.String("data-dir", "", "data directory (default: $MODEL_PROXY_DATA_DIR or ~/.local-model-proxy)")
-	host := fs.String("host", "", "listen host override")
-	port := fs.Int("port", 0, "listen port override")
-	headless := fs.Bool("headless", false, "run HTTP gateway without desktop window")
-	showVersion := fs.Bool("version", false, "print version and exit")
-	if err := fs.Parse(args); err != nil {
+	opts, err := parseCLI(args, stderr)
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	if *showVersion {
+	if opts.showVersion {
 		_, err := fmt.Fprintln(stdout, "model-proxy "+server.Version)
 		return err
 	}
-
-	dataDirPath := *dataDir
-	if dataDirPath == "" {
-		dataDirPath = os.Getenv("MODEL_PROXY_DATA_DIR")
+	// 单实例锁覆盖 headless 与桌面：headless 持有锁但不聚焦（A23）。放在参数/版本处理之后，
+	// 让 --version/--help 不占用锁；第二实例在这里直接退出，由首实例处理参数。
+	if !acquireSingleInstance() {
+		return nil
 	}
-	if dataDirPath == "" {
+	dataDir, err := resolveDataDir(opts.dataDir)
+	if err != nil {
+		return err
+	}
+	opts.dataDir = dataDir
+	if opts.headless {
+		return runHeadless(opts)
+	}
+	return runDesktop(opts)
+}
+
+func parseCLI(args []string, stderr io.Writer) (cliOptions, error) {
+	var opts cliOptions
+	fs := flag.NewFlagSet("model-proxy", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&opts.dataDir, "data-dir", "", "data directory (default: $MODEL_PROXY_DATA_DIR or ~/.local-model-proxy)")
+	fs.StringVar(&opts.host, "host", "", "listen host override")
+	fs.IntVar(&opts.port, "port", 0, "listen port override")
+	fs.BoolVar(&opts.headless, "headless", false, "run HTTP gateway without desktop window")
+	fs.BoolVar(&opts.showVersion, "version", false, "print version and exit")
+	if err := fs.Parse(args); err != nil {
+		return cliOptions{}, err
+	}
+	return opts, nil
+}
+
+func resolveDataDir(raw string) (string, error) {
+	if raw == "" {
+		raw = os.Getenv("MODEL_PROXY_DATA_DIR")
+	}
+	if raw == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return fmt.Errorf("resolve home directory: %w", err)
+			return "", fmt.Errorf("resolve home directory: %w", err)
 		}
-		dataDirPath = filepath.Join(home, ".local-model-proxy")
+		raw = filepath.Join(home, ".local-model-proxy")
 	}
-	if err := os.MkdirAll(dataDirPath, 0700); err != nil {
-		return fmt.Errorf("create data directory %s: %w", dataDirPath, err)
-	}
+	return raw, nil
+}
 
-	cfg, err := gateway.LoadConfig(dataDirPath)
+// appRuntime 是 headless 与桌面两条入口共享的网关运行时；关闭顺序由调用方保证。
+type appRuntime struct {
+	dataDir string
+	cfg     *gateway.ConfigStore
+	store   *usage.Store
+	svc     *gateway.Service
+	prov    map[string]core.Provider
+	srv     *http.Server
+	ln      net.Listener
+	addr    string
+	baseURL string
+}
+
+// setupRuntime 完成配置加载、CLI 覆盖校验与原子持久化、监听绑定、用量存储与 Provider 装配。
+// 监听失败发生在写 config/打开 usage 之前，避免坏的 CLI 覆盖被持久化。
+func setupRuntime(opts cliOptions) (*appRuntime, error) {
+	if err := os.MkdirAll(opts.dataDir, 0700); err != nil {
+		return nil, fmt.Errorf("create data directory %s: %w", opts.dataDir, err)
+	}
+	cfg, err := gateway.LoadConfig(opts.dataDir)
 	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+		return nil, fmt.Errorf("load config: %w", err)
 	}
 	cfgNow := cfg.Get()
 	overrideHost, overridePort := "", 0
-	if *host != "" {
-		overrideHost = server.NormalizeHost(*host)
+	if opts.host != "" {
+		overrideHost = server.NormalizeHost(opts.host)
 	}
-	if *port != 0 {
-		if *port < 1 || *port > 65535 {
-			return fmt.Errorf("invalid port %d", *port)
+	if opts.port != 0 {
+		if opts.port < 1 || opts.port > 65535 {
+			return nil, fmt.Errorf("invalid port %d", opts.port)
 		}
-		overridePort = *port
+		overridePort = opts.port
 	}
 	listenHost, listenPort := cfgNow.Server.Host, cfgNow.Server.Port
 	if overrideHost != "" {
@@ -92,14 +142,20 @@ func run(args []string, stdout, stderr io.Writer) error {
 	// 先按最终值校验并 bind；只有 bind 成功后才把 CLI 覆盖持久化。否则端口被占用等
 	// 启动失败会把 config.json 改成后续启动同样失败的地址。
 	if !server.IsLoopback(listenHost) && cfgNow.Server.APIKey == "" {
-		return errors.New("non-loopback host requires server.apiKey")
+		return nil, errors.New("non-loopback host requires server.apiKey")
 	}
-	addr := net.JoinHostPort(server.NormalizeHost(listenHost), strconv.Itoa(listenPort))
+	normalizedHost := server.NormalizeHost(listenHost)
+	addr := net.JoinHostPort(normalizedHost, strconv.Itoa(listenPort))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", addr, err)
+		return nil, fmt.Errorf("listen %s: %w", addr, err)
 	}
-	defer ln.Close()
+	bound := false
+	defer func() {
+		if !bound {
+			_ = ln.Close()
+		}
+	}()
 	if overrideHost != "" || overridePort != 0 {
 		// CLI 覆盖走原子写与统一校验；Update 失败时关闭 listener 并保留磁盘旧配置。
 		if err := cfg.Update(func(c *gateway.Config) error {
@@ -114,14 +170,14 @@ func run(args []string, stdout, stderr io.Writer) error {
 			}
 			return nil
 		}); err != nil {
-			return fmt.Errorf("apply listen override: %w", err)
+			return nil, fmt.Errorf("apply listen override: %w", err)
 		}
 		cfgNow = cfg.Get()
 	}
 
-	store, err := usage.Open(dataDirPath, cfgNow.Usage.RetentionDays)
+	store, err := usage.Open(opts.dataDir, cfgNow.Usage.RetentionDays)
 	if err != nil {
-		return fmt.Errorf("open usage store: %w", err)
+		return nil, fmt.Errorf("open usage store: %w", err)
 	}
 
 	client := &http.Client{Transport: &http.Transport{
@@ -140,7 +196,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		p, err := plugin.New(providers.Deps{
 			Logger:     slog.Default(),
 			HTTPClient: client,
-			DataDir:    filepath.Join(dataDirPath, "providers", id),
+			DataDir:    filepath.Join(opts.dataDir, "providers", id),
 		}, providerConfigWithoutEnabled(cfgNow.Providers[id]))
 		if err != nil {
 			slog.Warn("provider unavailable", "provider", id, "err", err)
@@ -150,42 +206,53 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 
 	svc := gateway.NewService(cfg, store, prov)
-	router := server.NewRouter(cfg, store, svc, providerIDs)
+	router := server.NewRouterWithAddress(cfg, store, svc, providerIDs, normalizedHost, listenPort)
 	srv := &http.Server{
 		Addr:    addr,
 		Handler: router,
 		// 不设置 WriteTimeout：数据面 SSE 长连接会被写超时误杀。
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	bound = true
+	return &appRuntime{
+		dataDir: opts.dataDir,
+		cfg:     cfg,
+		store:   store,
+		svc:     svc,
+		prov:    prov,
+		srv:     srv,
+		ln:      ln,
+		addr:    addr,
+		baseURL: apiBaseURL(cfgNow.Server.Host, cfgNow.Server.Port),
+	}, nil
+}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+// start 在 goroutine 中 Serve；意外退出时先调用 onUnexpected（桌面用它退出事件循环），
+// 再把 Serve 结果写入通道供 shutdown/headless 消费。
+func (rt *appRuntime) start(headless bool, onUnexpected func()) <-chan error {
 	errCh := make(chan error, 1)
 	go func() {
-		slog.Info("gateway listening", "addr", addr, "headless", *headless, "dataDir", dataDirPath)
-		errCh <- srv.Serve(ln)
-	}()
-
-	select {
-	case err := <-errCh:
-		closeProviders(prov)
-		if err == nil || errors.Is(err, http.ErrServerClosed) {
-			return nil
+		slog.Info("gateway listening", "addr", rt.addr, "headless", headless, "dataDir", rt.dataDir)
+		err := rt.srv.Serve(rt.ln)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) && onUnexpected != nil {
+			onUnexpected()
 		}
-		return fmt.Errorf("http server: %w", err)
-	case <-ctx.Done():
-	}
+		errCh <- err
+	}()
+	return errCh
+}
 
-	// 关闭宽限读当前配置：PUT /api/config 更新 shutdownGraceMs 后无需重启即可生效。
-	graceMs := cfg.Get().Server.ShutdownGraceMs
+// shutdown 按当前配置的宽限时间等待在途请求，再关闭 Provider 并返回 Serve/Shutdown 错误。
+func (rt *appRuntime) shutdown(errCh <-chan error) error {
+	graceMs := rt.cfg.Get().Server.ShutdownGraceMs
 	if graceMs <= 0 {
 		graceMs = 10000
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Duration(graceMs)*time.Millisecond)
 	defer cancel()
-	shutdownErr := srv.Shutdown(shutdownCtx)
+	shutdownErr := rt.srv.Shutdown(shutdownCtx)
 	listenErr := <-errCh
-	closeProviders(prov)
+	closeProviders(rt.prov)
 	if listenErr != nil && !errors.Is(listenErr, http.ErrServerClosed) {
 		return fmt.Errorf("http server: %w", listenErr)
 	}
@@ -193,6 +260,51 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("graceful shutdown: %w", shutdownErr)
 	}
 	return nil
+}
+
+func runHeadless(opts cliOptions) error {
+	rt, err := setupRuntime(opts)
+	if err != nil {
+		return err
+	}
+	errCh := rt.start(true, nil)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	select {
+	case err := <-errCh:
+		closeProviders(rt.prov)
+		if err == nil || errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return fmt.Errorf("http server: %w", err)
+	case <-ctx.Done():
+	}
+	return rt.shutdown(errCh)
+}
+
+// apiBaseURL 是桌面 UI 访问本进程控制面的地址：通配监听（0.0.0.0/::）改用回环，
+// 其余监听地址保持原样，保证非回环/自定义端口下 UI 仍能连到网关。
+func apiBaseURL(host string, port int) string {
+	h := server.NormalizeHost(host)
+	switch h {
+	case "", "0.0.0.0":
+		h = "127.0.0.1"
+	case "::":
+		h = "::1"
+	}
+	return "http://" + net.JoinHostPort(h, strconv.Itoa(port))
+}
+
+// configForUI 生成交给 UI 的脱敏配置快照：只保留 Server/Usage/UI，不向界面层传递
+// provider 原始配置或真实访问令牌。UI 后续写入经 /api/config，响应本身已脱敏。
+func configForUI(cfg gateway.Config) gateway.Config {
+	if cfg.Server.APIKey != "" {
+		cfg.Server.APIKey = "****"
+	}
+	cfg.Providers = nil
+	cfg.Models = nil
+	return cfg
 }
 
 // providerConfigWithoutEnabled 按 interfaces.md §6 的约定，只把去掉 enabled 后的 provider 配置块交给插件。

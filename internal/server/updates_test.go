@@ -121,7 +121,8 @@ func TestUpdatesAPIAuth(t *testing.T) {
 	}
 }
 
-// 打包构建 Enabled()==true 但 updater 插件尚未注册（M3 接线前）时，/api/updates*
+// 打包构建 Enabled()==true 但 updater 插件尚未注册（例如 --headless 不注册、或
+// 接线前/单测环境）时，/api/updates*
 // 不得调用 updater.*（used() 会 panic），只返回当前版本；注册后才读写更新状态。
 func TestUpdatesAPIEnabledRequiresRegisteredPlugin(t *testing.T) {
 	oldEnabled := updaterEnabled

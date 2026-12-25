@@ -576,6 +576,41 @@ func TestStateView(t *testing.T) {
 	}
 }
 
+// 设置页保存新 host/port 只写入配置、不重绑当前监听；/api/state 必须继续报告实际绑定地址，
+// 不能把尚未生效的新端口显示为“正在运行”。
+func TestStateReportsBoundAddressNotPendingConfig(t *testing.T) {
+	env := newTestEnv(t)
+	// env.router 以默认配置（127.0.0.1:5678）创建，模拟当时实际绑定的地址。
+	updateConfig(t, env.cfg, func(c *gateway.Config) {
+		c.Server.Host = "0.0.0.0"
+		c.Server.Port = 6001
+	})
+	w := serve(env.router, http.MethodGet, "/api/state", "", "127.0.0.1:5678", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", w.Code, w.Body.String())
+	}
+	var view struct {
+		Gateway struct {
+			Running bool   `json:"running"`
+			Host    string `json:"host"`
+			Port    int    `json:"port"`
+		} `json:"gateway"`
+	}
+	decodeJSON(t, w, &view)
+	if view.Gateway.Host != "127.0.0.1" || view.Gateway.Port != 5678 {
+		t.Fatalf("state gateway = %+v, want the bound 127.0.0.1:5678", view.Gateway)
+	}
+
+	// 显式传入的绑定地址优先于配置（例如 0.0.0.0 监听时界面仍显示通配地址）。
+	router := NewRouterWithAddress(env.cfg, env.store, env.svc, []string{"workbuddy"}, "0.0.0.0", 6001)
+	w = serve(router, http.MethodGet, "/api/state", "", "127.0.0.1:6001", nil)
+	view.Gateway.Running, view.Gateway.Host, view.Gateway.Port = false, "", 0
+	decodeJSON(t, w, &view)
+	if view.Gateway.Host != "0.0.0.0" || view.Gateway.Port != 6001 {
+		t.Fatalf("explicit bound state = %+v", view.Gateway)
+	}
+}
+
 func TestConfigGetMasksKeys(t *testing.T) {
 	env := newTestEnv(t, "workbuddy", "other", "plain", "empty")
 	updateConfig(t, env.cfg, func(c *gateway.Config) { c.Server.APIKey = "server-secret" })
@@ -1907,5 +1942,63 @@ func TestConfigPutAppliesUsageRetention(t *testing.T) {
 	}
 	if got := env.store.RetentionDays(); got != 90 {
 		t.Fatalf("retention after PUT 0 = %d, want normalized 90", got)
+	}
+}
+
+// PUT /api/config 只应用 ui.theme；ui.autoCheckUpdates 是保留字段（由 updater 插件偏好管理），
+// 请求里出现也不得改动它；非法主题返回 400 且内存与磁盘都不变。
+func TestConfigPutUIPartialMergeAndValidation(t *testing.T) {
+	env := newTestEnv(t)
+	if got := env.cfg.Get().UI; got != (gateway.UIConfig{Theme: "system", AutoCheckUpdates: true}) {
+		t.Fatalf("default ui = %+v", got)
+	}
+
+	w := serve(env.router, http.MethodPut, "/api/config", `{"ui":{"theme":"dark"}}`, "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("theme patch: status = %d body = %s", w.Code, w.Body.String())
+	}
+	var view struct {
+		UI gateway.UIConfig `json:"ui"`
+	}
+	decodeJSON(t, w, &view)
+	if view.UI != (gateway.UIConfig{Theme: "dark", AutoCheckUpdates: true}) {
+		t.Fatalf("ui after theme patch = %+v", view.UI)
+	}
+
+	// 保留字段不通过本端点应用：不能出现“PUT 写 false 但 updater 仍自动检查”的假象。
+	w = serve(env.router, http.MethodPut, "/api/config", `{"ui":{"autoCheckUpdates":false}}`, "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("autoCheck patch: status = %d body = %s", w.Code, w.Body.String())
+	}
+	view.UI = gateway.UIConfig{}
+	decodeJSON(t, w, &view)
+	if view.UI != (gateway.UIConfig{Theme: "dark", AutoCheckUpdates: true}) {
+		t.Fatalf("reserved autoCheckUpdates must stay unchanged, ui = %+v", view.UI)
+	}
+	if onDisk := readConfigFile(t, env.dir); onDisk.UI != (gateway.UIConfig{Theme: "dark", AutoCheckUpdates: true}) {
+		t.Fatalf("persisted ui = %+v", onDisk.UI)
+	}
+
+	for _, body := range []string{
+		`{"ui":{"theme":"neon"}}`,
+		`{"ui":{"theme":""}}`,
+		`{"ui":{"theme":"DARK"}}`,
+	} {
+		w = serve(env.router, http.MethodPut, "/api/config", body, "", nil)
+		assertAPIError(t, w, http.StatusBadRequest, "invalid_request")
+	}
+	if got := env.cfg.Get().UI; got != (gateway.UIConfig{Theme: "dark", AutoCheckUpdates: true}) {
+		t.Fatalf("ui changed by rejected request = %+v", got)
+	}
+	if onDisk := readConfigFile(t, env.dir); onDisk.UI != (gateway.UIConfig{Theme: "dark", AutoCheckUpdates: true}) {
+		t.Fatalf("persisted ui changed by rejected request = %+v", onDisk.UI)
+	}
+
+	w = serve(env.router, http.MethodPut, "/api/config", `{"ui":{"theme":"system"}}`, "", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("restore ui: status = %d body = %s", w.Code, w.Body.String())
+	}
+	if got := env.cfg.Get().UI; got != (gateway.UIConfig{Theme: "system", AutoCheckUpdates: true}) {
+		t.Fatalf("ui after restore = %+v", got)
 	}
 }

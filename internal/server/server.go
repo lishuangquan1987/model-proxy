@@ -41,6 +41,14 @@ const (
 
 // NewRouter 构造完整的 Gin 引擎：控制面最小管理 API、每个 provider 的数据面协议入口与 NoRoute 兜底。
 func NewRouter(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service, providerIDs []string) *gin.Engine {
+	cfgNow := cfg.Get()
+	return NewRouterWithAddress(cfg, store, svc, providerIDs, cfgNow.Server.Host, cfgNow.Server.Port)
+}
+
+// NewRouterWithAddress 与 NewRouter 相同，但 /api/state 报告 boundHost:boundPort 这一实际
+// 监听地址：桌面设置页可以把新的 host/port 持久化到配置，而运行中的监听要到重启后才变；
+// 状态接口不能把尚未绑定的新端口显示成“正在运行”。
+func NewRouterWithAddress(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service, providerIDs []string, boundHost string, boundPort int) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	ids := make(map[string]struct{}, len(providerIDs))
 	for _, id := range providerIDs {
@@ -53,7 +61,7 @@ func NewRouter(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service, p
 	r.Use(gin.Recovery(), authMiddleware(cfg, ids), bodyLimitMiddleware(ids))
 
 	r.GET("/healthz", healthzHandler)
-	r.GET("/api/state", stateHandler(cfg, store, svc, available))
+	r.GET("/api/state", stateHandler(cfg, store, svc, available, boundHost, boundPort))
 	r.GET("/api/config", configGetHandler(cfg))
 	r.PUT("/api/config", configPutHandler(cfg, store))
 	r.GET("/api/logs", logsHandler(store))
@@ -95,7 +103,7 @@ func healthzHandler(c *gin.Context) {
 	})
 }
 
-func stateHandler(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service, providerIDs []string) gin.HandlerFunc {
+func stateHandler(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service, providerIDs []string, boundHost string, boundPort int) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		cfgNow := cfg.Get()
 		today := time.Now().In(time.Local).Format(dateLayout)
@@ -113,8 +121,8 @@ func stateHandler(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service
 		c.JSON(http.StatusOK, gin.H{
 			"gateway": gin.H{
 				"running": true,
-				"host":    cfgNow.Server.Host,
-				"port":    cfgNow.Server.Port,
+				"host":    boundHost,
+				"port":    boundPort,
 				"state":   "running",
 			},
 			"providers": views,
@@ -151,6 +159,12 @@ type usagePatch struct {
 	DebugDetails  *bool `json:"debugDetails"`
 }
 
+// uiPatch 用指针区分「未提供」与显式值。当前只应用 ui.theme；ui.autoCheckUpdates 是
+// 保留字段，实际自动检查偏好由 MyGo updater 插件的 updater.json 维护（见 updates.md）。
+type uiPatch struct {
+	Theme *string `json:"theme"`
+}
+
 func configPutHandler(cfg *gateway.ConfigStore, store *usage.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		body, err := io.ReadAll(c.Request.Body)
@@ -177,6 +191,7 @@ func configPutHandler(cfg *gateway.ConfigStore, store *usage.Store) gin.HandlerF
 		var patch struct {
 			Server *serverPatch `json:"server"`
 			Usage  *usagePatch  `json:"usage"`
+			UI     *uiPatch     `json:"ui"`
 		}
 		if err := json.Unmarshal(trimmed, &patch); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
@@ -217,6 +232,16 @@ func configPutHandler(cfg *gateway.ConfigStore, store *usage.Store) gin.HandlerF
 				}
 				if patch.Usage.DebugDetails != nil {
 					next.Usage.DebugDetails = *patch.Usage.DebugDetails
+				}
+			}
+			if patch.UI != nil {
+				if patch.UI.Theme != nil {
+					switch *patch.UI.Theme {
+					case "system", "light", "dark":
+						next.UI.Theme = *patch.UI.Theme
+					default:
+						return &core.Error{Code: core.CodeInvalidRequest, Message: "ui.theme must be system, light, or dark"}
+					}
 				}
 			}
 			// 统一按最终值校验：无论本次请求改了哪些字段，都不允许落盘「非回环且无 apiKey」的配置。

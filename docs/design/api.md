@@ -16,7 +16,7 @@
 | --- | --- | --- | --- |
 | GET | `/api/state` | — | `StateView`（UI 2s 轮询） |
 | GET | `/api/config` | — | 主配置（`apiKey` 脱敏） |
-| PUT | `/api/config` | 主配置 JSON（部分字段） | 按热生效矩阵应用并返回最新配置；`host/port` 绑定失败保留旧配置并返回错误。当前实现只应用 `server` 与 `usage`（`server.host/port` 持久化，运行中不重绑监听；`usage.retentionDays` 写入 Store 内存值，下一次 Reload/跨日维护生效）；`providers`/`models`/`ui` 由各自管理端点（M3）负责，本端点静默忽略并返回当前实际值，不会把脱敏的 `"****"` 写回真实 key |
+| PUT | `/api/config` | 主配置 JSON（部分字段） | 按当前热生效矩阵应用并返回最新配置。当前实现应用 `server`、`usage` 与 `ui.theme`：`server.host/port` 只校验并原子持久化，运行中不重绑监听、保存时不尝试 bind，需重启生效；`/api/state` 的 `gateway.host/port` 始终报告当前实际绑定地址。`usage.retentionDays` 写入 Store 内存值，下一次 Reload/跨日维护生效；`ui.theme` 仅接受 `system|light|dark`，非法值 400 且不改配置。`ui.autoCheckUpdates` 是保留字段（PUT 忽略；实际自动检查偏好由 MyGo updater 插件的 `updater.json` 管理，见 [软件更新](updates.md) §9）；`providers`/`models` 由各自管理端点（M3 后续）负责，本端点静默忽略并返回当前实际值，不会把脱敏的 `"****"` 写回真实 key |
 | GET | `/api/providers` | — | `[]ProviderView` |
 | PATCH | `/api/providers/{id}` | `{"enabled":bool}` | 最新 `ProviderView`；禁用走 10s draining，先返回 `stopping:true` |
 | GET | `/api/providers/{id}/models` | — | `ProviderModelsView` |
@@ -125,4 +125,5 @@ type UpdatesView struct {
 ```
 
 - `Status` 原样返回 `core.Status`；UI 状态映射：已启用项以 `Provider.Status` 为准，未启用项以 Discovery `AuthState` 为准，`AuthUnknown` → `degraded`。
+- `GET /api/state` 的 `gateway.host/port` 是进程实际绑定的监听地址；`PUT /api/config` 新保存的 host/port 到重启后才出现在这里（设置页同时提示需重启生效）。
 - 状态刷新频率：UI 每 2s 轮询 `GET /api/state`；Provider `Status` 只读进程内缓存（100ms 预算），401 事件立即更新内存状态；模型目录缓存 TTL 见 [WorkBuddy Provider](providers/workbuddy.md)。
