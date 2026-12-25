@@ -128,8 +128,8 @@ func EncodeChatRequest(req core.ChatRequest) ([]byte, error) {
 		if req.TopK != nil {
 			return nil, invalidRequest("thinking does not support top_k")
 		}
-		if req.TopP != nil && *req.TopP != 1 {
-			return nil, invalidRequest("thinking does not support top_p other than 1")
+		if req.TopP != nil && (*req.TopP < 0.95 || *req.TopP > 1) {
+			return nil, invalidRequest("thinking requires top_p to be between 0.95 and 1")
 		}
 		one := 1.0
 		body.Temperature = &one

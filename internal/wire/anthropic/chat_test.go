@@ -149,6 +149,12 @@ func TestEncodeChatRequestThinkingBudgetAndConstraints(t *testing.T) {
 	if _, err := EncodeChatRequest(invalid); err == nil {
 		t.Fatal("thinking + top_p=0.9 succeeded")
 	}
+	allowedTopP := 0.95
+	withTopP := base
+	withTopP.TopP = &allowedTopP
+	if _, err := EncodeChatRequest(withTopP); err != nil {
+		t.Fatalf("thinking + top_p=0.95: %v", err)
+	}
 	topK := 20
 	invalid = base
 	invalid.TopK = &topK
