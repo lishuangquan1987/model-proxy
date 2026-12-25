@@ -58,7 +58,7 @@ type ModelPolicy struct {
 	Aliases  map[string]string `json:"aliases"`
 }
 
-const defaultWorkbuddyConfig = `{"enabled":true}`
+const defaultEnabledProviderConfig = `{"enabled":true}`
 
 // DefaultConfig 返回新用户可直接使用的默认配置。
 func DefaultConfig() Config {
@@ -68,7 +68,10 @@ func DefaultConfig() Config {
 		Usage:         UsageConfig{Enabled: true, RetentionDays: 90},
 		UI:            UIConfig{Theme: "system", AutoCheckUpdates: true},
 		Providers: map[string]json.RawMessage{
-			"workbuddy": json.RawMessage(defaultWorkbuddyConfig),
+			"workbuddy":   json.RawMessage(defaultEnabledProviderConfig),
+			"dsh":         json.RawMessage(defaultEnabledProviderConfig),
+			"claude-code": json.RawMessage(defaultEnabledProviderConfig),
+			"codex":       json.RawMessage(defaultEnabledProviderConfig),
 		},
 		Models: map[string]ModelPolicy{},
 	}

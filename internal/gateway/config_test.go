@@ -40,6 +40,12 @@ func TestGatewayDefaultConfig(t *testing.T) {
 	if !CommonOf(raw).Enabled {
 		t.Fatalf("default workbuddy not enabled: %s", raw)
 	}
+	for _, id := range []string{"dsh", "claude-code", "codex"} {
+		raw, ok := def.Providers[id]
+		if !ok || !CommonOf(raw).Enabled {
+			t.Fatalf("default config missing enabled local-agent provider %s: %s", id, raw)
+		}
+	}
 	if _, ok := def.Providers["ghost"]; ok {
 		t.Fatal("default config has unknown provider ghost")
 	}

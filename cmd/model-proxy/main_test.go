@@ -116,6 +116,7 @@ func TestRunStopsWhenSingleInstanceLockNotAcquired(t *testing.T) {
 
 // 启动时只轮询后台状态，不能因为尚未调用 /models 就一直显示 needs_login。
 func TestSetupRuntimeWarmsWorkBuddyCredentialStatus(t *testing.T) {
+	isolateLocalAgentConfig(t)
 	authPath := filepath.Join(t.TempDir(), "workbuddy-desktop.info")
 	expires := time.Now().Add(time.Hour).UnixMilli()
 	doc := fmt.Sprintf(`{"auth":{"accessToken":"synthetic-access","refreshToken":"synthetic-refresh","expiresAt":%d,"domain":"www.workbuddy.cn"},"account":{"uid":"synthetic-user-123456"}}`, expires)
@@ -164,6 +165,7 @@ func TestSetupRuntimeWarmsWorkBuddyCredentialStatus(t *testing.T) {
 }
 
 func TestSetupRuntimeRetriesWarmAndPollsSuccessfulCredentialState(t *testing.T) {
+	isolateLocalAgentConfig(t)
 	oldInitial, oldPoll := providerWarmInitialRetry, providerWarmPollInterval
 	providerWarmInitialRetry = 10 * time.Millisecond
 	providerWarmPollInterval = 25 * time.Millisecond
@@ -210,7 +212,7 @@ func TestSetupRuntimeRetriesWarmAndPollsSuccessfulCredentialState(t *testing.T) 
 		time.Sleep(5 * time.Millisecond)
 	}
 	writeMainTestAuth(t, authPath, "synthetic-user-123456")
-	waitMainTestStatus(t, rt, core.StateReady, "synthetic-user first login")
+	waitMainTestStatus(t, rt, "workbuddy", core.StateReady, "synthetic-user first login")
 
 	// 成功也不停止轮询：桌面端换号后，仅 /api/state 轮询也要反映新账号。
 	writeMainTestAuth(t, authPath, "synthetic-user-654321")
@@ -230,6 +232,14 @@ func TestSetupRuntimeRetriesWarmAndPollsSuccessfulCredentialState(t *testing.T) 
 	}
 }
 
+func isolateLocalAgentConfig(t *testing.T) {
+	t.Helper()
+	t.Setenv("DSH_HOME", filepath.Join(t.TempDir(), "missing-dsh"))
+	t.Setenv("DSH_PROFILE", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(t.TempDir(), "missing-claude"))
+	t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "missing-codex"))
+}
+
 func writeMainTestAuth(t *testing.T, path, uid string) {
 	t.Helper()
 	expires := time.Now().Add(time.Hour).UnixMilli()
@@ -244,11 +254,11 @@ func writeMainTestAuth(t *testing.T, path, uid string) {
 	}
 }
 
-func waitMainTestStatus(t *testing.T, rt *appRuntime, want core.State, label string) {
+func waitMainTestStatus(t *testing.T, rt *appRuntime, providerID string, want core.State, label string) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		st, err := rt.svc.Status(context.Background(), "workbuddy")
+		st, err := rt.svc.Status(context.Background(), providerID)
 		if err != nil {
 			t.Fatal(err)
 		}

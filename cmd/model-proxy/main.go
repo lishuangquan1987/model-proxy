@@ -22,6 +22,9 @@ import (
 	"github.com/lishuangquan/model-proxy/internal/core"
 	"github.com/lishuangquan/model-proxy/internal/gateway"
 	"github.com/lishuangquan/model-proxy/internal/providers"
+	"github.com/lishuangquan/model-proxy/internal/providers/claudecode"
+	"github.com/lishuangquan/model-proxy/internal/providers/codex"
+	"github.com/lishuangquan/model-proxy/internal/providers/dsh"
 	"github.com/lishuangquan/model-proxy/internal/providers/workbuddy"
 	"github.com/lishuangquan/model-proxy/internal/server"
 	"github.com/lishuangquan/model-proxy/internal/usage"
@@ -240,7 +243,12 @@ func setupRuntime(opts cliOptions) (*appRuntime, error) {
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
 		ResponseHeaderTimeout: 60 * time.Second,
 	}}
-	plugins := []providers.Plugin{{Kind: workbuddy.Kind, New: workbuddy.New}}
+	plugins := []providers.Plugin{
+		{Kind: workbuddy.Kind, New: workbuddy.New},
+		{Kind: dsh.Kind, New: dsh.New},
+		{Kind: claudecode.Kind, New: claudecode.New},
+		{Kind: codex.Kind, New: codex.New},
+	}
 	providerIDs := make([]string, 0, len(plugins))
 	prov := make(map[string]core.Provider, len(plugins))
 	for _, plugin := range plugins {
