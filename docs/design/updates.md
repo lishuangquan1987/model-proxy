@@ -183,10 +183,11 @@ M3（含设置页更新卡与 `setupUpdater()`）经两轮独立审查通过后�
 | v0.2.1（原更新目标） | `v0.2.1` → `94960a8` | `51712746164` 全绿：meta 6s、linux 1m37s、windows 1m39s、darwin 4m49s、checksums 7s | 19（15 行校验 + 3 清单） | `SHA256SUMS` 15 行全 OK；3 平台归档 + 0.1.0/0.2.0→0.2.1 共 6 个 delta 的双签全部 valid |
 | v0.2.2（修复镜像旧清单漏更新） | `v0.2.2` → `d6f3089` | `51716844231` 全绿：meta 3s、linux 2m10s、windows 1m37s、darwin 9m7s、checksums 8s | 22（18 行校验 + 3 清单） | `SHA256SUMS` 18 行全 OK；3 平台归档 + 9 个 delta（来自 0.1.0/0.2.0/0.2.1）的双签全部 valid |
 | v0.2.3（更新/回滚目标） | `v0.2.3` → `a4fea50` | `51718294207` 全绿：meta 2s、linux 1m35s、windows 1m27s、darwin 6m2s、checksums 6s | 22（18 行校验 + 3 清单） | `SHA256SUMS` 18 行全 OK；3 平台归档 + 9 个 delta（来自 0.1.0/0.2.0/0.2.2）的双签全部 valid |
+| v0.2.4（更新窗口交互验证） | `v0.2.4` → `fabfd50` | `51739525783` 全绿：meta 7s、linux 1m47s、windows 1m48s、darwin 5m28s、checksums 6s | 22（18 行校验 + 3 清单） | `SHA256SUMS` 18 行全 OK；3 平台归档 + 9 个 delta（来自 0.2.1/0.2.2/0.2.3）的双签全部 valid |
 
 - 附件均先经镜像前缀下载到 `%TEMP%\model-proxy-release\v<version>\`，再用 WSL `sha256sum -c SHA256SUMS` 与独立 Go 程序（`%TEMP%\model-proxy-release\verify.go`，不入库）校验。独立程序用 `mygo.json` 公钥分别验证每个清单的归档/全部 delta：`signature` 对文件 SHA-256、`signature2` 对 `mygo-update-file-2\napp <identifier>\nkind archive|delta\ntarget <target>\nversion <version>\nfrom <from>\nsha256 <hex>\n` 语句；全部输出 `valid`（`RESULT: all 3 manifest(s) verified`）。校验和与清单/归档/增量一一对应，未把脱敏/旧构建产物当发布物。
-- v0.2.2 的代码修复见 §12.2；v0.2.3 在 v0.2.2 基础上仅 bump 版本（`mygo.json`、`internal/server/server.go`、`CHANGELOG.md`）。
-- 真实镜像源测试：v0.2.0 初次 `MODEL_PROXY_UPDATE_REAL_TEST=1 go test ./internal/updates -run TestRealOpenViaMirrors -count=1 -v` 命中镜像缓存的旧 `0.1.0` 清单（23.7s，归档 6912908）；CDN 刷新后重跑命中 `0.2.0`（归档 10005997，29.9s）。v0.2.1 发布后首次真实测试仍命中旧 `0.1.0`（15.3s）。修复版 v0.2.2 源码（含 v0.2.2 修复）在 v0.2.3 创建后测试命中当时最新 `0.2.3`（归档 10007613，约 10–12s）；v0.2.3 完整发布后再次测试仍为 `0.2.3`、10007613 字节（32.1s）。
+- v0.2.2 的代码修复见 §12.2；v0.2.3/v0.2.4 在 v0.2.2 基础上仅 bump 版本（`mygo.json`、`internal/server/server.go`、`CHANGELOG.md`）；v0.2.4 用于真实更新窗口按钮交互验证（§13）。
+- 真实镜像源测试：v0.2.0 初次 `MODEL_PROXY_UPDATE_REAL_TEST=1 go test ./internal/updates -run TestRealOpenViaMirrors -count=1 -v` 命中镜像缓存的旧 `0.1.0` 清单（23.7s，归档 6912908）；CDN 刷新后重跑命中 `0.2.0`（归档 10005997，29.9s）。v0.2.1 发布后首次真实测试仍命中旧 `0.1.0`（15.3s）。修复版 v0.2.2 源码（含 v0.2.2 修复）在 v0.2.3 创建后测试命中当时最新 `0.2.3`（归档 10007613，约 10–12s）；v0.2.3 完整发布后再次测试仍为 `0.2.3`、10007613 字节（32.1s）；v0.2.4 发布后为 `real manifest version=0.2.4 archive=10007623 bytes`（19.0s）。
 
 ### 12.2 真实缺陷：镜像缓存旧清单盖过新版本（已在 v0.2.2 修复）
 
@@ -219,6 +220,35 @@ M3（含设置页更新卡与 `setupUpdater()`）经两轮独立审查通过后�
 
 ### 12.5 自动化与证据位置
 
-- 最终 main（v0.2.3 `a4fea50`）上 `gofmt -l .` 无输出、`go vet ./...` 无输出、`go test ./... -count=1 -timeout 10m` 所有包通过（workbuddy 约 88s）、`mygo vet .` 通过；`-race` 在本机因 cgo/工具链不可用未运行（沿用既有边界）。
-- 临时证据（均未入库）：`%TEMP%\model-proxy-m4\`（`run-v022-success.*.log`、`run-v023-success.*.log`、`run-v022-rollback-pass.*.log`、`run-v023-detect-rollback.*.log`、`watchkill.*.log`、`data\`、`watchkill.go/.exe`）；`%TEMP%\model-proxy-release\v0.2.0..v0.2.3\`（附件）、`verify.go`；`%TEMP%\model-proxy-m4\` 的 `updater.json.bak` 为测试前偏好备份。安装版测试后停在 v0.2.2（回滚后状态）、已停止；`updater.json` 恢复为用户备份 / 记录的状态见最终交接。
-- 未验证/后续：CUA 真实窗口/托盘/主题点击/更新窗口按钮；macOS/Linux 安装升级 E2E（只做了产物级验签与真实镜像下载）；非空 thinking signature 见 `interfaces.md` §8；M3 其余管理端点仍在 `ui.md` §8 范围外。
+- 本阶段（§12.3–§12.4 时 main 为 v0.2.3 `a4fea50`）`gofmt -l .` 无输出、`go vet ./...` 无输出、`go test ./... -count=1 -timeout 10m` 所有包通过、`mygo vet .` 通过；`-race` 在本机因 cgo/工具链不可用未运行（沿用既有边界）。v0.2.4 仅版本号变化，测试见 §13。
+- 临时证据（均未入库）：`%TEMP%\model-proxy-m4\`（`run-v022-success.*.log`、`run-v023-success.*.log`、`run-v022-rollback-pass.*.log`、`run-v023-detect-rollback.*.log`、`watchkill.*.log`、`data\`、`watchkill.go/.exe`）；`%TEMP%\model-proxy-release\v0.2.0..v0.2.4\`（附件）、`verify.go`；`updater.json.bak` 为测试前偏好备份。该阶段结束时安装版停在 v0.2.2（回滚后状态）、已停止；后续真实窗口与更新窗口按钮验证见 §13，最终安装版为 v0.2.4。
+- 未验证/后续：CUA 授权真实窗口/托盘/主题点击/更新窗口按钮未用 CUA 验证（§13 改用开源 Pillow+Win32 系统输入完成真实交互）；macOS/Linux 安装升级 E2E（只做了产物级验签与真实镜像下载）；非空 thinking signature 见 `interfaces.md` §8（按要求本轮不验证协议问题）；M3 其余管理端点仍在 `ui.md` §8 范围外。
+
+## 13. 真实窗口、设置、托盘与更新窗口交互验证（2026-12-25，v0.2.4）
+
+- **工具与原则**：CUA 仍授权超时（未重试）。为补上真实原生窗口交互验证，使用开源 Pillow 截图 + Python ctypes 调用 Win32 `SetCursorPos`/`mouse_event` 发送**实际系统鼠标输入**（`SetForegroundWindow` 使窗口居前）；临时脚本 `%TEMP%\model-proxy-ui\automation.py` 不入库。对象是**真实安装版** `Model Proxy.exe`（窗口类 `MyGoWindow`），不是 `ui.NewTester`；每次点击均用截图 + `/api/config`/`updater.json`/进程与端口状态交叉核实。证据截图全部在 `%TEMP%\model-proxy-ui\`。
+
+- **环境**：真实安装版 v0.2.2 启动：`--data-dir %TEMP%\model-proxy-ui\data --port 5711`（PID 3628；窗口 1550×1025，位置 345,157；独立测试数据目录）。测试前从备份恢复 `updater.json`；过程中为验证开关/复选框读过/写过该文件，结束时已恢复备份（仅旧 `lastCheck`）。
+
+- **窗口渲染与导航（真实点击）**：主窗口渲染概览（网关运行中 `127.0.0.1:5711`、今日 token 指标卡、Provider 列表）；点击侧栏「统计」「日志」「设置」均真实切换并截图（`window1-main.png`、`window2-stats.png`、`window4-logs.png`、`window5-settings.png`）。日志空状态、设置页的门户/用量/外观/数据目录/应用更新/关于卡片均正常显示。
+
+- **设置交互（真实点击）**：
+  - 外观 Segmented 依次点击「深色」「浅色」「跟随系统」：`/api/config` 的 `ui.theme` 依次为 `dark` → `light` → `system`（初始 `system`）；`dark` 时窗口/卡片真实变暗并重建，磁盘 `data\config.json` 也写为 `dark`；截图 `window8-settings-dark.png`、`window11-settings-light.png`、`window13-settings-system.png`。
+  - 用量卡打开「调试明细」并点击「保存用量设置」：`/api/config` 的 `usage.debugDetails` 变为 `true`，界面出现「用量设置已保存」toast；截图 `window10-usage-saved-dark.png`。
+  - 应用更新卡「自动检查更新」开关连续点击两次：`updater.json` 由无该字段 → `automaticChecks:false` → `automaticChecks:true`；截图 `window16-update-card-after-switch.png`。
+
+- **更新窗口真实按钮链路（v0.2.2 → v0.2.4，用户点击路径）**：
+  - 在设置页滚动到「应用更新」，点击「检查更新」（`14:41` 左右；`updater.json.lastCheck=2026-12-25T14:41:00.0403333+08:00`）→ 打开原生 `Software Update` 窗口（class `MyGoWindow`；先 618×191 “Checking…” → 793×597 更新提示）。提示为 *A new version of Model Proxy is available! Model Proxy 0.2.4 is now available—you have 0.2.2. Would you like to install it now?*，含 Release Notes、自动下载复选框、Skip This Version / Remind Me Later / Install Update；截图 `window17-update-offer.png`。
+  - 点击复选框「Automatically download and install updates in the future」→ 截图 `window18-update-checkbox.png` 显示已勾选。
+  - 点击「Install Update」→ 窗口先显示 618×191 “Checking for updates…”（`window19-update-progress.png`；MyGo 在用户确认后会再检查一次）→ 完成镜像下载、Ed25519 验签与替换。`updater.json` 写入 `automaticChecks:true, automaticDownloads:true, lastCheck:2026-12-25T14:43:57.4034797+08:00`；磁盘 exe `--version` 变为 `model-proxy 0.2.4`；窗口变为 618×225 “Ready to Relaunch”（*Model Proxy 0.2.4 is installed and starts the next time you open Model Proxy. Relaunch now to start using it.*，按钮 Later / Relaunch Now；截图 `window20-update-state.png`）。
+  - 点击「Relaunch Now」→ 自动重启：旧 PID 3628 退出，新 PID 29632 于 `14:46:00` 以相同参数启动（父 PID 3628；`--data-dir %TEMP%\model-proxy-ui\data --port 5711`）；`/healthz` = `version:"0.2.4"`；磁盘 exe `--version` = 0.2.4；`.mygo-previous` 已删除；新主窗口 hwnd 9244164（截图 `window21-v024-relaunched.png`）。`14:46:15` 自动检查成功写入 `lastCheck`（当前已是最新）。这是设置页「检查更新」→ 更新窗口「安装更新」→「立即重新启动」→ `App.Relaunch` 的真实用户点击链路，不是前一轮的外部停进程+启动替代。
+
+- **托盘与优雅退出（真实系统输入）**：
+  - 点击主窗口关闭按钮 X：窗口不再出现在可见窗口列表，进程 29632 仍存活，`/healthz` 200（`14:48:57`，0.2.4）——关窗隐藏到托盘，Gin 继续服务；全屏截图 `desktop-after-close.png`。
+  - 点击任务栏通知区上箭头展开隐藏图标（弹出层第一个蓝底白 M 图标为 Model Proxy；悬停 tooltip 显示 “Model Proxy”），左键点击该图标 → 主窗口恢复且 hwnd 9244164 为前台（`14:51:39` 健康检查 200）；截图 `desktop-tray-open.png`、`window22-restored-from-tray.png`。
+  - 再次关窗隐藏并展开托盘，右键该图标 → 菜单含「打开主窗口」「退出 Model Proxy」（截图 `desktop-tray-menu2.png`/`crop-tray-menu2.png`）；点击「打开主窗口」→ 主窗口恢复前台（截图 `window23-opened-from-tray-menu.png`）；再次隐藏并右键 → 点击「退出 Model Proxy」→ 进程退出、5711 健康检查连接失败、无 5711 监听、无 Model Proxy 进程（点击前菜单截图 `desktop-tray-menu4.png`/`crop-tray-menu4.png`）。
+  - 最终状态：安装版 v0.2.4 已停止、无 Model Proxy 进程；`.mygo-previous` 不存在；`updater.json` 已恢复测试前备份（仅旧 `lastCheck`）；`mygo-rolled-back` 仍为 `0.2.3`（早先回滚测试遗留，对 0.2.4 无影响）；测试配置（主题最终 `system`、调试明细 `true`）在 `%TEMP%\model-proxy-ui\data\config.json`。
+
+- **v0.2.4 发布与验证**：tag `v0.2.4` → `fabfd50`；Actions run `51739525783` 全绿（见 §12.1 表）；22 附件、`SHA256SUMS` 18 行全 OK；独立程序验证 3 平台归档与 9 个 delta 的 `signature`/`signature2` 全部 valid；真实镜像源测试 `real manifest version=0.2.4 archive=10007623 bytes` 通过（19.0s）。
+
+- **边界**：本轮是真实原生窗口 + 开源 Pillow/Win32 系统输入验证，不是 CUA；CUA 授权问题仍存在（未重试）。未覆盖：托盘菜单「打开主窗口」在窗口已显示时的行为、拖拽缩放/窗口状态持久化、系统主题随外部外观变化（未改系统主题）、更新验签失败/安装失败错误 UI；协议/Claude 兼容问题按要求本轮不验证（见 `interfaces.md` §8）。

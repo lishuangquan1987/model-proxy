@@ -1,9 +1,9 @@
-# model-proxy 实施交接（2026-12-25 更新：M3 合并、v0.2.x 发布、安装版更新/回滚 E2E 完成）
+# model-proxy 实施交接（2026-12-25 更新：真实窗口/托盘/更新窗口按钮交互验证完成）
 
 > 本文件是工作交接，不是规格；后续优先依据 `agents.md`、`docs/design/` 和两份计划文档继续。
-> **最新状态（2026-12-25 第三轮续作完成）**：`main` 代码基线/最新发布为 **v0.2.3 → `a4fea50`**（tag `v0.2.3`）；本 §13 的文档更新是其后继提交（HEAD 以 `git log -1` 为准）。已发布 **v0.2.0（M3 基线）、v0.2.1、v0.2.2（修复镜像旧清单漏更新）、v0.2.3（更新/回滚目标）**；M3 经两轮独立审查通过后合并；Windows 安装版已完成 v0.2.2→v0.2.3 **自动更新成功链路**与 **未确认启动→回滚到 v0.2.2** 的真实 E2E；Claude Code 2.1.358 真实多轮工具调用（Read+Bash）通过，但默认 adaptive thinking 未映射、非空 thinking signature 往返未验证。**当前状态、提交、版本、E2E 证据与未完成项以 §13 为准**；§1–§12 是历史交接（§12 的“未合并/未验证”等已过期，§2 约束仍适用）。详见 `docs/design/updates.md` §12 与 `docs/design/interfaces.md` §8。
+> **最新状态（2026-12-25 第四轮续作完成）**：`main` 代码基线/最新发布为 **v0.2.4 → `fabfd50`**（tag `v0.2.4`）；§14 的文档更新是其后继提交（HEAD 以 `git log -1` 为准）。已发布 **v0.2.0（M3 基线）、v0.2.1、v0.2.2（修复镜像旧清单漏更新）、v0.2.3（更新/回滚目标）、v0.2.4（更新窗口交互验证）**。第四轮按用户要求**暂不验证协议兼容问题**，用开源 Pillow + Win32 系统输入补完真实桌面交互：设置/导航/三主题切换/用量保存/自动检查开关、更新窗口「检查更新→勾选自动下载→Install Update→Relaunch Now」与 `App.Relaunch`（v0.2.2→v0.2.4）、关窗隐藏托盘/托盘左键恢复/右键「打开主窗口」「退出 Model Proxy」及端口释放均实测通过（截图+API/进程/端口交叉核实）。前一轮已完成 v0.2.2→v0.2.3 自动更新/失败回滚 E2E、v0.2.x 发布与验签、Claude Code 多轮工具调用（thinking signature 未证明）。**当前状态、提交、版本、证据与未完成项以 §14 为准**；§1–§13 是历史交接（§2 约束仍适用）。详见 `docs/design/updates.md` §13。
 
-## 1. 历史路径与状态（v0.1.0 轮次；已被 §13 取代）
+## 1. 历史路径与状态（v0.1.0 轮次；已被 §13/§14 取代）
 
 - 仓库：`/mnt/e/Project2026/model-proxy`（Windows `E:\Project2026\model-proxy`），默认分支 `main`；本 `HANDOFF.md` 已提交入库（其提交在 `497ba38` 之后，仅文档；代码/CI/Release 与 `497ba38` 一致）。
 - 代码/CI 状态截至 `497ba38e838d71aa56ccee9c6cc7d14cdb7ed256`：`main` 与 `implement-model-proxy` 均包含该提交并已推送，当时远端一致、工作树 clean；本 HANDOFF 提交仅追加于 `main`（`main` 因此再前进一个文档提交，`implement-model-proxy` 停在 `497ba38`；二者代码/CI/Release 内容相同）。`v0.1.0..main` 仅 4 个内容文件（CI runner + 文档，之后仅有 HANDOFF 文档），**产品代码与 tag `v0.1.0`（`70e8ca3`）相同**。
@@ -354,7 +354,7 @@ git diff --check
 约束：遵守仓库 agents.md（纯 Go 无 cgo、UI 只渲染、逻辑在 internal、导出符号注释、错误向上传、不过度抽象/防御、不绕过 antdesign）；文件修改只用 write/edit/apply_patch（gofmt 可以）；Go 用 D:\Install\go1.27.3\bin\go.exe（/mnt/d/...），GOTOOLCHAIN=local CGO_ENABLED=0，不要 -race；workbuddy 测试 2–3 分钟正常；不要读取/打印 token/私钥/Secret。最终中文报告：完成项（提交/命令/证据）、独立审查结论、未完成/阻塞、下一步；不要声称未验证的事项已验证。
 ```
 
-## 13. 第三轮续作交接（2026-12-25：M3 合并、v0.2.x 发布、M4 E2E 与 Claude Code 实测）
+## 13. 第三轮续作交接（历史：M3 合并、v0.2.x 发布、M4 E2E 与 Claude Code 实测；UI 项已由 §14 补完）
 
 > 本节为当前状态；§1–§12 是历史。更新/发布/E2E 细节见 `docs/design/updates.md` §12，Claude Code 见 `docs/design/interfaces.md` §8。
 
@@ -404,9 +404,40 @@ git diff --check
 - 最终 main `a4fea50` 上：`gofmt -l .` 无输出、`go vet ./...` 无输出、`go test ./... -count=1 -timeout 10m` 全包通过（workbuddy ~63s）、`mygo vet .` 通过；`-race` 仍因本机 cgo/工具链不可用。修复分支与发布前测试记录见 `updates.md` §12。
 - 文档已在 main 更新：`docs/design/updates.md` §12、`docs/design/interfaces.md` §8、`docs/design/design.md`（M2/更新/M3 边界与 API 字段）、`README.md` 状态、本 `HANDOFF.md` §13；提交主题 `docs: record v0.2.x releases, update E2E and Claude Code findings`（其后继文档提交）。
 - 未完成/后续（按优先级）：
-  1. 真实 UI 交互（需用户重新授予 CUA）：托盘隐藏/恢复/退出、主题点击、更新窗口 Check/Update Now/Relaunch Now/自动下载复选框、设置页真实操作；本轮只验证到离线 `ui.NewTester` 与自动下载后台路径。
+  1. ~~真实 UI 交互（需用户重新授予 CUA）~~ —— **§14 已用开源 Pillow+Win32 系统输入完成**：托盘隐藏/恢复/退出、主题点击、更新窗口 Check/Install Update/Relaunch Now/自动下载复选框、设置页真实操作；不是通过 CUA。
   2. Claude Code 兼容：支持 `thinking.type=adaptive`/`output_config.effort` 的设计与实现；寻找能产生并回传**非空** signature 的端到端路径或明确记录 WorkBuddy 限制；排查 code 11128；修正失败请求 `/api/logs` 的 model/stream 记录口径。
   3. WorkBuddy lazy auth：先 `GET /v1/models` 才 ready 的现象（影响仅轮询 `/api/state` 的界面/诊断），需定位 provider 初始化/Status 刷新并补测试。
   4. M3 其余管理端点/Provider 启停与 10s draining、发现重扫、模型表/别名/测试、日志 SSE、趋势图/CSV 等仍按 `ui.md` §8 作为后续增量，不在本轮范围。
   5. macOS/Linux 安装升级/回滚未实测；`rapidgit` 旧缓存仍可能存在（客户端已在窗口内选最高版本；超出窗口/全部旧的边界见 `updates.md` §12.2）；`-race` 不可用。
 - 约束仍适用：`agents.md`（纯 Go 无 cgo、逻辑在 internal/UI 只渲染、导出符号注释、错误向上传、不过度抽象/防御）；文件修改只用 write/edit/apply_patch（gofmt 可以）；不读取/打印 token、私钥、Secret；已发布 tag 不可变、不 force-push；macOS runner 保持 `macos-15-intel`。工具链：`D:\Install\go1.27.3\bin\go.exe`、`GOTOOLCHAIN=local CGO_ENABLED=0`，workbuddy 测试约 1–2 分钟。
+
+## 14. 第四轮续作交接（2026-12-25：真实窗口/托盘/更新窗口按钮交互验证；v0.2.4）
+
+> 按用户指示：本轮**不继续验证协议/Claude 兼容问题**（adaptive thinking、thinking signature、上游 11128 等留待后续，见 §13.5/interfaces.md §8），改用开源/本地自动化工具补齐真实桌面交互。CUA 仍授权超时，**未重试 CUA**。
+
+### 14.1 结果一句话
+
+- 用开源 Pillow 截图 + Python ctypes 调用 Win32 `SetCursorPos`/`mouse_event` 发送实际系统输入（临时脚本 `%TEMP%\model-proxy-ui\automation.py`，不入库），对真实安装版窗口完成：导航/主题三选项/用量保存/自动检查开关、设置页「检查更新」→更新窗口「Install Update」→「Relaunch Now」→`App.Relaunch`、关窗隐藏托盘、托盘左键恢复与右键菜单「打开主窗口」「退出 Model Proxy」；全部用截图 + `/api/config`/`updater.json` + 进程/端口状态交叉核实。证据截图全在 `%TEMP%\model-proxy-ui\`，细节见 `docs/design/updates.md` §13。
+- 为提供更新目标，发布 **v0.2.4**（`fabfd50`，仅版本号+CHANGELOG）：Actions run `51739525783` 全绿（meta 7s、linux 1m47s、windows 1m48s、darwin 5m28s、checksums 6s）；22 附件、`SHA256SUMS` 18 行全 OK、3 平台归档 + 9 个 delta 双签全 valid；真实镜像测试 `real manifest version=0.2.4 archive=10007623 bytes`（19.0s）。详见 `updates.md` §12.1/§13。
+
+### 14.2 关键验证事实
+
+- **窗口与导航**：安装版 v0.2.2 以 `--data-dir %TEMP%\model-proxy-ui\data --port 5711` 启动（PID 3628，窗口类 `MyGoWindow` 1550×1025）。真实点击「统计」「日志」「设置」切换成功，截图 `window1-main.png`/`window2-stats.png`/`window4-logs.png`/`window5-settings.png`。
+- **设置真实点击**：主题「深色→浅色→跟随系统」后 `/api/config` 的 `ui.theme` 依次 `dark`→`light`→`system`（初始 `system`），`data\config.json` 同步写入；用量「调试明细」打开并「保存用量设置」后 `usage.debugDetails=true`，出现「用量设置已保存」toast；「自动检查更新」开关点击两次使 `updater.json` 依次写入 `automaticChecks:false`→`true`。截图 `window8-settings-dark.png`、`window10-usage-saved-dark.png`、`window11-settings-light.png`、`window13-settings-system.png`、`window16-update-card-after-switch.png`。
+- **更新窗口按钮（v0.2.2→v0.2.4）**：设置页点「检查更新」→ 原生 `Software Update` 窗口显示 0.2.4 可用（`window17-update-offer.png`）→ 勾选「Automatically download and install updates in the future」（`window18-update-checkbox.png`）→ 点「Install Update」（先重新检查，`window19-update-progress.png`）→ 下载/验签/替换后进入 “Ready to Relaunch”（`window20-update-state.png`，磁盘 exe 已 0.2.4，`updater.json` 的 `automaticDownloads:true`、`lastCheck=14:43:57.4034797+08:00`）→ 点「Relaunch Now」→ **旧 PID 3628 退出，新 PID 29632 于 14:46:00 以相同参数启动**（父 PID 3628）；`/healthz`、`--version` 均 0.2.4，`.mygo-previous` 已删除，新主窗口 hwnd 9244164（`window21-v024-relaunched.png`）；14:46:15 自动检查成功。这是真实用户点击路径，不是外部停进程+启动替代。
+- **托盘/退出**：点击窗口 X 后窗口不可见但 PID 29632 存活、`/healthz` 200（14:48:57）；展开任务栏隐藏图标（蓝底白 M 图标，悬停 tooltip “Model Proxy”），左键恢复窗口（14:51:39 健康 200，`window22-restored-from-tray.png`）；右键菜单含「打开主窗口」「退出 Model Proxy」（`crop-tray-menu2.png`），点「打开主窗口」恢复（`window23-opened-from-tray-menu.png`）；再次隐藏后右键点「退出 Model Proxy」→ 进程退出、5711 无监听、健康检查失败（菜单截图 `crop-tray-menu4.png`）。
+- **最终状态**：安装版 **v0.2.4**，已停止；无 Model Proxy 进程；`.mygo-previous` 不存在；`updater.json` 已恢复测试前备份（仅旧 `lastCheck`，不自动下载）；`mygo-rolled-back` 仍为 `0.2.3`（早先回滚测试遗留，对 0.2.4 无影响）。测试数据/截图/日志在 `%TEMP%\model-proxy-ui\`；`%TEMP%\model-proxy-release\v0.2.4\` 为附件验证副本。是否卸载留给用户（`Uninstall.exe /S`）。
+
+### 14.3 仍未完成 / 后续
+
+1. **协议/Claude 兼容**（本轮按要求暂缓）：adaptive thinking / output_config effort 未映射；非空 thinking signature 无法在 WorkBuddy OpenAI 上游验证；初始 system-role 探测 400 噪声与 `/api/logs` 的 model/stream 记录口径；上游 code 11128；WorkBuddy lazy auth（先 `/v1/models` 才 ready）。详见 §13.5 与 `interfaces.md` §8。
+2. **UI 其余边界**：CUA 仍未授权（上述用 Win32 自动化验证，不是 CUA）；托盘菜单在窗口已显示时的行为、拖拽缩放/窗口状态持久化、系统外观变化、更新失败/验签失败错误 UI 未覆盖。
+3. M3 其余管理端点/Provider 启停与 10s draining、发现重扫、模型表/别名/测试、日志 SSE、趋势图/CSV 仍按 `ui.md` §8 后续增量。
+4. macOS/Linux 未做安装升级/回滚实测（仅产物验签+镜像下载）；`-race` 本机不可用；`rapidgit` 旧缓存仍可能存在（客户端窗口内选最高版本的边界见 `updates.md` §12.2）。
+5. 旧版 v0.2.0/v0.2.1 的自动更新被镜像旧清单缺陷阻塞，用户需手动安装 v0.2.2+。
+
+### 14.4 本轮验证/提交
+
+- v0.2.4 为版本号提交（`fabfd50`）；最终 main（v0.2.4 + 文档修改）上 `gofmt -l .` 无输出、`go vet ./...` 无输出、`go test ./... -count=1 -timeout 10m` 全包通过（workbuddy 约 132s）、`mygo vet .` 通过；文档更新提交主题 `docs: record v0.2.4 update-window and tray interaction verification`（后续提交，HEAD 以 `git log -1` 为准）。
+- 文档：`docs/design/updates.md` §12（加 v0.2.4 行）与 §13（本轮交互验证）、`docs/design/design.md`、`README.md`、本 `HANDOFF.md` §14。
+- 约束不变：纯 Go 无 cgo/不过度抽象/错误向上传；文件修改只用 write/edit/apply_patch；不读取/打印 token/私钥/Secret；tag 不可变不 force-push；GitHub 443 抖动重试；工具链同 §13.6。
