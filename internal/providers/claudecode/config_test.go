@@ -32,7 +32,7 @@ const claudeSettings = `{
     "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-v4-pro",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-v4-pro",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-v4-flash",
-    "ANTHROPIC_REASONING_MODEL": "deepseek-v4-pro"
+    "ANTHROPIC_REASONING_MODEL": "deepseek-v4-reasoning"
   },
   "model": "fallback-model"
 }`
@@ -43,11 +43,11 @@ func TestSourceLoadsClaudeCodeSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snap.Models) != 3 {
+	if len(snap.Models) != 4 {
 		t.Fatalf("models = %#v", snap.Models)
 	}
 	if snap.Models[0].ID != "deepseek-v4-pro" || snap.Models[1].ID != "fallback-model" ||
-		snap.Models[2].ID != "deepseek-v4-flash" {
+		snap.Models[2].ID != "deepseek-v4-flash" || snap.Models[3].ID != "deepseek-v4-reasoning" {
 		t.Fatalf("model order = %#v", snap.Models)
 	}
 	if snap.Endpoint.Protocol != localagent.ProtocolAnthropic ||
@@ -56,9 +56,8 @@ func TestSourceLoadsClaudeCodeSettings(t *testing.T) {
 		snap.Endpoint.APIKey != "claude-token-123" {
 		t.Fatalf("endpoint = %#v", snap.Endpoint)
 	}
-	if !snap.Models[0].Capabilities.Tools || !snap.Models[0].Capabilities.Images ||
-		!snap.Models[0].Capabilities.Reasoning ||
-		strings.Join(snap.Models[0].Capabilities.Efforts, ",") != "low,medium,high,xhigh,max" {
+	if !snap.Models[0].Capabilities.Tools || snap.Models[0].Capabilities.Images ||
+		!snap.Models[0].Capabilities.Reasoning || len(snap.Models[0].Capabilities.Efforts) != 0 {
 		t.Fatalf("capabilities = %#v", snap.Models[0].Capabilities)
 	}
 	if snap.Account != "https://claude.example" {
@@ -163,7 +162,7 @@ func TestSourceConfigDirOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snap.Models) != 3 {
+	if len(snap.Models) != 4 {
 		t.Fatalf("models = %#v", snap.Models)
 	}
 	fields := s.ConfigFields()
@@ -172,5 +171,43 @@ func TestSourceConfigDirOverride(t *testing.T) {
 	}
 	if !strings.Contains(string(s.GetConfig()), `"configDir"`) {
 		t.Fatalf("GetConfig = %s", s.GetConfig())
+	}
+}
+
+func TestConfiguredModelsResolvesAliasesAndScansDefaultEnv(t *testing.T) {
+	settings := settingsFile{Env: map[string]string{
+		"ANTHROPIC_MODEL":                "sonnet",
+		"ANTHROPIC_DEFAULT_SONNET_MODEL": "sonnet-resolved",
+		"ANTHROPIC_DEFAULT_FABLE_MODEL":  "fable-model",
+		"ANTHROPIC_DEFAULT_CUSTOM_MODEL": "custom-model",
+		"ANTHROPIC_REASONING_MODEL":      "reasoning-model",
+		"CLAUDE_CODE_SUBAGENT_MODEL":     "subagent-model",
+	}}
+	models := configuredModels(settings)
+	got := make([]string, len(models))
+	for i, m := range models {
+		got[i] = m.ID
+	}
+	want := []string{"sonnet-resolved", "custom-model", "fable-model", "reasoning-model", "subagent-model"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("models = %q, want %q", got, want)
+	}
+	settings = settingsFile{Env: map[string]string{"ANTHROPIC_MODEL": "opus"}}
+	if models := configuredModels(settings); len(models) != 0 {
+		t.Fatalf("unresolved alias was exposed: %#v", models)
+	}
+}
+
+func TestSourceDefaultConfigPathUsesUserHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	path, err := (&source{}).settingsPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if path != filepath.Join(home, ".claude", "settings.json") {
+		t.Fatalf("default settings path = %q", path)
 	}
 }

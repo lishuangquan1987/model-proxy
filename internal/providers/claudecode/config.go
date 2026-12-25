@@ -106,12 +106,11 @@ type settingsFile struct {
 	Model string            `json:"model"`
 }
 
-var modelEnvNames = []string{
-	"ANTHROPIC_MODEL",
-	"ANTHROPIC_DEFAULT_SONNET_MODEL",
-	"ANTHROPIC_DEFAULT_OPUS_MODEL",
-	"ANTHROPIC_DEFAULT_HAIKU_MODEL",
-	"ANTHROPIC_REASONING_MODEL",
+var modelAliasEnv = map[string]string{
+	"sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL",
+	"opus":   "ANTHROPIC_DEFAULT_OPUS_MODEL",
+	"haiku":  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+	"fable":  "ANTHROPIC_DEFAULT_FABLE_MODEL",
 }
 
 // Load 读取 Claude Code 用户级 settings.json 的显式 API 配置和模型 ID。
@@ -203,11 +202,17 @@ func endpointHost(raw string) string {
 }
 
 func configuredModels(settings settingsFile) []core.Model {
-	ids := make([]string, 0, len(modelEnvNames)+1)
-	add := func(id string) {
-		id = strings.TrimSpace(id)
+	ids := make([]string, 0, len(settings.Env))
+	add := func(raw string) {
+		id := strings.TrimSpace(raw)
 		if id == "" {
 			return
+		}
+		if envName, ok := modelAliasEnv[strings.ToLower(id)]; ok {
+			id = strings.TrimSpace(settings.Env[envName])
+			if id == "" || strings.EqualFold(id, raw) {
+				return
+			}
 		}
 		for _, existing := range ids {
 			if existing == id {
@@ -218,19 +223,24 @@ func configuredModels(settings settingsFile) []core.Model {
 	}
 	add(settings.Env["ANTHROPIC_MODEL"])
 	add(settings.Model)
-	for _, name := range modelEnvNames {
-		if name == "ANTHROPIC_MODEL" {
-			continue
+	defaultKeys := make([]string, 0)
+	for name := range settings.Env {
+		if strings.HasPrefix(name, "ANTHROPIC_DEFAULT_") && strings.HasSuffix(name, "_MODEL") {
+			defaultKeys = append(defaultKeys, name)
 		}
+	}
+	sort.Strings(defaultKeys)
+	for _, name := range defaultKeys {
 		add(settings.Env[name])
 	}
+	add(settings.Env["ANTHROPIC_REASONING_MODEL"])
+	add(settings.Env["CLAUDE_CODE_SUBAGENT_MODEL"])
 	models := make([]core.Model, 0, len(ids))
 	for _, id := range ids {
 		models = append(models, core.Model{
 			ID: id, Name: id,
 			Capabilities: core.ModelCapabilities{
-				Images: true, Tools: true, Reasoning: true,
-				Efforts: []string{"low", "medium", "high", "xhigh", "max"},
+				Tools: true, Reasoning: true,
 			},
 		})
 	}
