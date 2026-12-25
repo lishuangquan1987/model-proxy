@@ -182,7 +182,7 @@ func TestUpstreamURL(t *testing.T) {
 		base     string
 		want     string
 	}{
-		{ProtocolOpenAIChat, "https://router.example", "https://router.example/v1/chat/completions"},
+		{ProtocolOpenAIChat, "https://router.example", "https://router.example/chat/completions"},
 		{ProtocolOpenAIChat, "https://router.example/v1/", "https://router.example/v1/chat/completions"},
 		{ProtocolAnthropic, "https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic/v1/messages"},
 		{ProtocolAnthropic, "https://api.anthropic.com/v1", "https://api.anthropic.com/v1/messages"},
@@ -224,7 +224,7 @@ func TestProviderChatDispatchesThreeProtocols(t *testing.T) {
 		bodyCheck func(*testing.T, map[string]any)
 	}{
 		{
-			name: "openai chat", protocol: ProtocolOpenAIChat, wantPath: "/v1/chat/completions", auth: AuthBearer,
+			name: "openai chat", protocol: ProtocolOpenAIChat, wantPath: "/chat/completions", auth: AuthBearer,
 			handler: func(t *testing.T, r *http.Request) string {
 				if got := r.Header.Get("Authorization"); got != "Bearer secret-token-12345" {
 					t.Errorf("Authorization = %q", got)

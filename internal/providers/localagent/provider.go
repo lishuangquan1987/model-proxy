@@ -515,11 +515,8 @@ func upstreamURL(protocol Protocol, base string) (string, error) {
 	path := strings.TrimRight(u.Path, "/")
 	switch protocol {
 	case ProtocolOpenAIChat:
-		if strings.HasSuffix(path, "/v1") {
-			u.Path = path + "/chat/completions"
-		} else {
-			u.Path = path + "/v1/chat/completions"
-		}
+		// OpenAI-compatible SDKs append /chat/completions to the configured base URL as given.
+		u.Path = path + "/chat/completions"
 	case ProtocolAnthropic:
 		if strings.HasSuffix(path, "/v1") {
 			u.Path = path + "/messages"
