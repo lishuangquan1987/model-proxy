@@ -109,7 +109,7 @@ func encodeMessage(m core.Message) ([]any, error) {
 	case core.RoleSystem:
 		role = "system"
 	case core.RoleDeveloper:
-		role = "developer"
+		role = "system"
 	default:
 		return nil, invalidRequest("unsupported message role " + string(m.Role))
 	}
@@ -425,7 +425,8 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 				return nil
 			}
 			if !t.started {
-				t.args = append(t.args, ev.Arguments)
+				// arguments.done carries the complete value; it replaces any buffered delta fragments.
+				t.args = []string{ev.Arguments}
 				return startTool(t)
 			}
 			t.delivered = true

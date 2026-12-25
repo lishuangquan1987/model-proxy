@@ -339,7 +339,7 @@ func TestEncodeChatRequestPreservesNonLeadingSystemInOrder(t *testing.T) {
 	if len(input) != 4 {
 		t.Fatalf("input = %#v", input)
 	}
-	wantRoles := []string{"user", "system", "developer", "assistant"}
+	wantRoles := []string{"user", "system", "system", "assistant"}
 	for i, want := range wantRoles {
 		if input[i].(map[string]any)["role"] != want {
 			t.Fatalf("input[%d] role = %v, want %s", i, input[i].(map[string]any)["role"], want)
@@ -359,6 +359,7 @@ func TestDecodeSSECallIDFromAuthoritativeDoneEvent(t *testing.T) {
 		`data: {"type":"response.created","response":{"id":"r","model":"m"}}`,
 		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_item","type":"function_call","name":"clock"}}`,
 		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_item","output_index":0,"delta":"{}"}`,
+		`data: {"type":"response.function_call_arguments.done","item_id":"fc_item","output_index":0,"arguments":"{}"}`,
 		`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_item","type":"function_call","call_id":"call_real","name":"clock","arguments":"{}"}}`,
 		`data: {"type":"response.completed","response":{"id":"r","status":"completed"}}`,
 	))
@@ -372,6 +373,36 @@ func TestDecodeSSECallIDFromAuthoritativeDoneEvent(t *testing.T) {
 	if events[2].Kind != core.EventToolCallDelta || events[2].ArgsDelta != "{}" ||
 		events[3].FinishReason != core.FinishToolCalls {
 		t.Fatalf("tail events = %#v", events[2:])
+	}
+}
+
+func TestDecodeSSEDelayedNameWithArgumentsDoneDeduplicates(t *testing.T) {
+	events, err := collect(t, sseReader(
+		`data: {"type":"response.created","response":{"id":"r","model":"m"}}`,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_item","type":"function_call","call_id":"call_real"}}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_item","output_index":0,"delta":"{\"tz\":"}`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_item","output_index":0,"delta":"\"UTC\"}"}`,
+		`data: {"type":"response.function_call_arguments.done","item_id":"fc_item","output_index":0,"arguments":"{\"tz\":\"UTC\"}"}`,
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_item","type":"function_call","call_id":"call_real","name":"clock","arguments":"{\"tz\":\"UTC\"}"}}`,
+		`data: {"type":"response.completed","response":{"id":"r","status":"completed"}}`,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := ""
+	deltaCount := 0
+	for _, e := range events {
+		if e.Kind == core.EventToolCallDelta {
+			deltaCount++
+			args += e.ArgsDelta
+		}
+	}
+	if deltaCount != 1 || args != `{"tz":"UTC"}` {
+		t.Fatalf("arguments were duplicated: %#v", events)
+	}
+	if events[1].Kind != core.EventToolCallStart || events[1].ToolCallID != "call_real" ||
+		events[1].ToolName != "clock" {
+		t.Fatalf("tool start = %#v", events[1])
 	}
 }
 
