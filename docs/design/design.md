@@ -207,7 +207,7 @@ POST /workbuddy/v1/messages
 - `usage.retentionDays` 控制消耗记录与请求日志的保留天数，默认 90；`usage.enabled` 可关闭记录；`usage.debugDetails` 默认 false（见 `usage.md`）。
 - `providers.<id>` 是各 provider 自己的配置块（由 provider 解析），公共层只解释 `enabled`/`port`/`apiKey`/`candidate` 等通用字段；`Plugin.New` 收到的 `raw` 为去掉 `enabled` 后的该块。
 - 凭据（token、refresh token）只存于数据目录的私有缓存文件（POSIX 0600 文件 + 0700 目录；Windows 以 NTFS ACL 限制仅当前用户与 SYSTEM）或来自本机客户端；不写入主配置，不出现在管理 API 响应中。
-- **配置热生效矩阵**（A22）：`models.*`、`server.apiKey`、`usage.*` 即时生效；`providers.<id>` 凭据相关字段重建该 provider（在途流按 10s 宽限）；`server.host/port` 先 bind 新地址成功再切换并关旧监听（失败保留旧端口）；`data-dir` 仅启动读取；不监听外部手工改文件。
+- **配置热生效矩阵**（A22）：`models.*`、`server.apiKey`、`usage.*` 即时生效；`providers.<id>` 凭据相关字段重建该 provider（在途流按 10s 宽限）；`server.host/port` 的目标设计是先 bind 新地址成功再切换并关旧监听（失败保留旧端口）——**当前 M3 实现只持久化，运行中不重绑、保存时不 bind，需重启生效**（`/api/state` 始终报告实际绑定地址，见 [ui.md](ui.md) §6 注）；`ui.theme` 写入配置并由桌面 UI 立即应用；`ui.autoCheckUpdates` 是保留字段，实际自动检查偏好由 MyGo updater 插件的 `updater.json` 维护（见 [updates.md](updates.md) §9）；`data-dir` 仅启动读取；不监听外部手工改文件。
 
 ## 8. 错误模型
 
@@ -245,7 +245,7 @@ POST /workbuddy/v1/messages
 - **本地发现**：按 Kind 列出本机已安装的候选（WorkBuddy 国内版、coder、codex 等），显示版本、状态与探测路径；`ready` 可一键启用，`needs_login` 提示先登录，仅发现未支持的显示“接入开发中”。发现本身不改变运行状态。
 - **Provider 详情页**：页签为概览 / 模型 / 接入 / 设置；展示 `Meta`、`Status`、`Details`；按钮根据可选接口 `Refresher`、`Diagnoser`、`Configurable` 动态出现。诊断信息包含凭据文件路径、格式（明文/加密）、Electron 路径等，不包含 token。
 
-> **M3 本轮落地状态（2026-12-25）**：主窗口壳（侧栏导航、网关状态、Provider 状态列表）、概览、统计（数字表）、日志（最近 200 条）、设置页（网关/用量/外观/数据目录/应用更新/关于）、Provider 只读概览与接入片段、主题切换、单实例、托盘与关窗隐藏、退出优雅关闭、`setupUpdater()` 与 `UpdatesCard()` 接线已实现。`ui.md` 中 Provider 启停与 10s draining 状态机、`/api/providers*` 管理端点、发现重新扫描、模型表/启停/别名、测试连通、Provider 配置表单、日志 SSE/debug、趋势图与 CSV 导出按钮尚未实现，属于后续 M3 增量，不能视为已交付。
+> **M3 本轮落地状态（2026-12-25）**：主窗口壳（侧栏导航、网关状态、Provider 状态列表）、概览、统计（数字表）、日志（最近 200 条）、设置页（网关/用量/外观/数据目录/应用更新/关于）、Provider 只读概览与接入片段、主题切换、单实例（headless 也持锁但不聚焦）、托盘与关窗隐藏、退出优雅关闭、`setupUpdater()` 与 `UpdatesCard()` 接线已实现；Gateway 状态用实际绑定地址，轮询失败时侧栏显示连接失败；配置写入串行化。`ui.md` 中 Provider 启停与 10s draining 状态机、`/api/providers*` 管理端点、发现重新扫描、模型表/启停/别名、测试连通、Provider 配置表单、日志 SSE/debug、趋势图与 CSV 导出按钮尚未实现，属于后续 M3 增量，不能视为已交付。`ui.autoCheckUpdates` 为保留字段（实际偏好由 updater 插件维护），设置页更新卡片在开发构建下禁用自动检查/检查按钮。
 
 ## 10. 目录结构（拟定）
 
@@ -285,7 +285,7 @@ docs/design/                  本目录
 
 **更新落地与验收边界（2026-12-25）**：更新计划的任务 1–7 已落地代码（`mygo.json`/`CHANGELOG.md`、镜像更新源、`setupUpdater()` 接入点、`/api/updates*`、更新卡片、发布流水线与 `MYGO_UPDATER_PRIVATE_KEY` Secret）；首个正式 Release **`v0.1.0`** 已发布并验证：Actions 三平台产物与 `SHA256SUMS` 齐全、`sha256sum -c` 通过、用 `mygo.json` 公钥独立验证三平台清单 Ed25519 签名（`signature`/`signature2`）通过、真实镜像源下载测试通过；Windows 安装包已完成静默安装/启动/版本与更新端点/卸载冒烟（详见 [软件更新](updates.md) §10）。M4 仍需用安装版完成「下载 → 验签 → 替换 → 重启」端到端升级，并在 M3 设置页构建处调用 `UpdatesCard()`、在 `mygo.App.Run()` 之前调用 `setupUpdater()`；开发构建 `Updater.Enabled()==false` 属预期。
 
-**M3 本轮落地与验收边界（2026-12-25）**：桌面主窗口（侧栏/概览/统计/日志/设置）、Provider 只读页、主题（`ui.theme` 经 `PUT /api/config`）、托盘/单实例/优雅关闭和更新接线已落地；`setupUpdater()` 在桌面路径 `mygo.App.Run()` 前调用，`--headless` 不调用。打包构建实测 `/api/updates` 返回 `autoCheck:true`（与当前 Release 同版本时无 `availableVersion`），开发构建返回 `autoCheck:false`。M3 其余管理端点/Provider 启停状态机等仍未实现（见 §9 落地状态）；M4 安装版更新 E2E 尚未完成，见 [软件更新](updates.md) §11。
+**M3 本轮落地与验收边界（2026-12-25）**：桌面主窗口（侧栏/概览/统计/日志/设置）、Provider 只读页、主题（`ui.theme` 经 `PUT /api/config`）、托盘/单实例（headless 也持锁、不聚焦）/优雅关闭和更新接线已落地；`setupUpdater()` 在桌面路径 `mygo.App.Run()` 前调用，`--headless` 不调用。打包构建实测 `/api/updates` 返回 `autoCheck:true`（与当前 Release 同版本时无 `availableVersion`），开发构建返回 `autoCheck:false`。保存新 host/port 只持久化、重启后生效，`/api/state` 报告实际绑定地址；`ui.autoCheckUpdates` 为保留字段，自动检查偏好读 updater 插件。M3 其余管理端点/Provider 启停状态机等仍未实现（见 §9 落地状态）；M4 安装版更新 E2E 尚未完成，见 [软件更新](updates.md) §11。
 
 ## 12. 风险与边界
 

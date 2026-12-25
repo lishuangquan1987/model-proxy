@@ -19,12 +19,13 @@ import (
 	appui "github.com/lishuangquan/model-proxy/internal/ui"
 )
 
+// acquireSingleInstance 可在测试中替换：单测会在同一进程多次调用 run()，不能真的去拿
+// 系统级单实例锁。生产路径使用 MyGo 的进程级单实例锁（headless 也持有，但不聚焦）。
+var acquireSingleInstance = mygo.App.RequestSingleInstanceLock
+
 // runDesktop 启动桌面窗口：单实例锁优先于端口绑定；窗口内容经 /api/* 与同进程
 // Gin 通信；退出/更新重启时 App.Run 返回后再优雅关闭网关。
 func runDesktop(opts cliOptions) error {
-	if !mygo.App.RequestSingleInstanceLock() {
-		return nil
-	}
 	rt, err := setupRuntime(opts)
 	if err != nil {
 		return err

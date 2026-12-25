@@ -21,28 +21,28 @@
 | 文件 | 职责 |
 | --- | --- |
 | `cmd/model-proxy/main.go` | 参数解析 + 公共运行时装配（config/listener/provider/usage/router/http server）+ headless 主循环；`run()` 在 `--headless` 与桌面之间分派 |
-| `cmd/model-proxy/desktop.go`（新，`!js`） | 单实例锁、窗口、托盘、关闭隐藏/退出、在 `App.Run()` 前 `setupUpdater()`、Run 返回后的优雅关闭 |
+| `cmd/model-proxy/desktop.go`（新，`!js`） | 窗口、托盘、关闭隐藏/退出、在 `App.Run()` 前 `setupUpdater()`、Run 返回后的优雅关闭；单实例锁由 `run()` 统一获取（覆盖 headless 与桌面；headless 持锁不聚焦） |
 | `cmd/model-proxy/desktop_test.go`（新） | 桌面辅助纯函数（如 API 基址、关闭/隐藏决策）与 updater 注册标记测试（不启动真实事件循环） |
-| `internal/server/server.go` + `server_test.go` | `PUT /api/config` 增加 `ui.theme`/`ui.autoCheckUpdates` 部分更新与 theme 校验；不影响现有 server/usage 语义 |
+| `internal/server/server.go` + `server_test.go` | `PUT /api/config` 增加 `ui.theme` 校验；`ui.autoCheckUpdates` 保留但不经 PUT 应用；`/api/state` 报告实际绑定地址（`NewRouterWithAddress`） |
 | `internal/ui/app.go`（新） | `App` 状态、HTTP 轮询（2s `/api/state`）、页面导航、根视图、主题应用与系统主题监听（只订阅一次）、`AttachWindow/ShowWindow` |
 | `internal/ui/client.go`（新） | 控制面 HTTP 客户端：base URL + 运行时读 `server.apiKey` 的 Bearer；JSON 请求/错误体解析 |
 | `internal/ui/shell.go`（新） | 侧栏 + 内容区布局；网关状态、导航（概览/统计/日志/设置）、Provider 列表（只读） |
 | `internal/ui/pages.go`（新） | 概览、统计、日志、Provider 只读详情（概览 + 接入片段与复制） |
 | `internal/ui/settings.go`（新） | 设置页各卡片与保存动作；在构建处调用 `UpdatesCard()` |
 | `internal/ui/*_test.go`（新） | 纯函数/状态测试：API 基址、错误体、订阅 once、设置 patch 构造、格式化等；不做真实事件循环 |
-| `docs/design/design.md` / `ui.md` / `api.md` / `updates.md` | 同步 M3 本轮落地与未纳入边界、`ui` 配置字段通过 PUT `/api/config` 生效 |
+| `docs/design/design.md` / `ui.md` / `api.md` / `updates.md` | 同步 M3 本轮落地与未纳入边界、`ui.theme` 通过 PUT `/api/config` 生效、host/port 只持久化重启生效、autoCheckUpdates 为保留字段 |
 | `docs/superpowers/plans/2026-12-25-model-proxy-m3-desktop.md` | 本计划 |
 
 ## 任务 1：`PUT /api/config` 的 `ui` 字段
 
-- `uiPatch{Theme *string, AutoCheckUpdates *bool}` 逐字段合并；`theme` 仅允许 `system|light|dark`，非法返回 400 `invalid_request` 且不改内存/磁盘。
-- 不把 `ui.autoCheckUpdates` 强行同步到 updater 插件偏好（插件自身持久化 `AutomaticChecks`，设置页开关直接读插件状态）；本轮只保证字段可写入/读回。
+- `uiPatch{Theme *string}` 只应用主题；`theme` 仅允许 `system|light|dark`，非法返回 400 `invalid_request` 且不改内存/磁盘。
+- `ui.autoCheckUpdates` 是保留字段：PUT 静默忽略（不改写/不生效）；实际自动检查偏好由 updater 插件 `updater.json` 管理，设置页开关/更新窗口读写插件状态，`/api/updates.autoCheck` 取插件值。开发构建 `UpdatesCard` 禁用自动检查/检查按钮。
 - 测试：合法部分更新、非法 theme 拒绝且回滚、未提供字段保持原值。
 
 ## 任务 2：桌面入口与更新注册
 
 - 公共装配保持现有顺序：load config → CLI 校验/覆盖 → bind → usage → providers → service → router → http.Server；端口/非回环校验失败时仍不写 config（保留现有测试）。
-- 桌面路径：先 `RequestSingleInstanceLock()`（失败直接返回，已有实例接管）；`OnSecondInstance`/托盘点击/`OnActivate` 恢复并聚焦主窗口。
+- 单实例：在 `run()` 参数/版本处理后、分派前统一 `RequestSingleInstanceLock()`（失败直接返回，已有实例接管；headless 也持锁但不聚焦）；`OnSecondInstance`/托盘点击/`OnActivate` 恢复并聚焦主窗口（仅桌面）。测试用可替换钩子避免同进程多测试互相拒绝。
 - 窗口：`Width 1240, Height 820, MinWidth 1000, MinHeight 680`，`Content: mgo.View(app.View)`，`StateKey: "main"`。
 - 托盘：`mygo.NewTray`（程序内生成小 PNG 图标），左键显示窗口；右键菜单“打开主窗口/退出”；Linux 持久菜单，其余平台 PopUpMenu；托盘失败时关闭窗口直接退出（不把窗口藏成无入口）。
 - 关窗：`OnClose` 在托盘可用且 `!quitting` 时 `PreventDefault` + `Hide`；`OnBeforeQuit` 置 `quitting`。

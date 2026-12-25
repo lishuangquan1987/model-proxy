@@ -20,6 +20,7 @@ var (
 	updaterAutoChecks         = updater.AutomaticChecks
 	updaterAvailableVersion   = updater.AvailableVersion
 	updaterSetAutomaticChecks = updater.SetAutomaticChecks
+	updaterEnabled            = func() bool { return mygo.Updater.Enabled() }
 
 	// 订阅与信号放在包级，主题切换/设置页重建时复用：OnChange 订阅只注册一次，
 	// 不会累积旧闭包；新视图读取同一组信号即可拿到最新状态。
@@ -60,18 +61,22 @@ func currentAppVersion() string {
 func UpdatesCard() {
 	t := mgo.Untrack(mgo.Current().Theme)
 	auto, available := updatesState()
+	enabled := updaterEnabled()
 	ant.Card("应用更新", func() {
 		mgo.Column().Style(s.Width(s.Fill), s.Gap(t.Space(2))).Children(func() {
 			ant.Paragraph("使用 MyGo 签名更新与国内 GitHub 加速镜像；开发构建不支持就地更新。", ant.TextSecondary())
+			if !enabled {
+				ant.Paragraph("当前构建不支持自动更新（开发构建，或当前安装目录不可写）。", ant.TextSecondary())
+			}
 			mgo.Dynamic(func() {
 				ant.Descriptions([]ant.DescriptionItem{
 					{Label: "当前版本", Value: currentAppVersion()},
 					{Label: "可用版本", Value: available.Get()},
 				})
 			})
-			ant.SwitchWithLabel(auto, "自动检查更新", ant.OnChange(func() { updaterSetAutomaticChecks(auto.Peek()) }))
+			ant.SwitchWithLabel(auto, "自动检查更新", ant.Disabled(!enabled), ant.OnChange(func() { updaterSetAutomaticChecks(auto.Peek()) }))
 			mgo.Row().Style(s.Width(s.Fill), s.Gap(t.Space(2)), s.Wrap(true), s.Align(s.Center)).Children(func() {
-				ant.Button("检查更新", ant.OnClick(func() { checkForUpdates() }))
+				ant.Button("检查更新", ant.Disabled(!enabled), ant.OnClick(func() { checkForUpdates() }))
 			})
 		})
 	})

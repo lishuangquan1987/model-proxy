@@ -110,19 +110,20 @@ type App struct {
 	logsErr     string
 	logsGen     int
 
-	config        gateway.Config
-	configRev     *mgo.Signal[int]
-	themeMode     string
-	themeSeg      *mgo.Signal[int]
-	themeRev      *mgo.Signal[int]
-	themeWatch    sync.Once
-	hostEdit      *mgo.Signal[string]
-	portEdit      *mgo.Signal[float64]
-	apiKeyEdit    *mgo.Signal[string]
-	usageEnabled  *mgo.Signal[bool]
-	retentionEdit *mgo.Signal[float64]
-	debugDetails  *mgo.Signal[bool]
-	clearOpen     *mgo.Signal[bool]
+	config          gateway.Config
+	configRev       *mgo.Signal[int]
+	configWriteTail chan struct{}
+	themeMode       string
+	themeSeg        *mgo.Signal[int]
+	themeRev        *mgo.Signal[int]
+	themeWatch      sync.Once
+	hostEdit        *mgo.Signal[string]
+	portEdit        *mgo.Signal[float64]
+	apiKeyEdit      *mgo.Signal[string]
+	usageEnabled    *mgo.Signal[bool]
+	retentionEdit   *mgo.Signal[float64]
+	debugDetails    *mgo.Signal[bool]
+	clearOpen       *mgo.Signal[bool]
 }
 
 // NewApp 用初始配置快照创建 UI 状态；不会发起任何网络请求，Start 后才开始轮询。
@@ -335,6 +336,22 @@ func (a *App) requestLogs() {
 func (a *App) applyConfig(cfg gateway.Config) {
 	a.config = cfg
 	a.configRev.Set(a.configRev.Peek() + 1)
+}
+
+// enqueueConfigWrite 把配置写入串行化，保证请求按用户操作顺序发出并回写：
+// 快速切换主题或连续保存时，不会因为后发的响应先到而被旧响应覆盖。写操作仍由
+// 后台 goroutine 执行；UI 状态只在 postUI 回到主线程后更新。
+func (a *App) enqueueConfigWrite(fn func()) {
+	prev := a.configWriteTail
+	done := make(chan struct{})
+	a.configWriteTail = done
+	go func() {
+		if prev != nil {
+			<-prev
+		}
+		defer close(done)
+		fn()
+	}()
 }
 
 func (a *App) watchTheme() {

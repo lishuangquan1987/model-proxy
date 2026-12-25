@@ -53,6 +53,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 		_, err := fmt.Fprintln(stdout, "model-proxy "+server.Version)
 		return err
 	}
+	// 单实例锁覆盖 headless 与桌面：headless 持有锁但不聚焦（A23）。放在参数/版本处理之后，
+	// 让 --version/--help 不占用锁；第二实例在这里直接退出，由首实例处理参数。
+	if !acquireSingleInstance() {
+		return nil
+	}
 	dataDir, err := resolveDataDir(opts.dataDir)
 	if err != nil {
 		return err
@@ -139,7 +144,8 @@ func setupRuntime(opts cliOptions) (*appRuntime, error) {
 	if !server.IsLoopback(listenHost) && cfgNow.Server.APIKey == "" {
 		return nil, errors.New("non-loopback host requires server.apiKey")
 	}
-	addr := net.JoinHostPort(server.NormalizeHost(listenHost), strconv.Itoa(listenPort))
+	normalizedHost := server.NormalizeHost(listenHost)
+	addr := net.JoinHostPort(normalizedHost, strconv.Itoa(listenPort))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("listen %s: %w", addr, err)
@@ -200,7 +206,7 @@ func setupRuntime(opts cliOptions) (*appRuntime, error) {
 	}
 
 	svc := gateway.NewService(cfg, store, prov)
-	router := server.NewRouter(cfg, store, svc, providerIDs)
+	router := server.NewRouterWithAddress(cfg, store, svc, providerIDs, normalizedHost, listenPort)
 	srv := &http.Server{
 		Addr:    addr,
 		Handler: router,

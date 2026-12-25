@@ -63,7 +63,7 @@ func containsAll(t *testing.T, texts []string, wants ...string) {
 
 func stubUpdatesForTest(t *testing.T) {
 	t.Helper()
-	oldOnChange, oldAuto, oldAvailable, oldSet := updaterOnChange, updaterAutoChecks, updaterAvailableVersion, updaterSetAutomaticChecks
+	oldOnChange, oldAuto, oldAvailable, oldSet, oldEnabled := updaterOnChange, updaterAutoChecks, updaterAvailableVersion, updaterSetAutomaticChecks, updaterEnabled
 	oldOnce, oldAutoSig, oldAvailSig := updatesStateOnce, updatesAuto, updatesAvailable
 	updatesStateOnce = new(sync.Once)
 	updatesAuto, updatesAvailable = nil, nil
@@ -71,8 +71,9 @@ func stubUpdatesForTest(t *testing.T) {
 	updaterAutoChecks = func() bool { return true }
 	updaterAvailableVersion = func() string { return "0.2.0" }
 	updaterSetAutomaticChecks = func(bool) {}
+	updaterEnabled = func() bool { return true }
 	t.Cleanup(func() {
-		updaterOnChange, updaterAutoChecks, updaterAvailableVersion, updaterSetAutomaticChecks = oldOnChange, oldAuto, oldAvailable, oldSet
+		updaterOnChange, updaterAutoChecks, updaterAvailableVersion, updaterSetAutomaticChecks, updaterEnabled = oldOnChange, oldAuto, oldAvailable, oldSet, oldEnabled
 		updatesStateOnce, updatesAuto, updatesAvailable = oldOnce, oldAutoSig, oldAvailSig
 	})
 }
@@ -126,11 +127,22 @@ func TestViewSettingsAndUpdatesCard(t *testing.T) {
 	)
 }
 
+func TestUpdatesCardExplainsUnavailableUpdater(t *testing.T) {
+	stubUpdatesForTest(t)
+	updaterEnabled = func() bool { return false }
+	a := newTestUI(t)
+	tt := mgo.NewTester(a.View, 1240, 1800)
+	defer tt.Close()
+	a.page.Set(pageSettings)
+	tt.Frame()
+	containsAll(t, tt.Texts(), "应用更新", "当前构建不支持自动更新（开发构建，或当前安装目录不可写）。")
+}
+
 func TestUpdatesSubscriptionDoesNotAccumulateOnThemeRebuild(t *testing.T) {
-	oldOnChange, oldAuto, oldAvailable, oldSet := updaterOnChange, updaterAutoChecks, updaterAvailableVersion, updaterSetAutomaticChecks
+	oldOnChange, oldAuto, oldAvailable, oldSet, oldEnabled := updaterOnChange, updaterAutoChecks, updaterAvailableVersion, updaterSetAutomaticChecks, updaterEnabled
 	oldOnce, oldAutoSig, oldAvailSig := updatesStateOnce, updatesAuto, updatesAvailable
 	defer func() {
-		updaterOnChange, updaterAutoChecks, updaterAvailableVersion, updaterSetAutomaticChecks = oldOnChange, oldAuto, oldAvailable, oldSet
+		updaterOnChange, updaterAutoChecks, updaterAvailableVersion, updaterSetAutomaticChecks, updaterEnabled = oldOnChange, oldAuto, oldAvailable, oldSet, oldEnabled
 		updatesStateOnce, updatesAuto, updatesAvailable = oldOnce, oldAutoSig, oldAvailSig
 	}()
 	updatesStateOnce = new(sync.Once)
@@ -143,6 +155,7 @@ func TestUpdatesSubscriptionDoesNotAccumulateOnThemeRebuild(t *testing.T) {
 	updaterAutoChecks = func() bool { return true }
 	updaterAvailableVersion = func() string { return "0.2.0" }
 	updaterSetAutomaticChecks = func(bool) {}
+	updaterEnabled = func() bool { return true }
 
 	a := newTestUI(t)
 	tt := mgo.NewTester(a.View, 1240, 1800)
@@ -186,6 +199,24 @@ func TestThemeRevAppliesNewTheme(t *testing.T) {
 	after := tt.Image().RGBAAt(1200, 780)
 	if after.R > 60 {
 		t.Fatalf("dark theme not applied after rebuild: before=%v after=%v", before, after)
+	}
+}
+
+// 轮询失败后侧栏必须换成错误徽标并提示是旧数据，而不是继续显示绿色“网关运行中”。
+func TestSidebarShowsStateErrorInsteadOfStaleRunning(t *testing.T) {
+	a := newTestUI(t)
+	tt := mgo.NewTester(a.View, 1240, 820)
+	defer tt.Close()
+	tt.Frame()
+	containsAll(t, tt.Texts(), "网关运行中 · 127.0.0.1:5678")
+
+	a.stateErr = "internal: boom"
+	a.stateRev.Set(a.stateRev.Peek() + 1)
+	tt.Frame()
+	joined := strings.Join(tt.Texts(), " | ")
+	containsAll(t, tt.Texts(), "控制面连接失败", "显示的是上次状态；界面会自动重试。")
+	if strings.Contains(joined, "网关运行中 · 127.0.0.1:5678") {
+		t.Fatalf("sidebar still shows stale running badge: %s", joined)
 	}
 }
 

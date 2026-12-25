@@ -109,6 +109,15 @@ func (a *App) sidebar(t *mgo.Theme) {
 		mgo.Dynamic(func() {
 			_ = a.stateRev.Get()
 			switch {
+			case a.stateErr != "":
+				// 轮询失败时不能继续显示旧的绿色“运行中”：侧栏必须优先暴露连接问题，
+				// 有上次结果时明确标注是旧数据。
+				ant.BadgeStatus(ant.BadgeStatusError, "控制面连接失败")
+				if a.stateLoaded {
+					hint("显示的是上次状态；界面会自动重试。")
+				} else {
+					hint("请确认网关已启动；界面会自动重试。")
+				}
 			case a.stateLoaded:
 				gw := a.state.Gateway
 				kind := ant.BadgeStatusError
@@ -118,9 +127,6 @@ func (a *App) sidebar(t *mgo.Theme) {
 					label = fmt.Sprintf("网关运行中 · %s:%d", gw.Host, gw.Port)
 				}
 				ant.BadgeStatus(kind, label)
-			case a.stateErr != "":
-				ant.BadgeStatus(ant.BadgeStatusError, "无法连接控制面")
-				hint("请确认网关已启动；界面会自动重试。")
 			default:
 				ant.BadgeStatus(ant.BadgeStatusProcessing, "正在连接网关…")
 			}

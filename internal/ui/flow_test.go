@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	mgo "github.com/egoist/mygo/ui"
+
 	"github.com/lishuangquan/model-proxy/internal/gateway"
 )
 
@@ -180,5 +182,72 @@ func TestFetchStateErrorPreservesData(t *testing.T) {
 	}
 	if a.stateErr != "internal: boom" {
 		t.Fatalf("stateErr = %q", a.stateErr)
+	}
+}
+
+// 连续切主题必须按操作顺序串行写入/回写：第一个请求故意更慢，若并发发出则第二个
+// （light）先回写、旧的 dark 回写覆盖，最终就会停在 dark；串行化后最终应为 light。
+func TestThemeWritesAreSerializedInCallOrder(t *testing.T) {
+	slowStarted := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			UI struct {
+				Theme string `json:"theme"`
+			} `json:"ui"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode theme request: %v", err)
+		}
+		if body.UI.Theme == "dark" {
+			slowStarted <- struct{}{}
+			time.Sleep(200 * time.Millisecond)
+		} else {
+			time.Sleep(10 * time.Millisecond)
+		}
+		cfg := gateway.DefaultConfig()
+		cfg.UI.Theme = body.UI.Theme
+		_ = json.NewEncoder(w).Encode(cfg)
+	}))
+	defer srv.Close()
+
+	a := newBareTestUI()
+	a.client = newAPIClient(srv.URL, func() string { return "" })
+	a.ctx = context.Background()
+	pending := make(chan func(), 8)
+	a.postUIHook = func(fn func()) { pending <- fn }
+
+	// 回调里的 ant.Message/ant.Apply 需要窗口上下文：Tester 里用快捷键在事件处理
+	// 上下文里执行排队回调，模拟真实 win.Update 的执行环境。
+	tt := mgo.NewTester(func() {
+		a.View()
+		mgo.Shortcut(mgo.Cmd, mgo.KeyF12, func() {
+			select {
+			case fn := <-pending:
+				fn()
+			default:
+			}
+		})
+	}, 1240, 1800)
+	defer tt.Close()
+	tt.Frame()
+
+	a.themeSeg.Set(2) // dark，先发但故意慢
+	a.selectTheme(2)
+	a.themeSeg.Set(1) // light，后发但必须等前一个写完
+	a.selectTheme(1)
+	select {
+	case <-slowStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow dark request never started")
+	}
+	waitFor(t, "both theme callbacks", func() bool { return len(pending) == 2 })
+	tt.Key(mgo.Cmd, mgo.KeyF12)
+	tt.Frame()
+	tt.Key(mgo.Cmd, mgo.KeyF12)
+	tt.Frame()
+
+	if a.themeMode != "light" || a.themeSeg.Peek() != 1 || a.config.UI.Theme != "light" {
+		t.Fatalf("final theme state = mode:%q seg:%d config:%q, want light/1/light",
+			a.themeMode, a.themeSeg.Peek(), a.config.UI.Theme)
 	}
 }

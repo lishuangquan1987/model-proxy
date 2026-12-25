@@ -152,7 +152,7 @@ func (a *App) putConfig(patch map[string]any, okMessage string, after func(gatew
 		ant.Message("控制面尚未就绪，请稍后重试", ant.MessageType(ant.StatusWarning))
 		return
 	}
-	go func() {
+	a.enqueueConfigWrite(func() {
 		reqCtx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
 		defer cancel()
 		var cfg gateway.Config
@@ -168,7 +168,7 @@ func (a *App) putConfig(patch map[string]any, okMessage string, after func(gatew
 			}
 			ant.Message(okMessage, ant.MessageType(ant.StatusSuccess), ant.MessageDuration(2500*time.Millisecond))
 		})
-	}()
+	})
 }
 
 func (a *App) saveGateway() {
@@ -211,17 +211,12 @@ func (a *App) selectTheme(idx int) {
 		return
 	}
 	mode := themeModes[idx]
-	oldMode := a.themeMode
-	if mode == oldMode {
-		return
-	}
-	oldIdx := themeIndex(oldMode)
 	if a.ctx == nil {
-		a.themeSeg.Set(oldIdx)
+		a.themeSeg.Set(themeIndex(a.themeMode))
 		ant.Message("控制面尚未就绪，请稍后重试", ant.MessageType(ant.StatusWarning))
 		return
 	}
-	go func() {
+	a.enqueueConfigWrite(func() {
 		reqCtx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
 		defer cancel()
 		var cfg gateway.Config
@@ -230,7 +225,11 @@ func (a *App) selectTheme(idx int) {
 		}, &cfg)
 		a.postUI(func() {
 			if err != nil {
-				a.themeSeg.Set(oldIdx)
+				// 只有用户仍停在这次失败的选择上才恢复为最后成功应用的主题；若用户
+				// 已经选了更新的值，交给队列中后续那次写入处理，不能回滚新选择。
+				if a.themeSeg.Peek() == idx {
+					a.themeSeg.Set(themeIndex(a.themeMode))
+				}
 				ant.Message("主题切换失败："+err.Error(), ant.MessageType(ant.StatusError))
 				return
 			}
@@ -240,5 +239,5 @@ func (a *App) selectTheme(idx int) {
 			a.themeRev.Set(a.themeRev.Peek() + 1)
 			ant.Message("主题已切换", ant.MessageType(ant.StatusSuccess), ant.MessageDuration(1500*time.Millisecond))
 		})
-	}()
+	})
 }
