@@ -120,9 +120,61 @@ func TestSourceCodexFallbackModelWithoutCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(snap.Models) != 1 || snap.Models[0].ID != "deepseek-v4-flash" ||
-		!snap.Models[0].Capabilities.Reasoning ||
-		strings.Join(snap.Models[0].Capabilities.Efforts, ",") != "low,medium,high,xhigh,max" {
+		snap.Models[0].Capabilities.Reasoning ||
+		len(snap.Models[0].Capabilities.Efforts) != 0 ||
+		snap.Models[0].Capabilities.Images {
 		t.Fatalf("fallback models = %#v", snap.Models)
+	}
+}
+
+func TestSourceCodexExplicitlyExcludedDefaultModelStaysExcluded(t *testing.T) {
+	catalog := `{"models":[
+	  {"slug":"hidden-default","display_name":"Hidden Default","visibility":"hide",
+	   "supported_reasoning_levels":[{"effort":"low"}]},
+	  {"slug":"visible-model","display_name":"Visible","visibility":"list"}
+	]}`
+	for _, body := range []string{
+		strings.Replace(codexConfigText, `model = "deepseek-v4-flash"`, `model = "hidden-default"`, 1),
+	} {
+		writeCodexFixture(t, body, catalog)
+		snap, err := (&source{}).Load(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.Models) != 1 || snap.Models[0].ID != "visible-model" {
+			t.Fatalf("excluded default was resurrected: %#v", snap.Models)
+		}
+	}
+}
+
+func TestSourceCodexSkipMalformedCatalogEntries(t *testing.T) {
+	home := writeCodexFixture(t, codexConfigText, `{"models":[
+	  {"display_name":"No slug","visibility":"list"},
+	  {"slug":"blank-visibility","display_name":"Blank Visibility"},
+	  {"slug":"not-api","visibility":"list","supported_in_api":false},
+	  {"slug":"good","display_name":"Good","visibility":"list"}
+	]}`)
+	models, found, _, err := readCodexCatalog(filepath.Join(home, "models.json"), "")
+	if err != nil || !found || len(models) != 1 || models[0].ID != "good" {
+		t.Fatalf("catalog models = %#v found=%v err=%v", models, found, err)
+	}
+}
+
+func TestSourceCodexExpandsTildeCatalogPath(t *testing.T) {
+	userHome := t.TempDir()
+	t.Setenv("USERPROFILE", userHome)
+	t.Setenv("HOME", userHome)
+	if err := os.WriteFile(filepath.Join(userHome, "models.json"), []byte(codexCatalog), 0600); err != nil {
+		t.Fatal(err)
+	}
+	config := strings.Replace(codexConfigText, `model_catalog_json = "models.json"`, `model_catalog_json = "~/models.json"`, 1)
+	writeCodexFixture(t, config, "")
+	snap, err := (&source{}).Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Models) != 2 {
+		t.Fatalf("tilde catalog models = %#v", snap.Models)
 	}
 }
 
@@ -183,5 +235,55 @@ func TestSourceCodexHomeOverrideAndConfigFields(t *testing.T) {
 	fields := s.ConfigFields()
 	if len(fields) != 1 || fields[0].Name != "home" || !strings.Contains(string(s.GetConfig()), `"home"`) {
 		t.Fatalf("fields/config = %#v %s", fields, s.GetConfig())
+	}
+}
+
+func TestSourceCodexHomeDirectoryPrecedenceAndDefault(t *testing.T) {
+	tmp := t.TempDir()
+	first := filepath.Join(tmp, "explicit")
+	second := filepath.Join(tmp, "env")
+	userHome := filepath.Join(tmp, "user")
+	t.Setenv("CODEX_HOME", second)
+	got, err := (&source{home: first}).homeDir()
+	if err != nil || got != first {
+		t.Fatalf("explicit home = %q err=%v", got, err)
+	}
+	got, err = (&source{}).homeDir()
+	if err != nil || got != second {
+		t.Fatalf("env home = %q err=%v", got, err)
+	}
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("USERPROFILE", userHome)
+	t.Setenv("HOME", userHome)
+	got, err = (&source{}).homeDir()
+	if err != nil || got != filepath.Join(userHome, ".codex") {
+		t.Fatalf("default home = %q err=%v", got, err)
+	}
+}
+
+func TestSourceCodexBearerWinsOverEnvKeyAndAuthJSONIgnored(t *testing.T) {
+	both := strings.Replace(codexConfigText,
+		`experimental_bearer_token = "codex-token-123"`,
+		`experimental_bearer_token = "codex-token-123"
+env_key = "CODEX_TEST_KEY"`, 1)
+	writeCodexFixture(t, both, codexCatalog)
+	t.Setenv("CODEX_TEST_KEY", "env-token-789")
+	snap, err := (&source{}).Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Endpoint.APIKey != "codex-token-123" {
+		t.Fatalf("bearer precedence failed: %q", snap.Endpoint.APIKey)
+	}
+
+	withoutToken := strings.Replace(codexConfigText, `experimental_bearer_token = "codex-token-123"`, ``, 1)
+	home := writeCodexFixture(t, withoutToken, codexCatalog)
+	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"OPENAI_API_KEY":"auth-json-key"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = (&source{}).Load(context.Background())
+	var le *localagent.LoadError
+	if !errors.As(err, &le) || le.State != core.StateNeedsLogin {
+		t.Fatalf("auth.json was unexpectedly used: %#v", err)
 	}
 }

@@ -125,7 +125,6 @@ type catalogFile struct {
 
 type catalogModel struct {
 	Slug                     string                  `json:"slug"`
-	ID                       string                  `json:"id"`
 	DisplayName              string                  `json:"display_name"`
 	ContextWindow            int                     `json:"context_window"`
 	MaxOutputTokens          int                     `json:"max_output_tokens"`
@@ -211,22 +210,25 @@ func (s *source) Load(ctx context.Context) (localagent.Snapshot, error) {
 	catalogPath := strings.TrimSpace(cfg.ModelCatalogJSON)
 	if catalogPath == "" {
 		catalogPath = filepath.Join(home, "models.json")
-	} else if !filepath.IsAbs(catalogPath) {
-		catalogPath = filepath.Join(home, catalogPath)
+	} else {
+		catalogPath = expandUserPath(catalogPath)
+		if !filepath.IsAbs(catalogPath) {
+			catalogPath = filepath.Join(home, catalogPath)
+		}
 	}
-	models, foundCatalog, err := readCodexCatalog(catalogPath, cfg.Model, cfg.ModelReasoningEffort)
+	models, foundCatalog, defaultExcluded, err := readCodexCatalog(catalogPath, cfg.Model)
 	if err != nil {
 		return localagent.Snapshot{}, &localagent.LoadError{
 			State: core.StateDegraded, Details: details, Cause: err, Message: "Codex 模型目录无效",
 		}
 	}
 	if len(models) == 0 {
-		if cfg.Model == "" {
+		if cfg.Model == "" || defaultExcluded {
 			return localagent.Snapshot{}, &localagent.LoadError{
-				State: core.StateDegraded, Details: details, Message: "Codex 没有配置可用的模型",
+				State: core.StateDegraded, Details: details, Message: "Codex 没有可用的模型",
 			}
 		}
-		models = []core.Model{fallbackCodexModel(cfg.Model, cfg.ModelReasoningEffort)}
+		models = []core.Model{fallbackCodexModel(cfg.Model)}
 	}
 	if !foundCatalog {
 		details = append(details, core.Detail{Label: "模型目录", Value: "未找到；使用配置模型"})
@@ -251,30 +253,32 @@ func (s *source) Load(ctx context.Context) (localagent.Snapshot, error) {
 	}, nil
 }
 
-func readCodexCatalog(path, defaultModel, defaultReasoning string) ([]core.Model, bool, error) {
+func readCodexCatalog(path, defaultModel string) ([]core.Model, bool, bool, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	var catalog catalogFile
 	if err := json.Unmarshal(data, &catalog); err != nil {
-		return nil, true, err
+		return nil, true, false, err
 	}
 	var models []core.Model
 	seen := map[string]bool{}
+	defaultExcluded := false
 	for _, m := range catalog.Models {
-		if m.Visibility != "" && m.Visibility != "list" {
-			continue
-		}
-		if m.SupportedInAPI != nil && !*m.SupportedInAPI {
-			continue
-		}
 		id := strings.TrimSpace(m.Slug)
 		if id == "" {
-			id = strings.TrimSpace(m.ID)
+			continue
+		}
+		excluded := m.Visibility != "list" || (m.SupportedInAPI != nil && !*m.SupportedInAPI)
+		if id == defaultModel && excluded {
+			defaultExcluded = true
+		}
+		if excluded {
+			continue
 		}
 		if id == "" || seen[id] {
 			continue
@@ -303,19 +307,30 @@ func readCodexCatalog(path, defaultModel, defaultReasoning string) ([]core.Model
 			Capabilities: capabilities,
 		})
 	}
-	if defaultModel != "" && !seen[defaultModel] {
-		models = append([]core.Model{fallbackCodexModel(defaultModel, defaultReasoning)}, models...)
+	if defaultModel != "" && !seen[defaultModel] && !defaultExcluded {
+		models = append([]core.Model{fallbackCodexModel(defaultModel)}, models...)
 	}
-	return models, true, nil
+	return models, true, defaultExcluded, nil
 }
 
-func fallbackCodexModel(id, reasoning string) core.Model {
-	m := core.Model{ID: id, Name: id, Capabilities: core.ModelCapabilities{Tools: true}}
-	if strings.TrimSpace(reasoning) != "" {
-		m.Capabilities.Reasoning = true
-		m.Capabilities.Efforts = []string{"low", "medium", "high", "xhigh", "max"}
+func fallbackCodexModel(id string) core.Model {
+	return core.Model{ID: id, Name: id, Capabilities: core.ModelCapabilities{Tools: true}}
+}
+
+func expandUserPath(path string) string {
+	if path == "~" {
+		if home, err := os.UserHomeDir(); err == nil {
+			return home
+		}
+		return path
 	}
-	return m
+	if !strings.HasPrefix(path, "~/") && !strings.HasPrefix(path, `~\`) {
+		return path
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, filepath.FromSlash(strings.TrimPrefix(path[2:], "/")))
+	}
+	return path
 }
 
 func endpointHost(raw string) string {
