@@ -1,9 +1,9 @@
-# model-proxy 实施交接（2026-12-25 再次更新：M3 已实现待修订，尚未合并/发布）
+# model-proxy 实施交接（2026-12-25 更新：M3 合并、v0.2.x 发布、安装版更新/回滚 E2E 完成）
 
 > 本文件是工作交接，不是规格；后续优先依据 `agents.md`、`docs/design/` 和两份计划文档继续。
-> **最新状态（2026-12-25 第二轮暂停）**：`main` 的**代码/CI 基线为 `320de51`**（v0.1.0 状态），当前 main HEAD 只在 320de51 之上追加了 HANDOFF 文档提交（以 `git log` 为准；无代码变化）。M3 桌面主窗口/设置页/应用内更新接线已实现并推送到 `feat/m3-desktop`（独立 worktree，HEAD `e819df6`），但**独立审查未通过，尚未合并 main、尚未发布 v0.2.0、M4 安装版更新 E2E 与 Claude Code E2E 均未做**。请先读 **§12**（本轮详细交接、审查结论、待办与发布/E2E 步骤）；§9–§11 是上一轮 v0.1.0 的状态与依据，其中“M3 未接线”等已过期；§3–§8 是更早历史。§2 的约束仍适用。
+> **最新状态（2026-12-25 第三轮续作完成）**：`main` 代码基线/最新发布为 **v0.2.3 → `a4fea50`**（tag `v0.2.3`）；本 §13 的文档更新是其后继提交（HEAD 以 `git log -1` 为准）。已发布 **v0.2.0（M3 基线）、v0.2.1、v0.2.2（修复镜像旧清单漏更新）、v0.2.3（更新/回滚目标）**；M3 经两轮独立审查通过后合并；Windows 安装版已完成 v0.2.2→v0.2.3 **自动更新成功链路**与 **未确认启动→回滚到 v0.2.2** 的真实 E2E；Claude Code 2.1.358 真实多轮工具调用（Read+Bash）通过，但默认 adaptive thinking 未映射、非空 thinking signature 往返未验证。**当前状态、提交、版本、E2E 证据与未完成项以 §13 为准**；§1–§12 是历史交接（§12 的“未合并/未验证”等已过期，§2 约束仍适用）。详见 `docs/design/updates.md` §12 与 `docs/design/interfaces.md` §8。
 
-## 1. 当前路径与状态（2026-12-25 最终）
+## 1. 历史路径与状态（v0.1.0 轮次；已被 §13 取代）
 
 - 仓库：`/mnt/e/Project2026/model-proxy`（Windows `E:\Project2026\model-proxy`），默认分支 `main`；本 `HANDOFF.md` 已提交入库（其提交在 `497ba38` 之后，仅文档；代码/CI/Release 与 `497ba38` 一致）。
 - 代码/CI 状态截至 `497ba38e838d71aa56ccee9c6cc7d14cdb7ed256`：`main` 与 `implement-model-proxy` 均包含该提交并已推送，当时远端一致、工作树 clean；本 HANDOFF 提交仅追加于 `main`（`main` 因此再前进一个文档提交，`implement-model-proxy` 停在 `497ba38`；二者代码/CI/Release 内容相同）。`v0.1.0..main` 仅 4 个内容文件（CI runner + 文档，之后仅有 HANDOFF 文档），**产品代码与 tag `v0.1.0`（`70e8ca3`）相同**。
@@ -213,7 +213,7 @@ git diff --check
 最终回复请用中文：实际完成项（提交/命令/证据）、独立审查结论、未完成/外部阻塞、下一步建议；不要声称未验证的事项已验证。
 ```
 
-## 12. 本轮续接交接（2026-12-25 M3 中途暂停，用户要求停止并写交接）
+## 12. 历史交接：M3 中途暂停（2026-12-25；已过期，以 §13 为准）
 
 ### 12.1 一眼看懂当前状态
 
@@ -353,3 +353,60 @@ git diff --check
 
 约束：遵守仓库 agents.md（纯 Go 无 cgo、UI 只渲染、逻辑在 internal、导出符号注释、错误向上传、不过度抽象/防御、不绕过 antdesign）；文件修改只用 write/edit/apply_patch（gofmt 可以）；Go 用 D:\Install\go1.27.3\bin\go.exe（/mnt/d/...），GOTOOLCHAIN=local CGO_ENABLED=0，不要 -race；workbuddy 测试 2–3 分钟正常；不要读取/打印 token/私钥/Secret。最终中文报告：完成项（提交/命令/证据）、独立审查结论、未完成/阻塞、下一步；不要声称未验证的事项已验证。
 ```
+
+## 13. 第三轮续作交接（2026-12-25：M3 合并、v0.2.x 发布、M4 E2E 与 Claude Code 实测）
+
+> 本节为当前状态；§1–§12 是历史。更新/发布/E2E 细节见 `docs/design/updates.md` §12，Claude Code 见 `docs/design/interfaces.md` §8。
+
+### 13.1 当前 Git / 发布状态
+
+- `main` 最新发布提交 **`a4fea50`**（v0.2.3）；本 §13 的文档更新提交在其后（HEAD 以 `git log -1` 为准）。已推送 `origin/main`、全部 tag。
+- 发布（均非 draft/非 pre-release；tag → commit；Actions Release run）：
+
+| 版本 | tag → commit | run | 结果 |
+| --- | --- | --- | --- |
+| v0.2.0（M3 基线） | `v0.2.0`（a4db149）→ `c834411` | `51710646834` | 全绿；16 附件；12 行 SHA256SUMS 全 OK + 3 清单双签 |
+| v0.2.1（原更新目标） | `v0.2.1`（f1f05f8）→ `94960a8` | `51712746164` | 全绿；19 附件；15 行校验 + 3 清单双签 |
+| v0.2.2（修复旧清单漏更新） | `v0.2.2`（f18eeb4）→ `d6f3089` | `51716844231` | 全绿；22 附件；18 行校验 + 3 清单双签（含 9 个 delta） |
+| v0.2.3（更新/回滚目标） | `v0.2.3`（21a2c58）→ `a4fea50` | `51718294207` | 全绿；22 附件；18 行校验 + 3 清单双签（含 9 个 delta） |
+
+- 每个 Release 全部附件的 `sha256sum -c SHA256SUMS` 与独立公钥 Ed25519 双签（`signature` + `signature2`，归档及全部 delta）均通过；明细（job 耗时、附件数、镜像回源）见 `updates.md` §12.1。修复/发布提交：`47928e2`、`da95168`（修复+测试/注释）、`d6f3089`（v0.2.2 版本提交）、`a4fea50`（v0.2.3）。
+- 当前 worktrees（未清理，清理决定留给用户）：main；`.agents/worktrees/m3-desktop`（feat/m3-desktop `bb151c4`，已合并）；`.agents/worktrees/fix-updates-stale`（fix/updates-stale-manifest `da95168`，已合并）；release-v0.2.0（c834411）、release-v0.2.1（94960a8）、release-v0.2.2（d6f3089）、release-v0.2.3（a4fea50）；implement-model-proxy（旧分支 497ba38）。不要 force-push/未经确认删分支。
+- 本轮未改 `.github/workflows/*`；无 `workflow` scope 问题。GitHub git push 偶发 443/连接中断，重试后成功（main 与标签最终均已推送）。
+
+### 13.2 M3 审查、修复与合并
+
+- 首轮独立审查 `m3-reviewer` 提出 2 P1/5 P2；修复 `b26c7d8`（headless 也参与单实例锁、`/api/state` 报实际绑定地址、轮询失败侧栏、配置写入串行、`ui.autoCheckUpdates` 改为保留字段、开发构建更新卡禁用、文档同步等），`bb151c4` 又修复复审 4 个 P2（`themeGen` 防止旧失败回滚新选择、桌面偏好变化全模式重建、陈旧注释/文档、托盘实时状态列为未实现）。
+- 全新 `m3-reviewer-2` 复审 `320de51..b26c7d8` 通过，增量复审 `b26c7d8..bb151c4` 再次通过（无 P0/P1/P2）；`git merge --no-ff feat/m3-desktop` → `ce8dbca`，随后 v0.2.0 提交 `c834411`。CUA 仍授权超时（未重试）；真实窗口/托盘/主题点击/更新窗口按钮仍未验证，文档已注明。
+
+### 13.3 发现并修复的真实缺陷（v0.2.2）：镜像旧清单盖过新版本
+
+- 安装 v0.2.0 后自动检查写入 `lastCheck`（11:05:32）却从不出现 `availableVersion:0.2.1`。实测 `rapidgit.jjda.de5.net` 的 latest 清单最快（~0.8s）、但为缓存旧 `0.1.0`（`s-maxage=86400`、约 24h 不回源）；其它镜像 ~1–3s 返回 0.2.1。旧 `Source.Manifest` 取首个合法响应 → 稳定选中旧清单。v0.2.0 安装版因此未升级，0.2.0/0.2.1 的自动更新路径被这个缺陷阻塞（未用 hosts/proxy 绕过，不作为已验证成功路径）。
+- 修复 `47928e2` + `da95168`：首个合法响应后最多等 `RankGrace`（默认 2s）收集其它镜像清单，在合法响应的 `version` 中按 MyGo 语义选最高；全部作答立即决定；选中后才 `rememberAssets`。新增旧缓存 vs 新版本、多合法版本、窗口内取消、选中 size、版本比较表等测试。全新 `updates-fix-reviewer` 两轮复审通过；真实镜像测试从 `0.1.0` 变为 `0.2.3`。详见 `updates.md` §9/§12.2。
+- v0.2.2/v0.2.3 已发布并验签。**v0.2.0/v0.2.1 用户无法靠自身自动更新获得修复，需要手动安装 v0.2.2+**；本轮没有用代理/改 hosts 去强行验证 v0.2.0→v0.2.1。
+
+### 13.4 安装版 E2E（Windows；详见 updates.md §12.3/§12.4）
+
+- **成功（v0.2.2→v0.2.3）**：覆盖安装 v0.2.2（`--version 0.2.2`，`%LOCALAPPDATA%\Programs\Model Proxy`）→ `updater.json` 设 `automaticChecks:true, automaticDownloads:true` → 启动 `--data-dir %TEMP%\model-proxy-m4\data --port 5701`。`11:42:56.162` `/api/updates` 出现 `availableVersion:"0.2.3"`；`11:42:59.895` `.mygo-previous\update`=`0.2.3 | from 0.2.2`，磁盘 exe `--version` 已是 0.2.3，旧 0.2.2 进程仍存活。外部 `Stop-Process -Force` 旧 PID 28368 → `11:43:17.573` 启动新 exe（PID 32120）→ `/healthz`=0.2.3；`.mygo-previous` 在 `11:43:20.319`（首次窗口显示确认后）被删除；`mygo-rolled-back` 不存在。
+- **回滚（重新降级装 v0.2.2→自动更新到 v0.2.3→在 started 后强杀）**：`11:44:22.546` `.mygo-previous\update`=`0.2.3 | from 0.2.2`；停旧 0.2.2（PID 2808）；测试轮询器 `%TEMP%\model-proxy-m4\watchkill.exe` 启动新 exe，`11:44:39.994`（启动后约 334ms）在 mark 含 `started` 后强杀（PID 11660）；mark `0.2.3|from 0.2.2|started` 保留。再次启动安装目录 exe（`11:44:52.955`，PID 31764）→ stderr 出现 `mygo: version 0.2.3 did not start well after its update: putting the previous version back`；自动恢复并拉起 v0.2.2（PID 27832），`/healthz` 与 `--version`=0.2.2，安装目录无 `.mygo-previous`，`%APPDATA%\Model Proxy\mygo-rolled-back`=`0.2.3`。之后自动检查写入 `lastCheck`（11:45:05）且 `/api/updates` 仍无 `availableVersion`（正确跳过 0.2.3）。
+- **证据/边界**：日志在 `%TEMP%\model-proxy-m4\run-v022-*.log`、`run-v023-*.log`、`watchkill.*.log`，未入库。**没有点击更新窗口**：自动下载偏好直接编辑 `updater.json` 开启；重启为外部停进程+启动，不是托盘退出/`App.Relaunch`；回滚为测试强杀触发的真实 MyGo 回滚逻辑，不是自然崩溃。CUA 真实窗口/托盘/按钮仍未验证；macOS/Linux 未做安装升级，只做产物验签+镜像下载。
+- **最终本机状态**：安装版停在 **v0.2.2**（回滚后状态、已停止、无 Model Proxy 进程）；`mygo-rolled-back`=`0.2.3`；`updater.json` 已恢复测试前备份（仅 `lastCheck`，默认不自动下载）；测试数据/日志在 `%TEMP%\model-proxy-m4\`。是否卸载留给用户（`Uninstall.exe /S`；保留 `%APPDATA%` 时回滚记忆仍在）。
+
+### 13.5 Claude Code 真实 E2E（详见 interfaces.md §8）
+
+- 临时 Claude Code 2.1.358（`%TEMP%\claude-code`，未入 PATH）+ 临时 config dir；网关 headless 5731 + 只记脱敏元数据的代理 5732；WorkBuddy 可用（先 `GET /workbuddy/v1/models` 触发鉴权初始化；刚启动只轮询 `/api/state` 会停在 `needs_login`——lazy-init 现象，后续可修）。
+- **多轮工具调用通过**：`--model deepseek-v4.1-flash`，`Read`+`Bash` 两个工具，`tool_use` 与 `tool_result` 匹配，`num_turns=3`、`stop_reason=end_turn`、exit 0；最终文本 `E2E_NOTE_5731: ALPHA-7Q` / `E2E_BASH_5731_OK`；usage/logs 有对应成功记录。
+- **thinking signature 未证明**：Claude Code 2.1.358 默认发 `thinking.type="adaptive"`（并可能带 `output_config.effort="high"`），当前 `parseThinking` 只认 `enabled`+`budget_tokens` → 默认路径无 thinking 输出；legacy 旧别名 `claude-sonnet-4-5-20250929 → deepseek-v4.1-flash` + 短 system 探针有 thinking block + tool_use 并回传 thinking，但 `signature` 为空（capture: `signatures:{}`、`hasSignature:false, signatureLength:0`）；WorkBuddy OpenAI 上游只有 `reasoning_content`，当前不产生 `EventSignatureDelta`。**不要把此称为非空签名往返已验证**。
+- 噪声/上游：初始 `messages[1].role="system"` 探测被契约拒绝 400（客户端随后合并重试成功），但 `/api/logs`/usage 记为 `stream=false, model=""`；旧别名+长 system+thinking 时上游稳定 `code:11128`（"Illegal API invocation from an unapproved channel"），短 system 成功，疑似上游渠道策略、未完全定位。证据 `%TEMP%\m3-claude-e2e\`（capture 为脱敏元数据，未入库）；未读取/打印凭据或 `.claude/settings.json`。
+
+### 13.6 验证与后续
+
+- 最终 main `a4fea50` 上：`gofmt -l .` 无输出、`go vet ./...` 无输出、`go test ./... -count=1 -timeout 10m` 全包通过（workbuddy ~63s）、`mygo vet .` 通过；`-race` 仍因本机 cgo/工具链不可用。修复分支与发布前测试记录见 `updates.md` §12。
+- 文档已在 main 更新：`docs/design/updates.md` §12、`docs/design/interfaces.md` §8、`docs/design/design.md`（M2/更新/M3 边界与 API 字段）、`README.md` 状态、本 `HANDOFF.md` §13；提交主题 `docs: record v0.2.x releases, update E2E and Claude Code findings`（其后继文档提交）。
+- 未完成/后续（按优先级）：
+  1. 真实 UI 交互（需用户重新授予 CUA）：托盘隐藏/恢复/退出、主题点击、更新窗口 Check/Update Now/Relaunch Now/自动下载复选框、设置页真实操作；本轮只验证到离线 `ui.NewTester` 与自动下载后台路径。
+  2. Claude Code 兼容：支持 `thinking.type=adaptive`/`output_config.effort` 的设计与实现；寻找能产生并回传**非空** signature 的端到端路径或明确记录 WorkBuddy 限制；排查 code 11128；修正失败请求 `/api/logs` 的 model/stream 记录口径。
+  3. WorkBuddy lazy auth：先 `GET /v1/models` 才 ready 的现象（影响仅轮询 `/api/state` 的界面/诊断），需定位 provider 初始化/Status 刷新并补测试。
+  4. M3 其余管理端点/Provider 启停与 10s draining、发现重扫、模型表/别名/测试、日志 SSE、趋势图/CSV 等仍按 `ui.md` §8 作为后续增量，不在本轮范围。
+  5. macOS/Linux 安装升级/回滚未实测；`rapidgit` 旧缓存仍可能存在（客户端已在窗口内选最高版本；超出窗口/全部旧的边界见 `updates.md` §12.2）；`-race` 不可用。
+- 约束仍适用：`agents.md`（纯 Go 无 cgo、逻辑在 internal/UI 只渲染、导出符号注释、错误向上传、不过度抽象/防御）；文件修改只用 write/edit/apply_patch（gofmt 可以）；不读取/打印 token、私钥、Secret；已发布 tag 不可变、不 force-push；macOS runner 保持 `macos-15-intel`。工具链：`D:\Install\go1.27.3\bin\go.exe`、`GOTOOLCHAIN=local CGO_ENABLED=0`，workbuddy 测试约 1–2 分钟。

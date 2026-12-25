@@ -276,16 +276,16 @@ docs/design/                  本目录
 | --- | --- | --- |
 | M0 文档 | 本文件、接口、WorkBuddy、UI、统计、更新、发现、澄清定稿 | 两轮独立审查 P0 全部关闭，主智能体确认定稿 |
 | M1 核心与 WorkBuddy | `core` 类型与接口、WorkBuddy 凭据读取/解密、模型目录、聊天流、基础消耗记录；OpenAI 协议 + HTTP 服务 headless 运行 | `go test ./...` 通过；`model-proxy --headless` 启动 + mock 上游端到端 `curl /workbuddy/v1/models` 与 `/workbuddy/v1/chat/completions` 成功；AAD 测试向量通过 |
-| M2 Anthropic 协议 | `/v1/messages` 流式/非流式、工具调用、思考/推理映射、`count_tokens` | Anthropic SSE golden 测试通过；Claude Code 风格多轮工具调用（含 thinking signature 回传）通过 |
+| M2 Anthropic 协议 | `/v1/messages` 流式/非流式、工具调用、思考/推理映射、`count_tokens` | Anthropic SSE golden 测试通过；真实 Claude Code 2.1.358 多轮工具调用（Read+Bash）通过；默认 adaptive thinking 未映射，thinking signature 仅空签名往返、非空签名未验证（见 [interfaces.md](interfaces.md) §8） |
 | M3 桌面客户端 | MyGo 窗口、本地发现、概览/模型/统计/接入/日志、Gin 管理接口、单实例、托盘与退出清理 | UI 启停/状态持久化验收；关窗隐藏托盘、Gin 继续服务、托盘「退出」释放端口 |
 | M4 体验 | 模型别名与启停、本地发现重新扫描/诊断、统计导出与保留期、自定义端口、打包安装、应用内更新 | 统计导出/保留期验收；`go tool mygo build -platform windows/amd64,darwin/universal,linux/amd64` 产出三平台安装包；旧版安装包验证一次更新 |
 | M5 扩展验证 | 新增 `coder` provider，验证「只加实现」 | `httptest` 模拟 coder 上游 + 真实发现路径验证；不改协议层/路由/UI 代码 |
 
 后续再加：多账号轮换与额度冷却、签到、Responses API、embeddings、外部网络访问控制。
 
-**更新落地与验收边界（2026-12-25）**：更新计划的任务 1–7 已落地代码（`mygo.json`/`CHANGELOG.md`、镜像更新源、`setupUpdater()` 接入点、`/api/updates*`、更新卡片、发布流水线与 `MYGO_UPDATER_PRIVATE_KEY` Secret）；首个正式 Release **`v0.1.0`** 已发布并验证：Actions 三平台产物与 `SHA256SUMS` 齐全、`sha256sum -c` 通过、用 `mygo.json` 公钥独立验证三平台清单 Ed25519 签名（`signature`/`signature2`）通过、真实镜像源下载测试通过；Windows 安装包已完成静默安装/启动/版本与更新端点/卸载冒烟（详见 [软件更新](updates.md) §10）。M4 仍需用安装版完成「下载 → 验签 → 替换 → 重启」端到端升级，并在 M3 设置页构建处调用 `UpdatesCard()`、在 `mygo.App.Run()` 之前调用 `setupUpdater()`；开发构建 `Updater.Enabled()==false` 属预期。
+**更新落地与验收边界（2026-12-25）**：`v0.1.0`（首个正式版）之后已发布 `v0.2.0`（M3 桌面+更新接线）、`v0.2.1`、`v0.2.2`（修复镜像旧清单漏更新）、`v0.2.3`（更新/回滚目标）；四次 Release 的 Actions 均全绿，全部附件经 `sha256sum -c` 与独立 Ed25519 双签验签通过，详见 [软件更新](updates.md) §12。Windows 安装版已完成 v0.2.2→v0.2.3 自动检查→镜像下载→验签→替换→重启，以及 `started` 后未确认启动的失败回滚 E2E（`mygo-rolled-back`、恢复到 0.2.2）。**未验证边界**：CUA 仍授权超时，更新窗口按钮/自动下载复选框点击、托盘与主题点击未通过真实交互验证；自动下载路径用 `updater.json` 偏好 + 外部停进程/重启完成；macOS/Linux 只做产物级验签与真实镜像下载，未做安装升级实测。开发构建 `Updater.Enabled()==false` 属预期。
 
-**M3 本轮落地与验收边界（2026-12-25）**：桌面主窗口（侧栏/概览/统计/日志/设置）、Provider 只读页、主题（`ui.theme` 经 `PUT /api/config`）、托盘/单实例（headless 也持锁、不聚焦）/优雅关闭和更新接线已落地；`setupUpdater()` 在桌面路径 `mygo.App.Run()` 前调用，`--headless` 不调用。打包构建实测 `/api/updates` 返回 `autoCheck:true`（与当前 Release 同版本时无 `availableVersion`），开发构建返回 `autoCheck:false`。保存新 host/port 只持久化、重启后生效，`/api/state` 报告实际绑定地址；`ui.autoCheckUpdates` 为保留字段，自动检查偏好读 updater 插件。M3 其余管理端点/Provider 启停状态机等仍未实现（见 §9 落地状态）；M4 安装版更新 E2E 尚未完成，见 [软件更新](updates.md) §11。
+**M3 本轮落地与验收边界（2026-12-25）**：桌面主窗口（侧栏/概览/统计/日志/设置）、Provider 只读页、主题（`ui.theme` 经 `PUT /api/config`）、托盘/单实例（headless 也持锁、不聚焦）/优雅关闭和更新接线已落地；`setupUpdater()` 在桌面路径 `mygo.App.Run()` 前调用，`--headless` 不调用。M3 经两轮独立审查通过后合并，更新卡与更新接线已进入 v0.2.0+ 打包构建；安装版更新/回滚 E2E 与 §12 的镜像旧清单修复均已完成（见 [软件更新](updates.md) §12）；M3 其余管理端点/Provider 启停状态机等仍未实现（见 §9 落地状态与 ui.md §8）。保存新 host/port 只持久化、重启后生效，`/api/state` 报告实际绑定地址；`ui.autoCheckUpdates` 为保留字段，自动检查偏好读 updater 插件。
 
 ## 12. 风险与边界
 
@@ -295,4 +295,4 @@ docs/design/                  本目录
 - 流式代理要处理客户端提前断开、上游挂起超时、服务关闭时的 goroutine 清理；不记录 prompt 内容以降低隐私风险。
 - 本地 token 计数是统一口径的近似值（`heuristic-v1`），不声称与各厂商 tokenizer 完全一致；切换计数方法必须更换 `Counter` 名称。
 - MyGo / mygo-antdesign 已锁定 `v1.0.0-beta.13` + `v2.0.0-rc.2` + Go 1.27.3（原 `v2.0.0` 模块 zip 因全角文件名不可下载，见上游 issue #16）；CI 固定版本并禁用 toolchain 自动下载。
-- 数据面协议层（OpenAI/Anthropic）与 workbuddy 上游层已有错误摘要脱敏/截断；`/models` 与管理 API 的边界错误消息当前直接透传 `core.Error.Message`（不额外截断/脱敏，现阶段 workbuddy 已在上游层处理，风险低）。新增 provider 或开放 LAN 访问时应在 server 边界统一收口路径/长度限制；`PUT /api/config` 当前只接受 `server`/`usage` 字段（见 [管理 API 契约](api.md)）。
+- 数据面协议层（OpenAI/Anthropic）与 workbuddy 上游层已有错误摘要脱敏/截断；`/models` 与管理 API 的边界错误消息当前直接透传 `core.Error.Message`（不额外截断/脱敏，现阶段 workbuddy 已在上游层处理，风险低）。新增 provider 或开放 LAN 访问时应在 server 边界统一收口路径/长度限制；`PUT /api/config` 当前应用 `server`、`usage`、`ui.theme`（`ui.autoCheckUpdates` 为保留字段，见 [管理 API 契约](api.md)）。

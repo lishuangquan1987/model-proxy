@@ -170,3 +170,55 @@ go tool mygo build -upload -version "$GITHUB_REF_NAME"
 - **开发构建降级**：同一开发二进制 `--headless --port 5691` 的 `GET /api/updates` 与 `POST /api/updates/check` 均为 `{"currentVersion":"0.1.0","autoCheck":false}`；`--headless` 未注册 updater/窗口。
 - **独立审查后的修订（2026-12-25）**：审查指出 `--headless` 未参与单实例锁（P1）、状态显示未生效的新 host/port、失败后侧栏仍绿色、配置写入并发乱序、`ui.autoCheckUpdates` 双事实源及 host/port 文档不一致等。已修：单实例锁在 `run()` 分派前获取（headless 持锁不聚焦；`cmd/model-proxy` 测试用可替换钩子，实测 headless A 占用时第二实例不创建 data-dir/不监听即退出）；`/api/state` 改报实际绑定地址（新增 `NewRouterWithAddress`，主程序传入监听地址）；侧栏优先显示控制面连接失败/旧状态提示；配置写入串行队列且主题失败只回退“仍是该选择”的分段值（Tester 用慢 dark + 快 light 验证最终为 light）；`ui.autoCheckUpdates` 保留但不经 PUT 应用，开发构建 `UpdatesCard` 禁用自动检查/检查按钮；UI 文档明确当前 host/port 只持久化、重启生效。
 - **未完成/后续**：M4 安装版更新全链路 E2E（§10 的 v0.1.0 安装版是纯 headless，不能自我更新）；M3 其余管理端点/Provider 启停等见 `ui.md` §8；CUA 授权问题若持续存在，需用户重新授予桌面控制权限后再补托盘/主题的真实交互实测。
+
+## 12. v0.2.x 发布、真实安装版升级/回滚 E2E 与镜像清单修复（2026-12-25）
+
+### 12.1 发布记录
+
+M3（含设置页更新卡与 `setupUpdater()`）经两轮独立审查通过后合并为 `ce8dbca`；之后按版本依次发布。全部为正式 Release（非 draft/非 pre-release），tag 从 `main` 打出且未移动：
+
+| 版本 | tag → commit | Actions run（Release 工作流） | 附件 | 校验与验签 |
+| --- | --- | --- | --- | --- |
+| v0.2.0（M3 基线） | `v0.2.0` → `c834411` | `51710646834` 全绿：meta 8s、linux 1m29s、windows 1m10s、darwin 4m55s、checksums 7s | 16（12 个载荷/增量 + `SHA256SUMS` + 3 清单） | `SHA256SUMS` 12 行全 OK；3 平台归档 + 0.1.0→0.2.0 delta 的 `signature`/`signature2` 全部 valid |
+| v0.2.1（原更新目标） | `v0.2.1` → `94960a8` | `51712746164` 全绿：meta 6s、linux 1m37s、windows 1m39s、darwin 4m49s、checksums 7s | 19（15 行校验 + 3 清单） | `SHA256SUMS` 15 行全 OK；3 平台归档 + 0.1.0/0.2.0→0.2.1 共 6 个 delta 的双签全部 valid |
+| v0.2.2（修复镜像旧清单漏更新） | `v0.2.2` → `d6f3089` | `51716844231` 全绿：meta 3s、linux 2m10s、windows 1m37s、darwin 9m7s、checksums 8s | 22（18 行校验 + 3 清单） | `SHA256SUMS` 18 行全 OK；3 平台归档 + 9 个 delta（来自 0.1.0/0.2.0/0.2.1）的双签全部 valid |
+| v0.2.3（更新/回滚目标） | `v0.2.3` → `a4fea50` | `51718294207` 全绿：meta 2s、linux 1m35s、windows 1m27s、darwin 6m2s、checksums 6s | 22（18 行校验 + 3 清单） | `SHA256SUMS` 18 行全 OK；3 平台归档 + 9 个 delta（来自 0.1.0/0.2.0/0.2.2）的双签全部 valid |
+
+- 附件均先经镜像前缀下载到 `%TEMP%\model-proxy-release\v<version>\`，再用 WSL `sha256sum -c SHA256SUMS` 与独立 Go 程序（`%TEMP%\model-proxy-release\verify.go`，不入库）校验。独立程序用 `mygo.json` 公钥分别验证每个清单的归档/全部 delta：`signature` 对文件 SHA-256、`signature2` 对 `mygo-update-file-2\napp <identifier>\nkind archive|delta\ntarget <target>\nversion <version>\nfrom <from>\nsha256 <hex>\n` 语句；全部输出 `valid`（`RESULT: all 3 manifest(s) verified`）。校验和与清单/归档/增量一一对应，未把脱敏/旧构建产物当发布物。
+- v0.2.2 的代码修复见 §12.2；v0.2.3 在 v0.2.2 基础上仅 bump 版本（`mygo.json`、`internal/server/server.go`、`CHANGELOG.md`）。
+- 真实镜像源测试：v0.2.0 初次 `MODEL_PROXY_UPDATE_REAL_TEST=1 go test ./internal/updates -run TestRealOpenViaMirrors -count=1 -v` 命中镜像缓存的旧 `0.1.0` 清单（23.7s，归档 6912908）；CDN 刷新后重跑命中 `0.2.0`（归档 10005997，29.9s）。v0.2.1 发布后首次真实测试仍命中旧 `0.1.0`（15.3s）。修复版 v0.2.2 源码（含 v0.2.2 修复）在 v0.2.3 创建后测试命中当时最新 `0.2.3`（归档 10007613，约 10–12s）；v0.2.3 完整发布后再次测试仍为 `0.2.3`、10007613 字节（32.1s）。
+
+### 12.2 真实缺陷：镜像缓存旧清单盖过新版本（已在 v0.2.2 修复）
+
+- **现象**：安装 v0.2.0 后自动检查在 `11:05:32` 写入 `updater.json.lastCheck`（`2026-12-25T11:05:32.6303888+08:00`），说明检查本身成功、无错误；但 `/api/updates` 始终只有 `{"currentVersion":"0.2.0","autoCheck":true}`，在 11:05–11:06 的轮询中从未出现 `availableVersion:"0.2.1"`，尽管 v0.2.1 已发布。故 v0.2.0 安装版没有发生下载/替换。
+- **根因**：`https://rapidgit.jjda.de5.net/` 是 `internal/updates.Mirrors()` 中的镜像，其 `releases/latest/download/update-windows-amd64.json` 响应最快（实测约 0.8s，16 个镜像中），但内容仍是旧 `0.1.0` 清单（526 字节）；该响应带 `Cache-Control: public, s-maxage=86400, max-age=0`，`Age` 约 24186s，约 24 小时不回源。其它多数镜像约 1–3s 返回 `0.2.1`。旧 `Source.Manifest` 以“第一个合法响应获胜”，因此稳定选中陈旧清单；MyGo 将 0.1.0 与当前 0.2.0 比较后判定“无更新”。
+- **修复**（`fix/updates-stale-manifest`，已由全新独立审查者两轮通过后合入 main）：`Manifest` 仍并发请求全部镜像，但首个合法响应后启动 `RankGrace`（默认 2s）收集窗口；窗口内/全部镜像作答时在合法清单中按 MyGo 的版本比较语义选 **最高版本**；到点先排空已到达响应再取消慢镜像；全部作答则立即决定。`compareVersions` 与 MyGo `internal/update.Compare` 语义一致（数字段按数值、预发布低于同号正式版、忽略构建元数据）。选中清单后才写 `rememberAssets`，下载续传/截断使用该清单的 size。提交：`47928e2`（修复）与 `da95168`（注释/测试补强）；发布提交 `d6f3089`（v0.2.2）。
+- **回归验证**：新增“快速旧缓存 + 较慢新版本应选新版本”“多合法镜像选最高版本且全部作答不空等窗口”“首个合法响应后窗口内取消”“选中清单 size”等测试；修复后真实镜像测试从 `0.1.0` 变为 `0.2.3`（见 §12.1）。`go test ./internal/updates`、`go vet`、全量 `go test ./...` 均通过（见 §12.5）。
+- **边界**：清单本身不签名，签名只保护下载文件；若某镜像在窗口内伪造更高版本，可能造成 `availableVersion` 误导或安装验签失败（不能安装未签名代码）；这是原有信任模型的延伸。若所有新版本响所需时间都晚于首个合法响应 + `RankGrace`，仍可能选中旧版本（有界等待取舍）。当前唯一生产调用方用无 deadline 的 cancel-only context；若未来传入会提前截止的 context，Manifest 会返回 `context.Canceled/DeadlineExceeded` 并丢弃已收清单。
+
+### 12.3 安装版成功更新 E2E（v0.2.2 → v0.2.3，Windows）
+
+- **安装与偏好**：在已安装 v0.2.0 的同一目录用 v0.2.2 的 `model-proxy-setup-0.2.2-amd64.exe /S /D=<install>` 覆盖安装，`Model Proxy.exe --version` → `model-proxy 0.2.2`。测试前备份 `%APPDATA%\Model Proxy\updater.json`，写入 `{"automaticChecks":true,"automaticDownloads":true}`（自动下载是 MyGo updater 官方后台路径，不是点击更新窗口；窗口/按钮未交互）。启动参数：`--data-dir %TEMP%\model-proxy-m4\data --port 5701`。
+- **时间线**（2026-12-25，+08）：
+  - `11:42:43.024` 启动 v0.2.2（PID 28368）；`/healthz` 为 0.2.2；初始 `/api/updates` = `{"currentVersion":"0.2.2","autoCheck":true}`。
+  - `11:42:56.162` `/api/updates` = `{"currentVersion":"0.2.2","availableVersion":"0.2.3","autoCheck":true}`（自动 Check 成功；`updater.json.lastCheck=2026-12-25T11:42:55.7357791+08:00`）。
+  - `11:42:59.895` 出现安装目录 `.mygo-previous\update`，内容 `0.2.3 | from 0.2.2`；安装目录含 `.mygo-previous`；磁盘上 exe `--version` 已为 `model-proxy 0.2.3`，而旧 v0.2.2 进程仍存活（未自动重启，符合默认 `OfferRelaunch=false`）。**镜像下载 + Ed25519 验签（含 delta 与归档路径）发生在 MyGo updater 的 `Install` 中，成功后才完成替换**；本测试没有也不应绕过验签。
+  - 约 `11:43:17` 用 `Stop-Process -Force` 停止旧 PID 28368（不是托盘「退出」）；`11:43:17.573` 用安装目录 exe 重新启动（新 PID 32120），`/healthz` 为 `version:"0.2.3"`。
+  - `11:43:17.609` `.mygo-previous` 仍在；`11:43:20.319` 已被删除（约 2.7s 后，首次窗口显示确认启动）；`mygo-rolled-back` 不存在；`--version` 为 0.2.3，stderr 无回滚日志；随后服务持续健康。
+- **未验证边界**：没有点击更新窗口的 `Update Now`/`Relaunch Now`/自动下载复选框；自动下载开关是测试前写入 `updater.json`，重启由外部停进程+启动新版本完成，不是 `App.Relaunch`。CUA 对 Model Proxy 仍为授权超时，未重试。
+
+### 12.4 失败回滚 E2E（v0.2.2 → v0.2.3，Windows）
+
+- **准备**：成功路径结束后停止 v0.2.3（PID 32120），用 v0.2.2 安装包降级覆盖安装并确认 `--version` = 0.2.2；再次写入 `updater.json` 自动检查/自动下载为 true（无 `lastCheck`），确保同样的“更新到 0.2.3”重新发生。此阶段 `mygo-rolled-back` 不存在。
+- **时间线**：
+  - `11:44:04.863` 启动 v0.2.2（PID 2808）；`11:44:17.700` `/api/updates` 出现 `availableVersion:"0.2.3"`（`lastCheck=2026-12-25T11:44:17.6120261+08:00`）；`11:44:22.546` `.mygo-previous\update` = `0.2.3 | from 0.2.2`；磁盘 exe `--version` 为 0.2.3，旧 PID 2808 仍存活。
+  - 停止旧 PID 2808 后，`.mygo-previous\update` 为 `0.2.3 | from 0.2.2`（无 `started`）。用测试专用轮询器 `%TEMP%\model-proxy-m4\watchkill.exe`（不入库）启动安装目录 exe：`11:44:39.660` 启动 v0.2.3（PID 11660），`11:44:39.994` 在其写入 `started` 后立即强杀（间隔约 334ms）；mark 为 `0.2.3|from 0.2.2|started|`，mark 保留、无 Model Proxy 进程、磁盘 exe `--version` 仍为 0.2.3。此时新版本尚未有首次窗口确认。
+  - `11:44:52.955` 再次启动安装目录 exe（launcher PID 31764）。其 stderr 记录 `mygo: version 0.2.3 did not start well after its update: putting the previous version back`；`mygo` 自动恢复并拉起 v0.2.2（PID 27832，父 PID 31764，参数相同），launcher 随后退出。`11:44:52.968` `/healthz` 已是 `version:"0.2.2"`；安装目录不再含 `.mygo-previous`；磁盘 exe `--version` 为 `model-proxy 0.2.2`；`%APPDATA%\Model Proxy\mygo-rolled-back` 内容 `0.2.3`。
+  - 回滚后 v0.2.2 的自动检查在 `11:45:05` 更新 `lastCheck`（`2026-12-25T11:45:05.3060054+08:00`），之后 `/api/updates` 仍是 `{"currentVersion":"0.2.2","autoCheck":true}`（无 `availableVersion`）——`skipsUpdate` 正确跳过刚回滚的 0.2.3。`/healthz` 持续 0.2.2。测试结束停止 PID 27832；无 Model Proxy 进程遗留。
+- **边界**：回滚是由 `started` 后、窗口首次显示/确认前强杀新进程触发的真实 MyGo 回滚路径；不是新版本自身崩溃/正常用户操作的自然复现。`--version`/`/healthz` 为 0.2.2 来自恢复后的二进制；更新窗口按钮仍未验证。
+
+### 12.5 自动化与证据位置
+
+- 最终 main（v0.2.3 `a4fea50`）上 `gofmt -l .` 无输出、`go vet ./...` 无输出、`go test ./... -count=1 -timeout 10m` 所有包通过（workbuddy 约 88s）、`mygo vet .` 通过；`-race` 在本机因 cgo/工具链不可用未运行（沿用既有边界）。
+- 临时证据（均未入库）：`%TEMP%\model-proxy-m4\`（`run-v022-success.*.log`、`run-v023-success.*.log`、`run-v022-rollback-pass.*.log`、`run-v023-detect-rollback.*.log`、`watchkill.*.log`、`data\`、`watchkill.go/.exe`）；`%TEMP%\model-proxy-release\v0.2.0..v0.2.3\`（附件）、`verify.go`；`%TEMP%\model-proxy-m4\` 的 `updater.json.bak` 为测试前偏好备份。安装版测试后停在 v0.2.2（回滚后状态）、已停止；`updater.json` 恢复为用户备份 / 记录的状态见最终交接。
+- 未验证/后续：CUA 真实窗口/托盘/主题点击/更新窗口按钮；macOS/Linux 安装升级 E2E（只做了产物级验签与真实镜像下载）；非空 thinking signature 见 `interfaces.md` §8；M3 其余管理端点仍在 `ui.md` §8 范围外。

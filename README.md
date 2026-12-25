@@ -2,7 +2,7 @@
 
 把本机已登录应用的模型，暴露成 **OpenAI / Anthropic 兼容**接口，供其他 Agent 使用。
 
-> 当前处于**实现阶段**：M1+M2 数据面（OpenAI/Anthropic 协议、WorkBuddy provider、Gin 服务与消耗统计）和软件更新基础设施（签名更新源、更新 API、发布流水线）已实现，首个正式 Release `v0.1.0` 已发布并完成三平台产物/校验和/公钥独立验签；M3 桌面主窗口/设置页/应用内更新接线已落地（Provider 启停等其余管理端点待后续增量），M4 安装版升级 E2E 尚未完成。
+> 当前处于**实现阶段**：M1+M2 数据面（OpenAI/Anthropic 协议、WorkBuddy provider、Gin 服务与消耗统计）和软件更新基础设施（签名更新源、更新 API、发布流水线）已实现；M3 桌面主窗口/设置页/应用内更新接线已落地并经两轮独立审查合并（Provider 启停等其余管理端点待后续增量）。已发布 `v0.1.0`、`v0.2.0`、`v0.2.1`、`v0.2.2`、`v0.2.3`；Windows 安装版已完成 v0.2.2→v0.2.3 的自动检查→镜像下载→Ed25519 验签→替换→重启与失败回滚 E2E（详见 [软件更新](docs/design/updates.md) §12）。真实 Claude Code 多轮工具调用通过；默认 adaptive thinking 未映射、非空 thinking signature 往返未验证（见 [核心接口](docs/design/interfaces.md) §8）。真实窗口/托盘/更新窗口按钮交互因 CUA 授权超时尚未验证。
 
 ## 它解决什么问题
 
@@ -30,7 +30,7 @@
 | 本地发现 | 只读探测已知安装/凭据路径；**发现 ≠ 启用**；未接入完成的 Kind 也可“只发现” |
 | 消耗统计 | 网关按请求/响应内容本地统计 token，不使用上游 usage；计数口径版本化（`heuristic-v1`）；本地 JSONL 保留 90 天 |
 | 界面布局 | 参考 JetBrains Toolbox：左侧导航 + Provider 列表（逐个启用/禁用），右侧为选中项详情；UI 经 `/api/*` 调用；关窗隐藏到托盘，Gin 继续服务 |
-| 软件更新 | MyGo 内置签名更新（`mygo.Updater`）：GitHub Releases 发布、差量更新、验签与失败回滚；M3 已接入桌面设置页，M4 安装版升级 E2E 待完成 |
+| 软件更新 | MyGo 内置签名更新（`mygo.Updater`）：GitHub Releases 发布、差量更新、验签与失败回滚；M3 已接入桌面设置页；v0.2.2→v0.2.3 安装版自动更新与回滚 E2E 已完成（2026-12-25） |
 | 首个 provider | `workbuddy`（WorkBuddy 桌面端，**v1 仅国内版**） |
 
 ## 入口一览
