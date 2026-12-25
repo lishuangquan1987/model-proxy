@@ -20,8 +20,8 @@ const updateRepo = "lishuangquan1987/model-proxy"
 //
 // 只有用 `mygo build` 且 mygo.json 配置了更新公钥的发行版才启用更新；
 // `go run`/`go test` 等开发构建由 MyGo 自动判定为不可自我更新。
-// 当前 M1+M2 的 headless 入口尚未引入 mygo.App.Run()，此函数仅参与编译，
-// 待桌面窗口接入时在 App.Run 之前调用。
+// 桌面默认入口 runDesktop() 在 mygo.App.Run() 之前调用本函数；--headless
+// 路径不调用，不创建窗口也不注册 updater 插件。
 func setupUpdater() {
 	mygo.Updater.SetSource(updates.NewSource(updateRepo, updates.TargetForRuntime(), nil))
 	// mygo.Use 在插件 Setup 失败时会 panic；正常返回即表示 updater 插件已激活。

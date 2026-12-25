@@ -205,7 +205,8 @@ func (a *App) saveUsage() {
 	})
 }
 
-// selectTheme 立即保存 ui.theme；成功后才应用并重建界面，失败把分段控件恢复为原选择。
+// selectTheme 立即保存 ui.theme；成功后才应用并重建界面，仅最新选择失败时把分段控件
+// 恢复为最后成功应用的主题。旧请求的结果一律忽略，不能回滚用户后来的选择。
 func (a *App) selectTheme(idx int) {
 	if idx < 0 || idx >= len(themeModes) {
 		return
@@ -216,6 +217,8 @@ func (a *App) selectTheme(idx int) {
 		ant.Message("控制面尚未就绪，请稍后重试", ant.MessageType(ant.StatusWarning))
 		return
 	}
+	a.themeGen++
+	gen := a.themeGen
 	a.enqueueConfigWrite(func() {
 		reqCtx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
 		defer cancel()
@@ -224,12 +227,11 @@ func (a *App) selectTheme(idx int) {
 			"ui": map[string]any{"theme": mode},
 		}, &cfg)
 		a.postUI(func() {
+			if gen != a.themeGen {
+				return
+			}
 			if err != nil {
-				// 只有用户仍停在这次失败的选择上才恢复为最后成功应用的主题；若用户
-				// 已经选了更新的值，交给队列中后续那次写入处理，不能回滚新选择。
-				if a.themeSeg.Peek() == idx {
-					a.themeSeg.Set(themeIndex(a.themeMode))
-				}
+				a.themeSeg.Set(themeIndex(a.themeMode))
 				ant.Message("主题切换失败："+err.Error(), ant.MessageType(ant.StatusError))
 				return
 			}

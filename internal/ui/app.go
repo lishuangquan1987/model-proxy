@@ -115,6 +115,7 @@ type App struct {
 	configWriteTail chan struct{}
 	themeMode       string
 	themeSeg        *mgo.Signal[int]
+	themeGen        int
 	themeRev        *mgo.Signal[int]
 	themeWatch      sync.Once
 	hostEdit        *mgo.Signal[string]
@@ -357,9 +358,9 @@ func (a *App) enqueueConfigWrite(fn func()) {
 func (a *App) watchTheme() {
 	a.themeWatch.Do(func() {
 		mygo.Theme.OnUpdated(func() {
-			if a.themeMode == "system" {
-				a.themeRev.Set(a.themeRev.Peek() + 1)
-			}
+			// themeToken 对所有模式都 WithFollowSystem()：强调色/高对比/文字缩放
+			// 等桌面偏好变化也要重建，不能只在 system 明暗模式时刷新。
+			a.themeRev.Set(a.themeRev.Peek() + 1)
 		})
 	})
 }

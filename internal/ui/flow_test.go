@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -248,6 +249,66 @@ func TestThemeWritesAreSerializedInCallOrder(t *testing.T) {
 
 	if a.themeMode != "light" || a.themeSeg.Peek() != 1 || a.config.UI.Theme != "light" {
 		t.Fatalf("final theme state = mode:%q seg:%d config:%q, want light/1/light",
+			a.themeMode, a.themeSeg.Peek(), a.config.UI.Theme)
+	}
+}
+
+// 旧主题请求失败不能回滚用户之后的选择：light → dark(A, 将失败) → light(B) → dark(C)。
+// 若 A 的失败回调用 themeSeg==idx 判断，会把 C 已选中的 dark 分段改回 light；
+// 引入 themeGen 后旧回调全部忽略，最终应一致为 dark。
+func TestThemeFailureDoesNotRollbackNewerSelection(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			UI struct {
+				Theme string `json:"theme"`
+			} `json:"ui"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n := calls.Add(1)
+		if n == 1 {
+			time.Sleep(100 * time.Millisecond)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"code":"internal","message":"boom"}}`))
+			return
+		}
+		cfg := gateway.DefaultConfig()
+		cfg.UI.Theme = body.UI.Theme
+		_ = json.NewEncoder(w).Encode(cfg)
+	}))
+	defer srv.Close()
+
+	a := newBareTestUI()
+	a.client = newAPIClient(srv.URL, func() string { return "" })
+	a.ctx = context.Background()
+	pending := make(chan func(), 8)
+	a.postUIHook = func(fn func()) { pending <- fn }
+	tt := mgo.NewTester(func() {
+		a.View()
+		mgo.Shortcut(mgo.Cmd, mgo.KeyF12, func() {
+			select {
+			case fn := <-pending:
+				fn()
+			default:
+			}
+		})
+	}, 1240, 1800)
+	defer tt.Close()
+	tt.Frame()
+
+	a.themeSeg.Set(2)
+	a.selectTheme(2) // A: dark, 第一个请求，将失败
+	a.themeSeg.Set(1)
+	a.selectTheme(1) // B: light，成功
+	a.themeSeg.Set(2)
+	a.selectTheme(2) // C: dark，成功且是最新选择
+	waitFor(t, "three theme callbacks", func() bool { return len(pending) == 3 })
+	for i := 0; i < 3; i++ {
+		tt.Key(mgo.Cmd, mgo.KeyF12)
+		tt.Frame()
+	}
+	if a.themeMode != "dark" || a.themeSeg.Peek() != 2 || a.config.UI.Theme != "dark" {
+		t.Fatalf("final state = mode:%q seg:%d config:%q, want dark/2/dark",
 			a.themeMode, a.themeSeg.Peek(), a.config.UI.Theme)
 	}
 }

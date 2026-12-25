@@ -52,7 +52,7 @@
 - Gin 跑在 goroutine，MyGo 窗口占主线程；**MyGo 窗口启动时同时启动 Gin 监听 5678**。请求进来后经 provider 转换，与对应本地 Agent 交互，再返回给外部客户端。每个 provider 可独立禁用，禁用后请求进来返回该 provider 被禁用（`404 provider_disabled`）。
 - 桌面 UI 通过 HTTP 调用 `127.0.0.1:5678/api/*`（后台 goroutine 异步请求 + `win.Update` 回写，MyGo 主线程绝不同步发 HTTP）；`/api/*` 是桌面 UI 与外部调用共用的唯一控制面，管理服务同进程直连 gateway/service（见 A4）。
 - 单实例锁基于 MyGo `RequestSingleInstanceLock` / `OnSecondInstance` 聚焦已有窗口（A23）；5678 被非本应用占用时报错退出并提示，不自动顺延端口。
-- 关窗行为（A5）：MVP 采用「关窗隐藏到托盘、Gin 继续服务」，托盘展示网关状态并提供「打开窗口」与「退出」菜单；开机自启灰显「M4 支持」，退出走统一优雅关闭序列。
+- 关窗行为（A5）：MVP 采用「关窗隐藏到托盘、Gin 继续服务」，托盘展示网关状态并提供「打开窗口」与「退出」菜单（**当前 M3 实现托盘为静态 Tooltip + 打开/退出菜单；动态状态展示仍为后续，见 ui.md §8**）；开机自启灰显「M4 支持」，退出走统一优雅关闭序列。
 - **更新能力落地（2026-12-25）**：`mygo.json`（身份/公钥/仓库）、`CHANGELOG.md`、`internal/updates.Source`（镜像竞速更新源）、`cmd/model-proxy/updater_desktop.go` 的 `setupUpdater()`、`GET /api/updates` 与 `POST /api/updates/check`、`internal/ui` 的 `UpdatesCard()/checkForUpdates()` 及 `.github/workflows/release.yml` 已落地；仓库 Secret `MYGO_UPDATER_PRIVATE_KEY` 已配置到 Actions（私钥不写入仓库/文档）。**桌面默认入口**在 `mygo.App.Run()` 前调用 `setupUpdater()`，设置页构建处调用 `UpdatesCard()`；`--headless` 不创建窗口、不注册 updater。打包构建 `/api/updates` 可返回 updater 的真实 `autoCheck`（有更新时还有 `availableVersion`），开发构建保持降级。M3 桌面接线已完成，但真实安装版「下载 → 验签 → 替换 → 重启」端到端验证仍属 M4（见 [软件更新](updates.md) §9、§11）。
 
 ## 3. 端口与路由
