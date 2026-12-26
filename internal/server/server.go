@@ -72,6 +72,7 @@ func NewRouterWithAddress(cfg *gateway.ConfigStore, store *usage.Store, svc core
 
 	for _, id := range available {
 		base := "/" + id + "/v1"
+		r.GET("/api/providers/"+id+"/models", providerModelsHandler(cfg, svc, id))
 		r.GET(base+"/models", modelsHandler(svc, id))
 		r.POST(base+"/chat/completions", ginHandler(openai.NewChatCompletionsHandler(svc, id)))
 		r.POST(base+"/messages", ginHandler(anthropic.NewMessagesHandler(svc, id)))

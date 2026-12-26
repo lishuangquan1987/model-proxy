@@ -42,14 +42,15 @@ type stubService struct {
 	countErr   error
 	countValue int
 
-	chatCalls         int
-	countCalls        int
-	lastChatProvider  string
-	lastChatReq       core.ChatRequest
-	lastCountProvider string
-	lastCountReq      core.ChatRequest
-	parseErrors       []parseErrorCall
-	preflightErrors   []parseErrorCall
+	chatCalls           int
+	countCalls          int
+	lastChatProvider    string
+	lastChatReq         core.ChatRequest
+	lastCatalogProvider string
+	lastCountProvider   string
+	lastCountReq        core.ChatRequest
+	parseErrors         []parseErrorCall
+	preflightErrors     []parseErrorCall
 }
 
 func (s *stubService) Chat(_ context.Context, providerID string, req core.ChatRequest, _ core.EventSink) error {
@@ -62,7 +63,8 @@ func (s *stubService) Chat(_ context.Context, providerID string, req core.ChatRe
 	return &core.Error{Code: core.CodeProviderDisabled, Message: "provider disabled: " + providerID}
 }
 
-func (s *stubService) Catalog(_ context.Context, _ string) (core.Catalog, error) {
+func (s *stubService) Catalog(_ context.Context, providerID string) (core.Catalog, error) {
+	s.lastCatalogProvider = providerID
 	if s.catalogErr != nil {
 		return core.Catalog{}, s.catalogErr
 	}
