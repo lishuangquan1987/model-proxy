@@ -11,6 +11,18 @@ import (
 	"github.com/lishuangquan/model-proxy/internal/gateway"
 )
 
+func assertOnlyKeys(t *testing.T, obj map[string]any, want ...string) {
+	t.Helper()
+	if len(obj) != len(want) {
+		t.Fatalf("keys = %v, want exactly %v", obj, want)
+	}
+	for _, key := range want {
+		if _, ok := obj[key]; !ok {
+			t.Fatalf("missing key %q in %v", key, obj)
+		}
+	}
+}
+
 func TestProviderModelsEndpointReturnsCatalog(t *testing.T) {
 	env := newTestEnv(t, "workbuddy", "dsh")
 	fetched := time.Unix(1700000000, 0).UTC()
@@ -53,6 +65,14 @@ func TestProviderModelsEndpointReturnsCatalog(t *testing.T) {
 		got.Source != core.SourceLive || !got.FetchedAt.Equal(fetched) {
 		t.Fatalf("view = %#v", got)
 	}
+	var raw map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	assertOnlyKeys(t, raw, "models", "disabled", "aliases", "source", "fetchedAt")
+	modelObj := raw["models"].([]any)[0].(map[string]any)
+	assertOnlyKeys(t, modelObj, "id", "name", "contextWindow", "maxOutput", "capabilities")
+	assertOnlyKeys(t, modelObj["capabilities"].(map[string]any), "images", "tools", "reasoning", "efforts")
 }
 
 func TestProviderModelsEndpointEmptyAndError(t *testing.T) {
@@ -94,6 +114,59 @@ func TestProviderModelsEndpointEmptyAndError(t *testing.T) {
 			bearer("server-secret"))
 		if w.Code != http.StatusOK {
 			t.Fatalf("authorized status = %d; body = %s", w.Code, w.Body.String())
+		}
+	})
+}
+
+func TestProviderModelsEndpointBoundaries(t *testing.T) {
+	t.Run("efforts without levels stays an empty array", func(t *testing.T) {
+		env := newTestEnv(t)
+		env.svc.catalog = core.Catalog{Models: []core.Model{{ID: "plain", Name: "Plain"}}}
+		w := serve(env.router, http.MethodGet, "/api/providers/workbuddy/models", "", "", nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d; body = %s", w.Code, w.Body.String())
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+			t.Fatal(err)
+		}
+		caps := raw["models"].([]any)[0].(map[string]any)["capabilities"].(map[string]any)
+		efforts, ok := caps["efforts"].([]any)
+		if !ok || len(efforts) != 0 {
+			t.Fatalf("capabilities = %#v", caps)
+		}
+	})
+
+	t.Run("unknown provider does not call Catalog", func(t *testing.T) {
+		env := newTestEnv(t)
+		w := serve(env.router, http.MethodGet, "/api/providers/ghost/models", "", "", nil)
+		assertAPIError(t, w, http.StatusNotFound, "not_found")
+		if env.svc.catalogCalls != 0 {
+			t.Fatalf("unknown provider called Catalog %d times", env.svc.catalogCalls)
+		}
+	})
+
+	t.Run("provider private key does not unlock admin route", func(t *testing.T) {
+		env := newTestEnv(t)
+		setProviderFields(t, env.cfg, "workbuddy", map[string]any{"apiKey": "wb-key"})
+		w := serve(env.router, http.MethodGet, "/api/providers/workbuddy/models", "",
+			"example.com", map[string]string{"Authorization": "Bearer wb-key"})
+		assertAPIError(t, w, http.StatusForbidden, "permission")
+		if env.svc.catalogCalls != 0 {
+			t.Fatalf("rejected request called Catalog %d times", env.svc.catalogCalls)
+		}
+	})
+
+	t.Run("every available provider is registered", func(t *testing.T) {
+		env := newTestEnv(t, "workbuddy", "dsh")
+		for _, id := range []string{"workbuddy", "dsh"} {
+			w := serve(env.router, http.MethodGet, "/api/providers/"+id+"/models", "", "", nil)
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s status = %d; body = %s", id, w.Code, w.Body.String())
+			}
+			if env.svc.lastCatalogProvider != id {
+				t.Fatalf("Catalog provider = %q, want %s", env.svc.lastCatalogProvider, id)
+			}
 		}
 	})
 }

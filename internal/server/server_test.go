@@ -34,13 +34,14 @@ type parseErrorCall struct {
 
 // stubService 实现 core.Service 与 core.PreflightErrorRecorder，只记录调用并按测试需要返回错误。
 type stubService struct {
-	catalog    core.Catalog
-	catalogErr error
-	status     core.Status
-	statusErr  error
-	chatErr    error
-	countErr   error
-	countValue int
+	catalog      core.Catalog
+	catalogErr   error
+	catalogCalls int
+	status       core.Status
+	statusErr    error
+	chatErr      error
+	countErr     error
+	countValue   int
 
 	chatCalls           int
 	countCalls          int
@@ -65,6 +66,7 @@ func (s *stubService) Chat(_ context.Context, providerID string, req core.ChatRe
 
 func (s *stubService) Catalog(_ context.Context, providerID string) (core.Catalog, error) {
 	s.lastCatalogProvider = providerID
+	s.catalogCalls++
 	if s.catalogErr != nil {
 		return core.Catalog{}, s.catalogErr
 	}
