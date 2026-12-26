@@ -97,7 +97,7 @@ func TestViewOverviewAndProviderPages(t *testing.T) {
 	containsAll(t, tt.Texts(),
 		"返回概览", "WorkBuddy", "接入地址", "状态", "已启用",
 		"http://127.0.0.1:5678/workbuddy/v1", "http://127.0.0.1:5678/workbuddy",
-		"凭据来源", "本机缓存", "仅本机回环监听且未设置访问令牌时免鉴权",
+		"凭据来源", "本机缓存", "仅本机回环监听、未设置网关访问令牌且该 Provider 未配置专属 apiKey 时免鉴权",
 	)
 	if err := tt.Click("接入"); err != nil {
 		t.Fatalf("click access tab: %v", err)
@@ -126,7 +126,7 @@ func TestProviderAccessUsesGatewayTokenWhenConfigured(t *testing.T) {
 	}
 	tt.Frame()
 	texts := strings.Join(tt.Texts(), " | ")
-	containsAll(t, tt.Texts(), "仅本机回环监听且未设置访问令牌时免鉴权", "新配置默认监听 0.0.0.0 并生成访问令牌")
+	containsAll(t, tt.Texts(), "仅本机回环监听、未设置网关访问令牌且该 Provider 未配置专属 apiKey 时免鉴权", "新配置默认监听 0.0.0.0 并生成访问令牌")
 	if strings.Contains(texts, "回环环境下默认免鉴权") {
 		t.Fatalf("overview still claims loopback is unauthenticated by default: %s", texts)
 	}

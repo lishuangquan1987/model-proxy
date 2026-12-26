@@ -418,7 +418,7 @@ func (a *App) providerOverview(p providerState, t *mgo.Theme) {
 	ant.Card("接入地址", func() {
 		a.copyRow("OpenAI base URL", a.openaiBaseURL(p.ID), t)
 		a.copyRow("Anthropic base URL", a.anthropicBaseURL(p.ID), t)
-		hint("仅本机回环监听且未设置访问令牌时免鉴权；新配置默认监听 0.0.0.0 并生成访问令牌，请在“设置 → 网关”复制并在数据面请求中携带。")
+		hint("仅本机回环监听、未设置网关访问令牌且该 Provider 未配置专属 apiKey 时免鉴权；新配置默认监听 0.0.0.0 并生成访问令牌，请在“设置 → 网关”复制并在数据面请求中携带。")
 	})
 	ant.Paragraph("当前只读展示 Provider 状态与模型目录；启停与 Provider 配置管理尚未接入本桌面版本。", ant.TextSecondary())
 }
@@ -438,9 +438,9 @@ func (a *App) providerAccess(p providerState) {
 			ant.Paragraph("已设置访问令牌：OpenAI SDK 的 api_key 与 Claude Code 的 ANTHROPIC_AUTH_TOKEN 都使用网关访问令牌（在“设置 → 网关”点击“复制访问令牌”，替换片段中的 <网关访问令牌>）。不能用 sk-local 等任意占位符；若为 Provider 单独配置了 apiKey，则使用该 Provider 的 apiKey。")
 			hint("界面只显示占位符，不回显真实令牌。片段使用本机控制面地址；从其他主机访问时请把 127.0.0.1 换为运行 Model Proxy 的局域网 IP，并在数据面请求中携带令牌。")
 		} else {
-			ant.Paragraph("OpenAI SDK: base_url = " + a.openaiBaseURL(p.ID) + "，api_key 可填任意非空占位符。")
-			ant.Paragraph("Claude Code: 将 ANTHROPIC_BASE_URL 指向上面的地址，ANTHROPIC_AUTH_TOKEN 可填任意非空占位符（如 sk-local）。")
-			hint("仅本机回环监听且未设置访问令牌时免鉴权；以上片段不含任何真实凭据。")
+			ant.Paragraph("OpenAI SDK: base_url = " + a.openaiBaseURL(p.ID) + "；若为该 Provider 单独配置了 apiKey，请使用该专属 key，否则 api_key 可填任意非空占位符。")
+			ant.Paragraph("Claude Code: 将 ANTHROPIC_BASE_URL 指向上面的地址；若为该 Provider 单独配置了 apiKey，请使用该专属 key，否则 ANTHROPIC_AUTH_TOKEN 可填任意非空占位符（如 sk-local）。")
+			hint("仅本机回环监听、未设置网关访问令牌且该 Provider 未配置专属 apiKey 时免鉴权；以上片段不含任何真实凭据。")
 		}
 	})
 }

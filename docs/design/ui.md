@@ -72,7 +72,7 @@
 
 - **概览**：登录账号（脱敏）、候选版本、当前状态说明、OpenAI / Anthropic base URL 与「复制」、最近一次请求、快捷操作（刷新登录、测试连通）。
 - **模型**：模型表（名称、id、上下文、最大输出、图片/工具/推理能力、来源 live/cache/fallback）、模型启停、别名映射、刷新目录、「发送测试消息」按钮。
-- **接入**：该 Provider 的接入片段（base URL、curl、Claude Code 环境变量、其他 Agent 配置）；已设置 `server.apiKey` 时提示用“设置 → 网关”复制的网关访问令牌，仅在显式回环且无令牌时可填任意非空占位符（`sk-local`），不回显真实令牌。
+- **接入**：该 Provider 的接入片段（base URL、curl、Claude Code 环境变量、其他 Agent 配置）；已设置 `server.apiKey` 时提示用“设置 → 网关”复制的网关访问令牌，仅在显式回环、无网关令牌且该 Provider 未配置专属 `apiKey` 时可填任意非空占位符（`sk-local`），不回显真实令牌。
 - **设置**：通过可选 `core.Configurable` 通用渲染 provider 配置字段（MVP workbuddy 仅暴露 `authFile`、`electronBin` 两个可编辑字段），当前候选展示（v1 固定 `cn`），诊断信息（凭据路径、格式、Electron 路径等，不含 token），以及该 Provider 的日志筛选入口。
 
 禁用状态下的详情页仍可访问：顶部出现“该 Provider 已禁用，当前仅可查看配置与缓存”的提示条；模型、接入等操作置灰，主按钮变为“启用”。未安装或仅发现的 Provider 显示对应引导文案，不展示可用的启用操作。
