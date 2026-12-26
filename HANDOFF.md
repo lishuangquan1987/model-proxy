@@ -582,3 +582,70 @@ git diff --check
 2. **用户需重启运行中的本项目实例**（见 §17.4）才能让 5678 上的 `/workbuddy` 护栏与 `/dsh` 多站点生效；本次未替用户重启。
 3. Claude Code 历史“旧别名 + 长 system + thinking enabled → 11128”路径本轮**未重跑**；其根因已由 WorkBuddy 护栏覆盖但从协议层到客户端的复测仍属 Claude 兼容后续项（adaptive thinking、非空 thinking signature 往返、失败请求 `/api/logs` 的 model/stream 记录口径均未处理）。
 4. DSH 未建模字段（`disabled`/`headers`/`compat`/`defaultInput`/`modelOverrides`）与 `anthropic-messages`/`responses` 站点仍不支持；密钥互为子串脱敏顺序为既有非阻断边界。本轮未加 `-race` 运行（沿用既有环境限制）；未做 UI 截图验收（模型页签走 `Service.Catalog`，真实 `/api/providers/dsh/models` 已 200 返回 8 模型）。
+
+## 18. 第八轮续作交接（2026-12-26：配置声明型上游 provider，接口化阶段一）
+
+> 状态：**阶段一已实现、独立审查通过、提交**；目标整体尚未完成：应用内管理 API、桌面填写表单与热更新属于下一阶段（goal 保持 active）。用户手工填写的每个上游不是固定 `custom` provider，而是**配置声明的独立 provider 实例**，由 `providers.Driver` 接口选择协议实现。
+
+### 18.1 设计与提交
+
+- `6e0387c`：最初按“新增固定 custom provider”写的设计/计划；用户明确否定了该路线（要求“使用接口提供不同实现，不能新增 custom provider，现有架构不支持就调整架构”），该提交仅留在历史，不是现行设计。
+- `40b2710` `docs: revise configurable upstream design to interface-based providers`：删除旧 custom spec/plan，改为 `docs/superpowers/specs/2026-12-26-configurable-upstream-providers-design.md` 与 `docs/superpowers/plans/2026-12-26-configurable-upstream-providers.md`。
+- `06a9b5d` `feat(providers): support config-declared upstreams via driver interface`：接口 + 动态实例 + 协议实现 + 启动组装 + 嵌套脱敏 + 文档（`docs/design/providers/configured.md`）；已成功推送到 `origin/main`（最终 HEAD 以 `git log -1`/`git ls-remote` 为准；推送网络偶发失败后重试成功）。
+
+### 18.2 现行架构（无固定 `custom` provider）
+
+- `internal/providers/registry.go`：
+  - `Driver` 接口：`Type() string`、`New(id string, deps Deps, config json.RawMessage) (core.Provider, error)`；由配置 `providers.<id>.type` 选择实现。
+  - `Definition{Type, Config}`（`DecodeDefinition` 解析 `type`/`config` 外壳，`ok=false` 表示非动态/旧未知配置）；`ResolveDynamic(providersConfig, builtinIDs, drivers)` 返回按 ID 排序的 `DynamicInstance{ID, Driver, Config}`；非内置旧未知无 type 块忽略；非法实例 ID、未知 type、非字符串 type 返回可读错误。
+  - 实例 ID 约束 `[A-Za-z0-9][A-Za-z0-9._-]{0,62}`（`ValidInstanceID`）；`DriverMap` 建 type 索引并拒绝重复/空 type；`Deps` 增加可选 `CurrentConfig func() json.RawMessage`（动态 provider 每次 `Load` 读取最新 `providers.<id>.config`，为后续热更新接缝）。
+- `internal/providers/compatible`（三个独立 Driver 类型，共享单站点 `source`）：
+  - `openai-completions` → `localagent.ProtocolOpenAIChat`，默认 Bearer，`baseURL + /chat/completions`；
+  - `anthropic-messages` → `localagent.ProtocolAnthropic`，默认 `x-api-key`，baseURL 以 `/v1` 结尾追加 `/messages`，否则 `/v1/messages`，带 `anthropic-version: 2023-06-01`；
+  - `responses` → `localagent.ProtocolResponses`，默认 Bearer，`baseURL + /responses`。
+  - `source.Load` 解析该实例 config 块 `{baseURL, apiKey, auth, models}` 为单端点 `localagent.Snapshot`；单实例模型保持裸 ID（不同实例由 URL 前缀隔离）；`tools` 默认 true（可显式 false），`images` 默认 false，`reasoning` 默认 false，`efforts` 给出视为推理并去空/去重/排序；`contextWindow`/`maxOutput` 缺省 0、负数无效；`auth` 可显式覆盖默认。
+  - `config` 空/null/`{}`/`{ }` → `needs_login`；JSON 非法/无 baseURL/非法 URL/无模型/模型 id 空或重复/容量负/未知 auth → `degraded`。auth 错误不回显原始配置值（避免误填 token 被 `/api/state` 回显）。`GetConfig` 返回脱敏副本；`SetConfig` 阶段一返回 `unsupported`。
+- `cmd/model-proxy/main.go` `setupRuntime`：`providers.DriverMap(compatible.Drivers()...)`，`ResolveDynamic(cfgNow.Providers, builtinIDs, drivers)`；动态实例按 ID 排序追加到 `providerIDs`/`prov`，每个实例独立 `DataDir=<dataDir>/providers/<id>` 与读取当前 `providers.<id>.config` 的 `CurrentConfig`；内置插件也注入 `CurrentConfig`（本地 provider 不使用）。非法动态声明使启动返回可读错误。标准 `/<实例ID>/v1/models`、`/chat/completions`、`/messages`、`/messages/count_tokens`、`/api/providers/<id>/models`、鉴权/用量自动生效。
+- `internal/server/server.go`：`maskProviderAPIKey` 改为递归 `maskNestedAPIKeys`，对 `providers.<id>` 下任意嵌套对象/数组的 `apiKey`（大小写不敏感）非空字符串脱敏 `"****"`，空/缺省保持；只改 `/api/config` 响应副本。
+
+### 18.3 当前填写方式（阶段一）
+
+编辑 `config.json` 的 `providers`，例如：
+
+```json
+"providers": {
+  "manual": {
+    "enabled": true,
+    "type": "openai-completions",
+    "config": {
+      "baseURL": "http://127.0.0.1:5678/workbuddy/v1",
+      "apiKey": "sk-upstream",
+      "models": [{"id": "deepseek-v4.1-flash", "name": "DeepSeek"}]
+    }
+  }
+}
+```
+
+`providers.<id>.apiKey` 仍是该实例的**网关入口令牌**（可覆盖 `server.apiKey`），不是上游 Key；上游 Key 在 `providers.<id>.config.apiKey`。修改 `config.json` 后需重启（阶段一不监听手工改文件）；动态 provider 出现于 `/api/state` 与 UI 列表/只读模型页签（实例 ID 即 ID/显示名）；没有 `/custom/v1` 路由。
+
+### 18.4 真实 E2E（隔离，不打印真实外部凭据）
+
+- 构建临时新 exe：`%TEMP%\model-proxy-interface-a.exe` 与复制件 `model-proxy-interface-b.exe`；A 数据目录 `%TEMP%\mp-interface-data-a`、端口 5892、回环；B 数据目录 `%TEMP%\mp-interface-data-b`、端口 5893、回环。
+- A 用本机现有 WorkBuddy 凭据（进程环境 `WORKBUDDY_AUTH_FILE`，未打印）：`/healthz` 200，`/api/state` WorkBuddy `ready`。
+- B 临时 `config.json` 只新增两个动态实例（其余内置默认启用）：
+  - `manual`：`type=openai-completions`，`config.baseURL=http://127.0.0.1:5892/workbuddy/v1`，`config.apiKey=e2e-openai-secret`（合成假值），模型 `deepseek-v4.1-flash`；
+  - `beta`：`type=anthropic-messages`，`config.baseURL=http://127.0.0.1:5892/workbuddy`，`config.auth=x-api-key`，`config.apiKey=e2e-anthropic-secret`（合成假值），模型 `deepseek-v4.1-flash`。
+- 结果：B `/api/state` provider IDs=`workbuddy, dsh, claude-code, codex, beta, manual`；`manual`/`beta` 均 `ready`、account=`http://127.0.0.1:5892`；`/manual/v1/models`、`/beta/v1/models` 200 且裸模型 `deepseek-v4.1-flash`；`POST /manual/v1/chat/completions` 返回 200 content `OK`；`POST /beta/v1/messages` 返回 200 content `OK`；`/custom/v1/models` → 404（确认没有固定 custom 路由）；`/api/config` 响应不含两个假密钥，`manual.config.apiKey` 与 `beta.config.apiKey` 均为 `"****"`，`manual` 顶层 `apiKey` 为 `""`。
+- E2E 后已停止 A/B，确认 5892/5893 无监听；未停止或改动用户实例（E2E 期间观察到用户 5678 由 PID 18176 监听）。用户实例若未重启则仍是旧代码，本次未替其重启。
+
+### 18.5 验证与审查
+
+- 最终（修复审查意见后）：`gofmt -l .` 无输出；`go vet ./...` 无输出；`go test ./... -count=1 -timeout 10m` 全仓 PASS（cmd 90.392s、gateway 9.467s、protocol/anthropic 6.131s、protocol/openai 4.509s、providers 0.078s、claudecode 6.410s、codex 8.927s、compatible 8.919s、dsh 5.887s、localagent 81.738s、workbuddy 125.875s、server 33.105s、tokens 0.436s、ui 49.385s、updates 103.184s、usage 8.808s、wire/anthropic 1.064s、wire/openai 3.172s、wire/responses 2.422s）。`git diff --check` 无输出。
+- 独立审查 `review-configurable-providers`（未参与实现、只读）：初判**通过，无 P0/P1**；提出 1 项 P2（`design.md` 热生效矩阵仍写 provider 凭据重建即时生效，与阶段一需重启矛盾）及 3 项建议（auth 错误回显原值风险、`{ }` 空对象语义、auth 覆盖/嵌套数组脱敏测试）。均属实并已修复：design.md 加“阶段一现状”明确 PUT 仅应用 server/usage/ui.theme、providers.*/models.* 写端点未实现、改文件需重启、重建/别名即时生效为目标设计；auth 错误改固定消息不回显原值；`config: { }` 按解析后空对象返回 needs_login；补显式 auth 覆盖（OpenAI/Responses 改 x-api-key、Anthropic 改 bearer）与嵌套数组大小写 `APIKey` 脱敏测试。审查者复核确认 P2 与建议全部关闭、**最终通过**（复核只读未重跑全量；全量由主智能体修复后重跑通过）。
+
+### 18.6 未完成（下一阶段，goal 保持 active）
+
+1. **应用内管理 API/桌面表单**：在 UI/管理接口中新增、编辑、删除配置声明型 provider 实例（实例 ID、type、baseURL、API Key、auth、模型列表/能力），可能延续 `/api/providers/<id>/config` 契约或专用端点；需保持 `apiKey` 脱敏/`"****"` 未改语义/空值保持、`config.apiKey` 永不回显，并补 UI 原生窗口/真实接口 E2E（本阶段无 UI 改动）。
+2. **热生效**：现在 `Deps.CurrentConfig` 为后续预留；需要管理写端点原子更新 `ConfigStore` 的 `providers.<id>.config` 并触发该 provider 刷新/重建（draining 契约按既有目标设计），以及旧运行中实例更新后的状态/目录验证；阶段一仍重启生效。
+3. **更强的上游配置**（后续按需）：自动发现上游 `/models`、自定义请求头、代理/TLS、OAuth、余额查询等本阶段非目标；Claude Code/Codex 的既有兼容边界不在本次范围。
+4. **发布**：未 bump 版本/打 tag/发布安装版；当前只提交代码和设计/计划文档。
