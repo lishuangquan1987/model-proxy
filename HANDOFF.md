@@ -504,7 +504,8 @@ git diff --check
 - **设置页复制访问令牌**：已设置 `server.apiKey`（配置快照掩码 `"****"`）时显示“复制访问令牌”；点击经内存 `Options.Token` 回调取当前令牌写系统剪贴板并提示“已复制访问令牌”，保持设置页；不回填/渲染/打印明文，`/api/config` 仍为 `"****"`，`configForUI` 不向界面层传真实令牌。
 - **模型目录管理 API**：新增受统一 `authMiddleware` 保护的只读 `GET /api/providers/{id}/models`；调用 `Service.Catalog`（遵守禁用 provider/别名），返回 `models[{id,name,contextWindow,maxOutput,capabilities{images,tools,reasoning,efforts}}]`、`disabled`、`aliases`、`source`、`fetchedAt`，空集合为 `[]`/`{}`。无敏感字段；provider 私有 `apiKey` 不能解锁管理路由；错误走统一 `writeAPIError`。
 - **Provider 详情模型页签**：页签为“概览 / 模型 / 接入”；进入“模型”或点“刷新模型”才 GET 上述端点（8s 超时、generation guard），不参与 2s `/api/state` 轮询。显示 loading、首次失败 Alert+重试、空列表文案、刷新失败保留旧数据+warning、来源与模型 ID/名称/上下文/最大输出/能力。切换 provider 立即重建详情，页签回调读取当前 `a.providerID.Peek()`，修复了真实桌面发现的“切换后仍请求旧 provider 导致永久 loading”；`navigate` 离开详情与同 provider 重开都会清空状态并递增 generation，晚到响应不污染。
-- **提交**：设计 `eff9690`、计划 `b671792`；默认/令牌 `a616b7f`、补测 `bf4f206`；API `6cf940c`、补测 `27510f2`；UI `a388c71`、测试/失效修复 `859a0e8`；复制令牌 `2c24cbc`、文案/测试 `6d8bdb8`；切换修复 `29eae9a`；其后为文档/计划/测试断言收尾提交。当前 HEAD 以 `git log -1` 为准。
+- **接入指引与默认令牌一致**：`providerAccess`/`providerOverview` 按是否设置网关令牌分支。已设 `server.apiKey` 时接入片段为 `ANTHROPIC_AUTH_TOKEN=<网关访问令牌>`，明确在“设置 → 网关”点击“复制访问令牌”后替换、不能使用 `sk-local` 占位，并说明 Provider 专属 `apiKey` 覆盖网关令牌；无网关令牌分支仅在“本机回环、无网关令牌且未配置 Provider 专属 apiKey”语境下允许任意占位。修复了默认令牌路径下页面仍推荐 `sk-local` 实际导致 401 的 P1；界面只显示固定占位符，不渲染真实令牌。
+- **提交**：设计 `eff9690`、计划 `b671792`；默认/令牌 `a616b7f`、补测 `bf4f206`；API `6cf940c`、补测 `27510f2`；UI `a388c71`、测试/失效修复 `859a0e8`；复制令牌 `2c24cbc`、文案/测试 `6d8bdb8`；切换修复 `29eae9a`；文档/计划/设置页测试 `84a98a4`；接入指引 P1 修复 `d336337`；Provider 专属 key 文案限定 `dce74a3`；其后为 HANDOFF §16.3/§16.6 收尾提交。当前 HEAD 以 `git log -1` 为准。
 - 设计与完整计划见 [设计规格](docs/superpowers/specs/2026-12-26-default-lan-and-model-list-design.md)、[实现计划](docs/superpowers/plans/2026-12-26-default-lan-and-model-list.md)；README、`docs/design/design.md`、`api.md`、`ui.md` 已同步。
 
 ### 16.2 安全语义与已知边界
@@ -516,16 +517,17 @@ git diff --check
 ### 16.3 独立审查
 
 - 子功能独立审查通过：`review-lan-token`（a616b7f 通过，P2 补测 bf4f206 后确认关闭）、`review-provider-models-api`（6cf940c 通过，测试加固 27510f2）、`review-provider-models-ui`（a388c71 初判因新增测试夹具 `postUIHook` 在 HTTP goroutine 直接写状态存在 P1 数据竞争而未通过；859a0e8 改为 channel 排队、由 Tester 主线程消费，并补 navigate 失效/同 provider 重开覆盖后复审通过，P2 全关；切换修复 29eae9a 的回归用例先红后绿）、`review-copy-access-token-ui`（2c24cbc 通过，P2 文案/无令牌不调回调测试在 6d8bdb8 修正）。
-- **最终整合审查**：待 §16.6 补记（覆盖 29eae9a 切换修复、后续文档与设置页测试断言）。
+- **最终整合审查 `review-lan-models-final`（未参与实现、只读）：通过。** 初审 `33b4756..84a98a4` 发现 1 个 P1：新默认自动生成 `server.apiKey` 后，Provider 概览/接入仍称回环默认免鉴权并固定推荐 `ANTHROPIC_AUTH_TOKEN=sk-local`，实测 `sk-local` 401、真令牌 200；另有 3 个 P2（schema host 仍 `127.0.0.1`；计划残留旧符号/夹具；缺已设令牌 UI 用例）。`d336337` 修复并更新文档/测试后复核通过；`dce74a3` 补“Provider 专属 apiKey 覆盖”边界文案后确认 P2 关闭、结论仍通过。审查者独立复验 `29eae9a` 回归用例先红后绿、额外探针确认模型页签切换会重置并只请求新 Provider、channel/Tester 夹具无跨线程写；在 84a98a4 重跑全量 go test PASS，d336337 的 go vet/mygo vet、UI/定向 race PASS，dce74a3 定向 UI PASS。最终无 P0/P1，P2 关闭；仅留非阻断备注：`settings.go` 的 `tokenStatus` 仍是网关级概括、未用于 Provider 接入指引，后续可统一文案。
 
 ### 16.4 验证与真实 E2E
 
-- 最终代码静态：`gofmt -l .` 无输出；`go vet ./...`、`mygo vet .` 通过；`go mod verify` 全部校验；`go mod tidy -diff` 无 diff。`go test ./... -count=1 -timeout 10m` 全绿（87.5s）。
-- `-race`：本机需用 Scoop MinGW（`CC/CXX` 指向 `mingw-winlibs/current/bin/gcc.exe/g++.exe`，`CGO_ENABLED=1`，`GOTOOLCHAIN=local`），默认 PATH 的 FPC gcc 会报 `stddef.h`。定向新 UI 模型测试（含切换）、令牌复制测试与 `internal/gateway ./internal/server ./cmd/model-proxy` 的 race 通过。**完整 `internal/ui -race` 仍失败于既有旧测试** `TestFetchStateUsageLogsFromControlPlane` / `TestSaveFlowsSendExpectedConfigPatches` 的旧 `postUIHook=fn()` 写法（不在本轮修改范围）；不能声称整个 ui 包 race 全绿。
+- 最终 `dce74a3` 树静态：`gofmt -l .` 无输出；`go vet ./...`、`mygo vet .` 通过；`go mod verify` 全部校验；`go mod tidy -diff` 无 diff。`go test ./... -count=1 -timeout 10m` 全绿（64.2s）；此前 `84a98a4` 全量 111.7s、`d336337` 全量 97.7s 也通过。
+- `-race`：本机需用 Scoop MinGW（`CC/CXX` 指向 `mingw-winlibs/current/bin/gcc.exe/g++.exe`，`CGO_ENABLED=1`，`GOTOOLCHAIN=local`），默认 PATH 的 FPC gcc 会报 `stddef.h`。最终 dce74a3 的定向 10 个新 UI 用例（含 token 指引、模型、切换、复制）PASS（5.883s），另 `internal/gateway ./internal/server ./cmd/model-proxy` race 通过。**完整 `internal/ui -race` 仍失败于既有旧测试** `TestFetchStateUsageLogsFromControlPlane` / `TestSaveFlowsSendExpectedConfigPatches` 的旧 `postUIHook=fn()` 写法（不在本轮修改范围）；不能声称整个 ui 包 race 全绿。
 - **真实 headless 新数据目录**（`%TEMP%\model-proxy-lanmodels-data-77d6e927560c40c68e268adba6cece57`，端口 33044，exe `%TEMP%\model-proxy-lanmodels-e2e.exe`）：不传 `--host` 启动后 config `server.host=0.0.0.0`、`server.apiKey` 长度 43；`/api/config` 的 apiKey 为 `"****"`；`/api/state.gateway.host=0.0.0.0`；未带令牌 `/healthz`=401，带令牌=200；带令牌访问本机非回环 LAN IPv4 `/healthz`=200。实际监听显示 `::`（Go Windows 通配绑定）。未打印令牌。
 - **真实模型列表**：WorkBuddy 21（source live，含 hy4std 等）、Claude Code 1（deepseek-v4-pro）、Codex 2（deepseek-v4-flash、deepseek-v4-pro）；DSH 502（原因见 §16.2）。
 - **真实桌面窗口**（重建 29eae9a 后启动，PID 33688，hwnd 27135762，窗口 `Model Proxy` 1550×1025；使用既有开源 Pillow+Win32 `%TEMP%\model-proxy-ui\automation.py` 截图/系统输入，CUA 未重试）：主界面“网关运行中 · 0.0.0.0:33044 / 监听地址 0.0.0.0:33044 / 控制面 127.0.0.1:33044”，三家就绪、DSH 降级；WorkBuddy“模型”页 `模型列表（21）`、Claude Code `模型列表（1）`、沿 Claude Code→Codex→模型切换后 Codex `模型列表（2）`（证明旧 provider 请求 bug 已修复）。设置页显示 `0.0.0.0:33044`、首次令牌文案与“复制访问令牌”。
 - **真实复制**：点击设置页“复制访问令牌”后 200ms 截图仍在设置页顶部显示“已复制访问令牌”Toast，700ms/1700ms 页面不变；`Get-Clipboard` 长度 43 且 trim 后与 config 中真实令牌完全相等（只输出长度/布尔，不打印内容）。再走一次“WorkBuddy→模型→Codex→模型→设置→复制”完整路径，200ms/1100ms 同样成功且剪贴板匹配（`copy-debug-200ms.png`、`copy-cycle-after-200ms.png`、`copy-cycle-after-1100ms.png`）。
+- **新接入指引桌面验收**：`d336337` 重建 exe 后在同一数据目录启动（PID 2596）；概览提示已改为新条件，WorkBuddy→接入 的截图 `desktop3-workbuddy-overview.png`、`desktop3-workbuddy-access-token-guidance.png` 显示 `<网关访问令牌>`、设置页复制指引与 Provider 专属 key 说明，不出现 `sk-local` 推荐、不出现真实令牌；验收后已停止 PID 2596 并确认 33044 无监听。`dce74a3` 仅补无令牌/概览限定文案，由 UI 测试覆盖。
 - **一次未复现观察（保留供复核）**：验证中第一次点击复制后 600ms 截图显示先前访问的 claude-code 概览（稍后显示 WorkBuddy 概览），剪贴板仍为旧内容（334 字符）。未改代码，随后用同一 exe/数据目录重试与完整路径复测均成功；UI 用例也断言点击后 `page==settings`。原因未定（可能受当时外部输入/焦点影响），不能据此断言产品缺陷，也不能声称已定位根因。相关截图 `desktop-settings-token-copied.png`、`desktop-after-copy-click-now.png` 保留。
 - 验收后已停止临时桌面 PID 33688 并确认 33044 无监听、临时 exe 无进程；数据目录、截图、日志保留在 `%TEMP%` 供复核（不入库）。
 
@@ -537,4 +539,4 @@ git diff --check
 
 ### 16.6 最终整合状态
 
-待补记：最终独立审查结论、文档收尾提交、main fast-forward 与推送结果。
+最终独立审查结论见 §16.3（通过）。主智能体将在本节提交后把 `feat-lan-models-ui` fast-forward 合并到 `main` 并推送 `origin/main` 与 `feat-lan-models-ui`；实际合并/推送 hash 由紧随的 main 文档收尾提交补记。
