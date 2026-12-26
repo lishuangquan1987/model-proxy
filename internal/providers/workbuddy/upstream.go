@@ -367,12 +367,9 @@ func (p *Provider) Chat(ctx context.Context, req core.ChatRequest, emit core.Eve
 		}
 	}
 
-	body, err := wire.EncodeChatRequest(req)
-	if err != nil {
-		return &core.Error{Code: core.CodeInternal, Message: err.Error(), Cause: err}
-	}
+	request, _ := relocateWorkBuddyInstructions(req)
 	baseURL, appVersion, cliVersion := p.settingsSnapshot()
-	do := func(auth *Auth) (*http.Response, error) {
+	do := func(auth *Auth, body []byte) (*http.Response, error) {
 		base := baseURL
 		if base == "" {
 			base = workbuddyDefaultBaseURL
@@ -386,30 +383,48 @@ func (p *Provider) Chat(ctx context.Context, req core.ChatRequest, emit core.Eve
 		return p.httpClient().Do(r)
 	}
 
-	resp, err := do(a)
-	if err != nil {
-		return upstreamError("WorkBuddy chat request: ", err)
-	}
-	if resp.StatusCode == http.StatusUnauthorized && a.RefreshToken != "" {
-		_ = resp.Body.Close()
-		next, rerr := p.refreshAuth(ctx)
-		if next == nil {
-			if cerr := ctx.Err(); cerr != nil {
-				return upstreamError("WorkBuddy upstream request: ", cerr)
-			}
-			return refreshFailureError(rerr)
+	refreshed := false
+	channelRetried := false
+	var resp *http.Response
+	for {
+		body, err := wire.EncodeChatRequest(request)
+		if err != nil {
+			return &core.Error{Code: core.CodeInternal, Message: err.Error(), Cause: err}
 		}
-		a = next
-		resp, err = do(a)
+		resp, err = do(a, body)
 		if err != nil {
 			return upstreamError("WorkBuddy chat request: ", err)
 		}
+		if resp.StatusCode == http.StatusUnauthorized && a.RefreshToken != "" && !refreshed {
+			_ = resp.Body.Close()
+			next, rerr := p.refreshAuth(ctx)
+			if next == nil {
+				if cerr := ctx.Err(); cerr != nil {
+					return upstreamError("WorkBuddy upstream request: ", cerr)
+				}
+				return refreshFailureError(rerr)
+			}
+			a = next
+			refreshed = true
+			continue
+		}
+		if resp.StatusCode == http.StatusOK {
+			break
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		retryAfter := resp.Header.Get("Retry-After")
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusBadRequest && !channelRetried && isWorkBuddyChannelRejection(resp.StatusCode, b) {
+			escalated, changed := neutralizeWorkBuddyInstructionsEverywhere(request)
+			if changed {
+				request = escalated
+				channelRetried = true
+				continue
+			}
+		}
+		return mapHTTPError(resp.StatusCode, b, retryAfter)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return mapHTTPError(resp.StatusCode, b, resp.Header.Get("Retry-After"))
-	}
 	var emitErr error
 	decodeErr := wire.DecodeSSE(bufio.NewReader(resp.Body), func(e core.StreamEvent) error {
 		if emitErr != nil {

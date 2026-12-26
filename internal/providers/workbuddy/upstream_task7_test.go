@@ -272,13 +272,16 @@ func TestTask7ChatRequestRulesAndHeaders(t *testing.T) {
 		t.Fatalf("max_completion_tokens = %d present=%v", got, ok)
 	}
 	var messages []struct {
-		Role string `json:"role"`
+		Role    string `json:"role"`
+		Content string `json:"content"`
 	}
 	if err := json.Unmarshal(sent["messages"], &messages); err != nil {
 		t.Fatal(err)
 	}
-	if len(messages) != 2 || messages[0].Role != "system" || messages[1].Role != "user" {
-		t.Fatalf("developer must become system: %+v", messages)
+	if len(messages) != 3 || messages[0].Role != "system" || messages[0].Content != workBuddySystemPlaceholder ||
+		messages[1].Role != "user" || messages[1].Content != workBuddyInstructionFrame+"be helpful" ||
+		messages[2].Role != "user" || messages[2].Content != "hi" {
+		t.Fatalf("developer instructions must be relocated into the leading user message: %+v", messages)
 	}
 	var toolChoice string
 	if err := json.Unmarshal(sent["tool_choice"], &toolChoice); err != nil || toolChoice != "required" {

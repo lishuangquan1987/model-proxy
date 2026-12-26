@@ -306,6 +306,8 @@ docs/design/                  本目录
 
 **DSH 多站点模型目录（2026-12-26）**：`dsh` provider 不再要求所有 `openai-completions` 站点共用一个端点/凭据；每个站点用自己的 `baseURL` 与 `apiKeyEnv`。仅一个站点时对外模型 ID/名称保持配置原值；多个站点时对外 ID 与显示名加 `<站点>-` 前缀（如 `yofc-deepseek-v4.1-flash-1214`），调用上游前恢复原始模型 ID 并按站点路由。`localagent.Snapshot` 通过可选 `Routes` 按对外模型 ID 关联端点与上游模型；所有站点密钥统一脱敏。任一站点配置无效或加前缀后冲突仍整体失败关闭。详见 [本地智能体 provider](providers/local-agents.md) 与 [设计规格](../superpowers/specs/2026-12-26-dsh-multisite-and-workbuddy-channel-guard-design.md)。
 
+**WorkBuddy 渠道校验护栏（2026-12-26）**：WorkBuddy CN 上游会对聊天正文中 `system`/`assistant` 等角色的长文本返回 `400 / code 11128`（“Illegal API invocation from an unapproved channel”）。`providers/workbuddy` 现在发送前把 `system`/`developer` 指令原样搬入首条 `user` 消息并留下中性 `system` 占位句；若仍命中 400/11128（且尚未发出任何流式事件），只重试一次，对仍被检查的文本加可见 ` · ` 分隔并拆开已实测短语，普通 `user` 文本、工具声明、`tool_calls` 参数与 `tool_result` 不改写。非渠道 400 不重试，重试仍失败按既有错误映射返回。详见 [WorkBuddy Provider](providers/workbuddy.md) §1。
+
 ## 12. 风险与边界
 
 - WorkBuddy 上游是非公开接口，客户端升级可能改变路径、字段、加密或 UA 校验；相关逻辑全部收敛在 `providers/workbuddy`，并提供诊断入口与明确错误信息。
