@@ -7,7 +7,7 @@
 - 前缀 `/api`，JSON 请求与响应，UTF-8。
 - 统一错误体：`{"error":{"code":"...","message":"..."}}`，`code` 对齐 `core.ErrorCode`（见 [核心接口](interfaces.md) 第 5.1 节）；HTTP 状态码与 `core.Code` 映射一致。
 - 鉴权：`server.apiKey` 非空时，`/api/*`、`/healthz`、`/{provider}/v1/*` 及逃生口 `/v1/*` 均校验 `Authorization: Bearer <key>` 或 `x-api-key`；`server.apiKey` 非空时不再校验 `Host` 头。`providers.<id>.apiKey` 仅覆盖该 provider 的数据面，不作用于 `/api/*` 与 `/healthz`。`server.apiKey` 为空且仅监听回环时免鉴权，但校验 `Host` 头仅允许 `localhost` / `127.0.0.1` / `[::1]` 防 DNS rebinding。非回环且 `server.apiKey` 为空时拒绝保存配置/启动。新配置默认 `server.host = 0.0.0.0`；全新 `config.json` 首次以非回环地址启动时会自动生成随机 `server.apiKey`（bind 成功后原子保存，随后每次启动复用）；已有显式配置不改写、已有非回环空令牌配置不自动补发。
-- `apiKey` 响应固定脱敏为 `"****"`（未设置返回 `""`）；PUT 中字段缺省、`""` 或 `"****"` 均表示不改（整份配置回写安全），`"__clear__"` 表示清空。
+- `apiKey` 响应固定脱敏为 `"****"`（未设置返回 `""`）；`providers.<id>` 内任意嵌套对象/数组中的 `apiKey`（包括配置声明型实例的 `config.apiKey`）同样脱敏，空字符串保持 `""`、缺省保持缺省，真实值不回显。PUT 中字段缺省、`""` 或 `"****"` 均表示不改（整份配置回写安全），`"__clear__"` 表示清空。
 - 配置写入统一原子落盘：临时文件 + fsync + `os.Rename` + 进程内串行锁。
 
 ## 2. 端点清单

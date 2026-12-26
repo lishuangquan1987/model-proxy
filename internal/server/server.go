@@ -263,7 +263,8 @@ func configPutHandler(cfg *gateway.ConfigStore, store *usage.Store) gin.HandlerF
 	}
 }
 
-// maskedConfig 返回配置副本：非空 apiKey 固定脱敏为 "****"（含 providers.<id>.apiKey），空值与缺省保持原样。
+// maskedConfig 返回配置副本：非空 apiKey 固定脱敏为 "****"（含 providers.<id>.apiKey 与任意嵌套
+// 的 apiKey，例如配置声明型 provider 的 providers.<id>.config.apiKey），空值与缺省保持原样。
 func maskedConfig(cfg gateway.Config) gateway.Config {
 	if cfg.Server.APIKey != "" {
 		cfg.Server.APIKey = maskedAPIKey
@@ -277,32 +278,70 @@ func maskedConfig(cfg gateway.Config) gateway.Config {
 }
 
 func maskProviderAPIKey(raw json.RawMessage) (json.RawMessage, bool) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+	return maskNestedAPIKeys(raw)
+}
+
+// maskNestedAPIKeys 递归脱敏 JSON 对象/数组里所有名为 apiKey（大小写不敏感）的非空字符串值。
+// encoding/json 解到结构体时对字段名大小写不敏感，CommonOf 会把 "APIKey"/"apikey" 也当成 apiKey
+// 用于鉴权；脱敏必须同样大小写不敏感，否则大小写变体会明文回显。空值、非字符串与缺省保持原样，
+// 不把未设置伪装成已设置。仅修改新构造的 JSON 副本。
+func maskNestedAPIKeys(raw json.RawMessage) (json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
 		return nil, false
 	}
-	// encoding/json 解到结构体时对字段名大小写不敏感，CommonOf 会把 "APIKey"/"apikey"
-	// 也当成 apiKey 用于鉴权；脱敏必须同样大小写不敏感，否则大小写变体会明文回显。
-	maskedAny := false
-	for key, value := range fields {
-		if !strings.EqualFold(key, "apiKey") {
-			continue
+	switch trimmed[0] {
+	case '{':
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &fields); err != nil || fields == nil {
+			return nil, false
 		}
-		var secret string
-		if err := json.Unmarshal(value, &secret); err != nil || secret == "" {
-			continue // 非字符串或空串保持原样，不把未设置伪装成已设置
+		changed := false
+		for key, value := range fields {
+			if strings.EqualFold(key, "apiKey") {
+				var secret string
+				if err := json.Unmarshal(value, &secret); err == nil && secret != "" {
+					fields[key] = json.RawMessage(`"` + maskedAPIKey + `"`)
+					changed = true
+				}
+				continue
+			}
+			if nested, ok := maskNestedAPIKeys(value); ok {
+				fields[key] = nested
+				changed = true
+			}
 		}
-		fields[key] = json.RawMessage(`"` + maskedAPIKey + `"`)
-		maskedAny = true
-	}
-	if !maskedAny {
+		if !changed {
+			return nil, false
+		}
+		masked, err := json.Marshal(fields)
+		if err != nil {
+			return nil, false
+		}
+		return masked, true
+	case '[':
+		var items []json.RawMessage
+		if err := json.Unmarshal(trimmed, &items); err != nil || items == nil {
+			return nil, false
+		}
+		changed := false
+		for i, item := range items {
+			if nested, ok := maskNestedAPIKeys(item); ok {
+				items[i] = nested
+				changed = true
+			}
+		}
+		if !changed {
+			return nil, false
+		}
+		masked, err := json.Marshal(items)
+		if err != nil {
+			return nil, false
+		}
+		return masked, true
+	default:
 		return nil, false
 	}
-	masked, err := json.Marshal(fields)
-	if err != nil {
-		return nil, false
-	}
-	return masked, true
 }
 
 func logsHandler(store *usage.Store) gin.HandlerFunc {

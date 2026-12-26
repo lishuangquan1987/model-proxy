@@ -193,7 +193,18 @@ POST /workbuddy/v1/messages
     },
     "dsh": { "enabled": true },
     "claude-code": { "enabled": true },
-    "codex": { "enabled": true }
+    "codex": { "enabled": true },
+    "manual": {
+      "enabled": true,
+      "type": "openai-completions",
+      "config": {
+        "baseURL": "https://api.example.com/v1",
+        "apiKey": "sk-upstream",
+        "models": [
+          { "id": "example-model", "name": "Example Model", "contextWindow": 128000, "maxOutput": 8192, "images": true, "tools": true, "reasoning": false }
+        ]
+      }
+    }
   },
   "models": {
     "workbuddy": {
@@ -212,9 +223,10 @@ POST /workbuddy/v1/messages
 - `aliases` 解决 Agent 硬编码 Claude 模型名的问题；按 provider 生效，在 service 层解析，日志同时记录请求模型与解析结果；响应 `model` 字段回显客户端请求模型名（含别名）。
 - `usage.retentionDays` 控制消耗记录与请求日志的保留天数，默认 90；`usage.enabled` 可关闭记录；`usage.debugDetails` 默认 false（见 `usage.md`）。
 - `providers.<id>` 是各 provider 自己的配置块（由 provider 解析），公共层只解释 `enabled`/`port`/`apiKey`/`candidate` 等通用字段；`Plugin.New` 收到的 `raw` 为去掉 `enabled` 后的该块。
-- 本地智能体 provider 可分别用 `providers.dsh.home/profile`、`providers.claude-code.configDir`、`providers.codex.home` 覆盖本地配置位置；这些字段不保存凭据。配置读取路径、上游协议、模型能力与范围限制见 [本地智能体 provider](providers/local-agents.md)。默认配置中四个 provider 均启用，旧配置加载时会补齐缺失项。
-- 凭据（token、refresh token）只存于数据目录的私有缓存文件（POSIX 0600 文件 + 0700 目录；Windows 以 NTFS ACL 限制仅当前用户与 SYSTEM）或来自本机客户端；不写入主配置，不出现在管理 API 响应中。
-- **配置热生效矩阵**（A22）：`models.*`、`server.apiKey`、`usage.*` 即时生效；`providers.<id>` 凭据相关字段重建该 provider（在途流按 10s 宽限）；`server.host/port` 的目标设计是先 bind 新地址成功再切换并关旧监听（失败保留旧端口）——**当前 M3 实现只持久化，运行中不重绑、保存时不 bind，需重启生效**（`/api/state` 始终报告实际绑定地址，见 [ui.md](ui.md) §6 注）；`ui.theme` 写入配置并由桌面 UI 立即应用；`ui.autoCheckUpdates` 是保留字段，实际自动检查偏好由 MyGo updater 插件的 `updater.json` 维护（见 [updates.md](updates.md) §9）；`data-dir` 仅启动读取；不监听外部手工改文件。
+- 本地智能体 provider 可分别用 `providers.dsh.home/profile`、`providers.claude-code.configDir`、`providers.codex.home` 覆盖本地配置位置；这些字段不保存凭据。配置读取路径、上游协议、模型能力与范围限制见 [本地智能体 provider](providers/local-agents.md)。默认配置中四个内置 provider 均启用，旧配置加载时会补齐缺失项。
+- `providers.<id>` 中非内置且带 `type` 的配置块声明一个上游 provider 实例：`type` 通过 `providers.Driver` 接口选择实现（`openai-completions`、`anthropic-messages`、`responses`；由 `internal/providers/compatible` 提供），`config` 是该实现的配置块（`baseURL`、`apiKey`、`auth`、`models`）；每个实例拥有自己的 `/<id>/v1/*` 入口与裸模型 ID。不是固定的 `custom` provider，详见 [配置声明型上游 provider](providers/configured.md)。阶段一仅支持配置文件，应用内管理 API/表单为下一增量。
+- 凭据（token、refresh token）只存于数据目录的私有缓存文件（POSIX 0600 文件 + 0700 目录；Windows 以 NTFS ACL 限制仅当前用户与 SYSTEM）或来自本机客户端；不写入主配置，不出现在管理 API 响应中。**例外**：用户手动填写并保存在 `config.json` 的 `providers.<id>.config.apiKey` 属于用户主动管理的上游配置，原子写文件权限 0600；`GET /api/config` 与任何管理响应一律脱敏为 `"****"`，数据面错误/状态/日志/用量不包含。
+- **配置热生效矩阵**（A22）：`models.*`、`server.apiKey`、`usage.*` 即时生效；`providers.<id>` 凭据相关字段重建该 provider（在途流按 10s 宽限）；`server.host/port` 的目标设计是先 bind 新地址成功再切换并关旧监听（失败保留旧端口）——**当前 M3 实现只持久化，运行中不重绑、保存时不 bind，需重启生效**（`/api/state` 始终报告实际绑定地址，见 [ui.md](ui.md) §6 注）；`ui.theme` 写入配置并由桌面 UI 立即应用；`ui.autoCheckUpdates` 是保留字段，实际自动检查偏好由 MyGo updater 插件的 `updater.json` 维护（见 [updates.md](updates.md) §9）；`data-dir` 仅启动读取；不监听外部手工改文件。**阶段一现状**：`PUT /api/config` 只应用 `server`、`usage`、`ui.theme`；`providers.*`（含配置声明型实例的 `config`）与 `models.*` 的写端点尚未实现，修改 `config.json` 后需重启；`Deps.CurrentConfig` 只是为后续热更新预留的读取接缝。上列 `providers.<id>` 凭据相关字段重建、别名编辑即时生效属于目标设计，不能视为已交付。
 
 ## 8. 错误模型
 
@@ -275,6 +287,7 @@ internal/providers/workbuddy/ WorkBuddy 实现（v1 仅国内版）
 internal/providers/dsh/        DeepSeek Harness 配置读取与 provider
 internal/providers/claudecode/ Claude Code 配置读取与 provider
 internal/providers/codex/     Codex 配置读取与 provider
+internal/providers/compatible/ 配置声明型上游的协议 Driver 实现（OpenAI/Anthropic/Responses）
 internal/server/              Gin 路由、中间件、管理 API
 internal/ui/                  MyGo + mygo-antdesign 界面
 internal/store/               配置、日志、本地状态存取
@@ -307,6 +320,8 @@ docs/design/                  本目录
 **DSH 多站点模型目录（2026-12-26）**：`dsh` provider 不再要求所有 `openai-completions` 站点共用一个端点/凭据；每个站点用自己的 `baseURL` 与 `apiKeyEnv`。仅一个站点时对外模型 ID/名称保持配置原值；多个站点时对外 ID 与显示名加 `<站点>-` 前缀（如 `yofc-deepseek-v4.1-flash-1214`），调用上游前恢复原始模型 ID 并按站点路由。`localagent.Snapshot` 通过可选 `Routes` 按对外模型 ID 关联端点与上游模型；所有站点密钥统一脱敏。任一站点配置无效或加前缀后冲突仍整体失败关闭。详见 [本地智能体 provider](providers/local-agents.md) 与 [设计规格](../superpowers/specs/2026-12-26-dsh-multisite-and-workbuddy-channel-guard-design.md)。
 
 **WorkBuddy 渠道校验护栏（2026-12-26）**：WorkBuddy CN 上游会对聊天正文中 `system`/`assistant` 等角色的长文本返回 `400 / code 11128`（“Illegal API invocation from an unapproved channel”）。`providers/workbuddy` 现在发送前把 `system`/`developer` 指令原样搬入首条 `user` 消息并留下中性 `system` 占位句；若仍命中 400/11128（且尚未发出任何流式事件），只重试一次，对仍被检查的文本加可见 ` · ` 分隔并拆开已实测短语，普通 `user` 文本、工具声明、`tool_calls` 参数与 `tool_result` 不改写。非渠道 400 不重试，重试仍失败按既有错误映射返回。详见 [WorkBuddy Provider](providers/workbuddy.md) §1。
+
+**配置声明型上游 provider（2026-12-26，阶段一）**：不新增固定的 `custom` provider；在 `internal/providers` 增加 `Driver` 接口与 `ResolveDynamic`，配置 `providers.<实例ID>.type` 选择一个实现、`config` 提供该实现的配置块（`baseURL`、`apiKey`、`auth`、`models`）。`internal/providers/compatible` 以三个独立 Driver 实现 `openai-completions` / `anthropic-messages` / `responses`；`setupRuntime` 把内置插件与解析出的动态实例合并为 provider 列表，每个实例自动获得 `/<实例ID>/v1/models`、`chat/completions`、`messages`、`messages/count_tokens` 标准入口与裸模型 ID，数据面/用量/鉴权逻辑复用既有实现。`GET /api/config` 递归脱敏 `providers.<id>` 下任意嵌套 `apiKey`（含 `config.apiKey`）。阶段一由配置文件声明、重启生效，应用内管理 API/桌面表单与热更新为下一阶段。详见 [配置声明型上游 provider](providers/configured.md)。
 
 ## 12. 风险与边界
 

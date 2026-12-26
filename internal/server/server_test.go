@@ -680,6 +680,105 @@ func TestConfigGetMasksKeys(t *testing.T) {
 	}
 }
 
+func TestConfigGetMasksNestedProviderAPIKeys(t *testing.T) {
+	env := newTestEnv(t, "alpha", "beta", "gamma")
+	setProviderFields(t, env.cfg, "alpha", map[string]any{
+		"enabled": true,
+		"apiKey":  "alpha-gateway-secret",
+		"type":    "openai-completions",
+		"config": map[string]any{
+			"baseURL": "https://alpha.example/v1",
+			"apiKey":  "alpha-upstream-secret",
+			"models":  []any{map[string]any{"id": "m1"}},
+			"extra": map[string]any{
+				"APIKEY": "alpha-extra-secret",
+				"nested": []any{map[string]any{"ApiKey": "alpha-list-secret"}},
+			},
+		},
+	})
+	setProviderFields(t, env.cfg, "beta", map[string]any{
+		"enabled": true,
+		"type":    "anthropic-messages",
+		"config":  map[string]any{"baseURL": "https://beta.example", "apiKey": "", "models": []any{map[string]any{"id": "m"}}},
+	})
+	setProviderFields(t, env.cfg, "gamma", map[string]any{
+		"enabled": true,
+		"type":    "responses",
+		"config":  map[string]any{"baseURL": "https://gamma.example", "models": []any{map[string]any{"id": "m"}}},
+	})
+
+	w := serve(env.router, http.MethodGet, "/api/config", "", "127.0.0.1:5678", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d; body = %s", w.Code, w.Body.String())
+	}
+	for _, secret := range []string{"alpha-gateway-secret", "alpha-upstream-secret", "alpha-extra-secret", "alpha-list-secret"} {
+		if strings.Contains(w.Body.String(), secret) {
+			t.Fatalf("GET /api/config leaked %q: %s", secret, w.Body.String())
+		}
+	}
+	var view struct {
+		Providers map[string]json.RawMessage `json:"providers"`
+	}
+	decodeJSON(t, w, &view)
+	var alpha struct {
+		APIKey string `json:"apiKey"`
+		Config struct {
+			APIKey string `json:"apiKey"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(view.Providers["alpha"], &alpha); err != nil {
+		t.Fatalf("decode alpha: %v", err)
+	}
+	if alpha.APIKey != maskedAPIKey || alpha.Config.APIKey != maskedAPIKey {
+		t.Fatalf("masked alpha = %#v", alpha)
+	}
+	var alphaExtra struct {
+		Config struct {
+			Extra map[string]any `json:"extra"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(view.Providers["alpha"], &alphaExtra); err != nil {
+		t.Fatalf("decode alpha extra: %v", err)
+	}
+	if got := alphaExtra.Config.Extra["APIKEY"]; got != maskedAPIKey {
+		t.Fatalf("nested uppercase APIKEY = %v, want masked", got)
+	}
+	nested, ok := alphaExtra.Config.Extra["nested"].([]any)
+	if !ok || len(nested) != 1 {
+		t.Fatalf("nested array = %#v", alphaExtra.Config.Extra["nested"])
+	}
+	nestedObj, ok := nested[0].(map[string]any)
+	if !ok || nestedObj["ApiKey"] != maskedAPIKey {
+		t.Fatalf("nested array ApiKey = %#v, want masked", nested)
+	}
+	var beta struct {
+		Config map[string]json.RawMessage `json:"config"`
+	}
+	if err := json.Unmarshal(view.Providers["beta"], &beta); err != nil {
+		t.Fatalf("decode beta: %v", err)
+	}
+	var betaKey string
+	if err := json.Unmarshal(beta.Config["apiKey"], &betaKey); err != nil || betaKey != "" {
+		t.Fatalf("empty beta config.apiKey should stay empty: %s", beta.Config["apiKey"])
+	}
+	var gamma struct {
+		Config map[string]json.RawMessage `json:"config"`
+	}
+	if err := json.Unmarshal(view.Providers["gamma"], &gamma); err != nil {
+		t.Fatalf("decode gamma: %v", err)
+	}
+	if _, present := gamma.Config["apiKey"]; present {
+		t.Fatalf("absent gamma config.apiKey was added: %s", view.Providers["gamma"])
+	}
+	// 脱敏只发生在响应副本上，真实存储不改。
+	raw := string(env.cfg.Get().Providers["alpha"])
+	for _, secret := range []string{"alpha-gateway-secret", "alpha-upstream-secret", "alpha-extra-secret", "alpha-list-secret"} {
+		if !strings.Contains(raw, secret) {
+			t.Fatalf("stored alpha provider lost %q: %s", secret, raw)
+		}
+	}
+}
+
 func TestConfigGetWithoutKeys(t *testing.T) {
 	env := newTestEnv(t)
 	w := serve(env.router, http.MethodGet, "/api/config", "", "", nil)

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -149,5 +151,159 @@ func TestSetupRuntimeLocalAgentsMissingConfig(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
+	}
+}
+
+func TestSetupRuntimeExposesConfigDeclaredProviders(t *testing.T) {
+	t.Setenv("WORKBUDDY_AUTH_FILE", filepath.Join(t.TempDir(), "missing-workbuddy.json"))
+	t.Setenv("WORKBUDDY_ELECTRON_BIN", "")
+	t.Setenv("DSH_HOME", filepath.Join(t.TempDir(), "missing-dsh"))
+	t.Setenv("DSH_PROFILE", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(t.TempDir(), "missing-claude"))
+	t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "missing-codex"))
+
+	type upstreamCall struct {
+		path        string
+		auth        string
+		xAPIKey     string
+		model       string
+		contentType string
+	}
+	calls := make(chan upstreamCall, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var sent struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &sent)
+		calls <- upstreamCall{
+			path:        r.URL.Path,
+			auth:        r.Header.Get("Authorization"),
+			xAPIKey:     r.Header.Get("x-api-key"),
+			model:       sent.Model,
+			contentType: r.Header.Get("Content-Type"),
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch r.URL.Path {
+		case "/alpha/v1/chat/completions":
+			_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"model\":\"shared-alpha\",\"choices\":[{\"delta\":{\"content\":\"from-alpha\"}}]}\n\n"+
+				"data: {\"id\":\"c1\",\"model\":\"shared-alpha\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"+
+				"data: [DONE]\n\n")
+		case "/beta/v1/messages":
+			_, _ = io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"shared-beta\"}}\n\n"+
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n"+
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"from-beta\"}}\n\n"+
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"+
+				"data: {\"type\":\"message_stop\"}\n\n")
+		default:
+			t.Errorf("unexpected upstream path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	dataDir := t.TempDir()
+	configJSON := `{"providers":{
+		"alpha":{"enabled":true,"type":"openai-completions","config":{"baseURL":"` + upstream.URL + `/alpha/v1","apiKey":"alpha-upstream-key","models":[{"id":"shared-alpha","name":"Alpha Shared"}]}},
+		"beta":{"enabled":true,"type":"anthropic-messages","config":{"baseURL":"` + upstream.URL + `/beta/v1","apiKey":"beta-upstream-key","models":[{"id":"shared-beta","name":"Beta Shared"}]}}
+	}}`
+	writeMainTestFile(t, filepath.Join(dataDir, "config.json"), configJSON)
+
+	portListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := portListener.Addr().(*net.TCPAddr).Port
+	if err := portListener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := setupRuntime(cliOptions{dataDir: dataDir, host: "127.0.0.1", port: port, headless: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		rt.warmCancel()
+		rt.warmWG.Wait()
+		_ = rt.ln.Close()
+		closeProviders(rt.prov)
+	}()
+
+	waitMainTestStatus(t, rt, "alpha", core.StateReady, upstream.URL)
+	waitMainTestStatus(t, rt, "beta", core.StateReady, upstream.URL)
+
+	serve := func(method, path, body string) *httptest.ResponseRecorder {
+		var reader io.Reader
+		if body != "" {
+			reader = bytes.NewBufferString(body)
+		}
+		req := httptest.NewRequest(method, "http://"+rt.addr+path, reader)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		rt.srv.Handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	state := serve(http.MethodGet, "/api/state", "")
+	if state.Code != http.StatusOK || !strings.Contains(state.Body.String(), `"id":"alpha"`) || !strings.Contains(state.Body.String(), `"id":"beta"`) {
+		t.Fatalf("/api/state = %d %s", state.Code, state.Body.String())
+	}
+	if got := serve(http.MethodGet, "/alpha/v1/models", ""); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"id":"shared-alpha"`) || strings.Contains(got.Body.String(), "alpha-shared-alpha") {
+		t.Fatalf("/alpha/v1/models = %d %s", got.Code, got.Body.String())
+	}
+	if got := serve(http.MethodGet, "/beta/v1/models", ""); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"id":"shared-beta"`) {
+		t.Fatalf("/beta/v1/models = %d %s", got.Code, got.Body.String())
+	}
+	if got := serve(http.MethodGet, "/custom/v1/models", ""); got.Code != http.StatusNotFound {
+		t.Fatalf("there must not be a fixed custom provider route: /custom/v1/models = %d %s", got.Code, got.Body.String())
+	}
+
+	alphaRec := serve(http.MethodPost, "/alpha/v1/chat/completions", `{"model":"shared-alpha","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+	if alphaRec.Code != http.StatusOK || !strings.Contains(alphaRec.Body.String(), "from-alpha") {
+		t.Fatalf("/alpha/v1/chat/completions = %d %s", alphaRec.Code, alphaRec.Body.String())
+	}
+	betaRec := serve(http.MethodPost, "/beta/v1/messages", `{"model":"shared-beta","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`)
+	if betaRec.Code != http.StatusOK || !strings.Contains(betaRec.Body.String(), "from-beta") {
+		t.Fatalf("/beta/v1/messages = %d %s", betaRec.Code, betaRec.Body.String())
+	}
+
+	alphaCall := <-calls
+	if alphaCall.path != "/alpha/v1/chat/completions" || alphaCall.auth != "Bearer alpha-upstream-key" || alphaCall.xAPIKey != "" || alphaCall.model != "shared-alpha" {
+		t.Fatalf("alpha upstream call = %+v", alphaCall)
+	}
+	betaCall := <-calls
+	if betaCall.path != "/beta/v1/messages" || betaCall.auth != "" || betaCall.xAPIKey != "beta-upstream-key" || betaCall.model != "shared-beta" {
+		t.Fatalf("beta upstream call = %+v", betaCall)
+	}
+}
+
+func TestSetupRuntimeRejectsInvalidConfigDeclaredProviders(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"invalid instance id", `{"bad/name":{"enabled":true,"type":"openai-completions","config":{}}}`, "provider id"},
+		{"unknown type", `{"manual":{"enabled":true,"type":"grpc","config":{}}}`, "unknown provider type"},
+		{"non-string type", `{"manual":{"enabled":true,"type":123,"config":{}}}`, "must be a string"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			writeMainTestFile(t, filepath.Join(dataDir, "config.json"), `{"providers":`+tc.raw+`}`)
+			portListener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			port := portListener.Addr().(*net.TCPAddr).Port
+			if err := portListener.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, err = setupRuntime(cliOptions{dataDir: dataDir, host: "127.0.0.1", port: port, headless: true})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("setupRuntime error = %v, want containing %q", err, tc.want)
+			}
+		})
 	}
 }

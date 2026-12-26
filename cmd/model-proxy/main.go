@@ -24,6 +24,7 @@ import (
 	"github.com/lishuangquan/model-proxy/internal/providers"
 	"github.com/lishuangquan/model-proxy/internal/providers/claudecode"
 	"github.com/lishuangquan/model-proxy/internal/providers/codex"
+	"github.com/lishuangquan/model-proxy/internal/providers/compatible"
 	"github.com/lishuangquan/model-proxy/internal/providers/dsh"
 	"github.com/lishuangquan/model-proxy/internal/providers/workbuddy"
 	"github.com/lishuangquan/model-proxy/internal/server"
@@ -265,24 +266,58 @@ func setupRuntime(opts cliOptions) (*appRuntime, error) {
 		{Kind: claudecode.Kind, New: claudecode.New},
 		{Kind: codex.Kind, New: codex.New},
 	}
+	drivers, err := providers.DriverMap(compatible.Drivers()...)
+	if err != nil {
+		return nil, fmt.Errorf("provider drivers: %w", err)
+	}
+	builtinIDs := make(map[string]struct{}, len(plugins))
+	for _, plugin := range plugins {
+		builtinIDs[plugin.Kind.ID] = struct{}{}
+	}
+	instances, err := providers.ResolveDynamic(cfgNow.Providers, builtinIDs, drivers)
+	if err != nil {
+		return nil, fmt.Errorf("resolve config-declared providers: %w", err)
+	}
 	providerIDs := make([]string, 0, len(plugins))
-	prov := make(map[string]core.Provider, len(plugins))
+	prov := make(map[string]core.Provider, len(plugins)+len(instances))
 	for _, plugin := range plugins {
 		id := plugin.Kind.ID
 		providerIDs = append(providerIDs, id)
 		if plugin.New == nil {
 			continue
 		}
-		p, err := plugin.New(providers.Deps{
+		pluginDeps := providers.Deps{
 			Logger:     slog.Default(),
 			HTTPClient: client,
 			DataDir:    filepath.Join(opts.dataDir, "providers", id),
-		}, providerConfigWithoutEnabled(cfgNow.Providers[id]))
+			CurrentConfig: func() json.RawMessage {
+				return providerConfigWithoutEnabled(cfg.Get().Providers[id])
+			},
+		}
+		p, err := plugin.New(pluginDeps, providerConfigWithoutEnabled(cfgNow.Providers[id]))
 		if err != nil {
 			slog.Warn("provider unavailable", "provider", id, "err", err)
 			continue
 		}
 		prov[id] = p
+	}
+	for _, instance := range instances {
+		instance := instance
+		providerIDs = append(providerIDs, instance.ID)
+		instanceDeps := providers.Deps{
+			Logger:     slog.Default(),
+			HTTPClient: client,
+			DataDir:    filepath.Join(opts.dataDir, "providers", instance.ID),
+			CurrentConfig: func() json.RawMessage {
+				return configDeclaredProviderConfig(cfg.Get().Providers[instance.ID])
+			},
+		}
+		p, err := instance.Driver.New(instance.ID, instanceDeps, instance.Config)
+		if err != nil {
+			slog.Warn("provider unavailable", "provider", instance.ID, "err", err)
+			continue
+		}
+		prov[instance.ID] = p
 	}
 
 	svc := gateway.NewService(cfg, store, prov)
@@ -413,6 +448,16 @@ func providerConfigWithoutEnabled(raw json.RawMessage) json.RawMessage {
 		return raw
 	}
 	return out
+}
+
+// configDeclaredProviderConfig 读取最新配置中配置声明型 provider 的 config 块；
+// 配置无效或不再是声明实例时返回空对象，由 provider 自己在状态中呈现错误。
+func configDeclaredProviderConfig(raw json.RawMessage) json.RawMessage {
+	def, ok, err := providers.DecodeDefinition(raw)
+	if err != nil || !ok {
+		return json.RawMessage(`{}`)
+	}
+	return def.Config
 }
 
 func closeProviders(prov map[string]core.Provider) {
