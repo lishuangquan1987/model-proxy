@@ -113,6 +113,12 @@ func newTestEnv(t *testing.T, providerIDs ...string) *testEnv {
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
+	if err := cfg.Update(func(c *gateway.Config) error {
+		c.Server.Host = "127.0.0.1"
+		return nil
+	}); err != nil {
+		t.Fatalf("pin loopback host: %v", err)
+	}
 	store, err := usage.Open(dir, 90)
 	if err != nil {
 		t.Fatalf("open usage store: %v", err)
@@ -874,14 +880,20 @@ func TestConfigPutRejectsNonLoopbackWithoutKey(t *testing.T) {
 
 	t.Run("loopback to non-loopback with empty key is rejected", func(t *testing.T) {
 		env := newTestEnv(t)
+		path := filepath.Join(env.dir, "config.json")
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
 		w := serve(env.router, http.MethodPut, "/api/config", `{"server":{"host":"0.0.0.0"}}`, loopback, nil)
 		assertAPIError(t, w, http.StatusBadRequest, "invalid_request")
 		got := env.cfg.Get()
 		if got.Server.Host != "127.0.0.1" || got.Server.APIKey != "" {
 			t.Fatalf("server = %+v, want unchanged loopback config", got.Server)
 		}
-		if _, err := os.Stat(filepath.Join(env.dir, "config.json")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("rejected PUT must not write config.json: %v", err)
+		after, err := os.ReadFile(path)
+		if err != nil || string(after) != string(before) {
+			t.Fatalf("rejected PUT changed config.json: err=%v", err)
 		}
 	})
 
@@ -1755,6 +1767,11 @@ func TestBodyLimits(t *testing.T) {
 	t.Run("config PUT over 1 MiB returns 413 JSON and keeps config", func(t *testing.T) {
 		env := newTestEnv(t)
 		huge := `{"server":{"host":"` + strings.Repeat("a", int(maxConfigBodyBytes)) + `"}}`
+		path := filepath.Join(env.dir, "config.json")
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
 		w := serve(env.router, http.MethodPut, "/api/config", huge, "", nil)
 		body := assertAPIError(t, w, http.StatusRequestEntityTooLarge, "invalid_request")
 		if !strings.Contains(body.Error.Message, "too large") {
@@ -1763,8 +1780,9 @@ func TestBodyLimits(t *testing.T) {
 		if got := env.cfg.Get().Server.Host; got != "127.0.0.1" {
 			t.Fatalf("host changed by oversized request: %q", got)
 		}
-		if _, err := os.Stat(filepath.Join(env.dir, "config.json")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("oversized PUT must not write config.json: %v", err)
+		after, err := os.ReadFile(path)
+		if err != nil || string(after) != string(before) {
+			t.Fatalf("oversized PUT changed config.json: err=%v", err)
 		}
 	})
 

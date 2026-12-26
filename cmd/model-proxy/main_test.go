@@ -56,18 +56,6 @@ func TestRunRejectsInvalidPortBeforeWritingConfig(t *testing.T) {
 	}
 }
 
-func TestRunRejectsNonLoopbackWithoutKeyBeforeWritingConfig(t *testing.T) {
-	dir := t.TempDir()
-	var stdout, stderr bytes.Buffer
-	err := run([]string{"--data-dir", dir, "--host", "0.0.0.0", "--headless"}, &stdout, &stderr)
-	if err == nil || !strings.Contains(err.Error(), "non-loopback") {
-		t.Fatalf("run(--host 0.0.0.0) error = %v, want non-loopback check", err)
-	}
-	if _, statErr := os.Stat(filepath.Join(dir, "config.json")); !os.IsNotExist(statErr) {
-		t.Fatalf("config.json must not be written on non-loopback validation failure (stat err = %v)", statErr)
-	}
-}
-
 // 监听失败（端口被占用）时不得把 CLI 的 --port 写入 config.json，否则后续无参数启动会继续失败。
 func TestRunListenFailureDoesNotPersistOverride(t *testing.T) {
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
@@ -79,7 +67,7 @@ func TestRunListenFailureDoesNotPersistOverride(t *testing.T) {
 
 	dir := t.TempDir()
 	var stdout, stderr bytes.Buffer
-	err = run([]string{"--data-dir", dir, "--port", strconv.Itoa(port), "--headless"}, &stdout, &stderr)
+	err = run([]string{"--data-dir", dir, "--host", "127.0.0.1", "--port", strconv.Itoa(port), "--headless"}, &stdout, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "listen") {
 		t.Fatalf("run with occupied port error = %v, want listen failure", err)
 	}

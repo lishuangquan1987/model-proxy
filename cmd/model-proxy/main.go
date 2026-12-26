@@ -180,6 +180,11 @@ func setupRuntime(opts cliOptions) (*appRuntime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
+	_, configStatErr := os.Stat(filepath.Join(opts.dataDir, "config.json"))
+	freshConfig := errors.Is(configStatErr, os.ErrNotExist)
+	if configStatErr != nil && !freshConfig {
+		return nil, fmt.Errorf("inspect config: %w", configStatErr)
+	}
 	cfgNow := cfg.Get()
 	overrideHost, overridePort := "", 0
 	if opts.host != "" {
@@ -200,8 +205,9 @@ func setupRuntime(opts cliOptions) (*appRuntime, error) {
 	}
 	// 先按最终值校验并 bind；只有 bind 成功后才把 CLI 覆盖持久化。否则端口被占用等
 	// 启动失败会把 config.json 改成后续启动同样失败的地址。
-	if !server.IsLoopback(listenHost) && cfgNow.Server.APIKey == "" {
-		return nil, errors.New("non-loopback host requires server.apiKey")
+	generatedAccessToken, err := initialAccessToken(freshConfig, listenHost, cfgNow.Server.APIKey)
+	if err != nil {
+		return nil, err
 	}
 	normalizedHost := server.NormalizeHost(listenHost)
 	addr := net.JoinHostPort(normalizedHost, strconv.Itoa(listenPort))
@@ -215,6 +221,16 @@ func setupRuntime(opts cliOptions) (*appRuntime, error) {
 			_ = ln.Close()
 		}
 	}()
+	// 首次生成的令牌在 bind 成功后才落盘：端口占用等启动失败不留下配置改动。
+	if generatedAccessToken != "" {
+		if err := cfg.Update(func(c *gateway.Config) error {
+			c.Server.APIKey = generatedAccessToken
+			return nil
+		}); err != nil {
+			return nil, fmt.Errorf("persist generated access token: %w", err)
+		}
+		cfgNow = cfg.Get()
+	}
 	if overrideHost != "" || overridePort != 0 {
 		// CLI 覆盖走原子写与统一校验；Update 失败时关闭 listener 并保留磁盘旧配置。
 		if err := cfg.Update(func(c *gateway.Config) error {

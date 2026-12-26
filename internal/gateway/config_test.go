@@ -24,7 +24,7 @@ func TestGatewayDefaultConfig(t *testing.T) {
 	if def.SchemaVersion != 1 {
 		t.Fatalf("schemaVersion = %d, want 1", def.SchemaVersion)
 	}
-	if def.Server.Host != "127.0.0.1" || def.Server.Port != 5678 || def.Server.ShutdownGraceMs != 10000 || def.Server.APIKey != "" {
+	if def.Server.Host != "0.0.0.0" || def.Server.Port != 5678 || def.Server.ShutdownGraceMs != 10000 || def.Server.APIKey != "" {
 		t.Fatalf("bad default server: %+v", def.Server)
 	}
 	if !def.Usage.Enabled || def.Usage.RetentionDays != 90 || def.Usage.DebugDetails {
@@ -79,7 +79,7 @@ func TestGatewayDefaultConfig(t *testing.T) {
 	if _, ok := cfg.Providers["ghost"]; ok {
 		t.Fatal("loaded default config has unknown provider ghost")
 	}
-	if cfg.Server.Host != "127.0.0.1" || cfg.Server.Port != 5678 || cfg.Usage.RetentionDays != 90 {
+	if cfg.Server.Host != "0.0.0.0" || cfg.Server.Port != 5678 || cfg.Usage.RetentionDays != 90 {
 		t.Fatalf("bad defaults from LoadConfig: %+v", cfg)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "config.json")); !os.IsNotExist(err) {
@@ -171,7 +171,7 @@ func TestGatewayLoadConfigExplicitOverridesDefaults(t *testing.T) {
 			t.Fatalf("LoadConfig: %v", err)
 		}
 		cfg := store.Get()
-		if cfg.Server.Host != "127.0.0.1" || cfg.Server.Port != 5678 || cfg.Server.ShutdownGraceMs != 10000 {
+		if cfg.Server.Host != "0.0.0.0" || cfg.Server.Port != 5678 || cfg.Server.ShutdownGraceMs != 10000 {
 			t.Fatalf("server defaults not restored: %+v", cfg.Server)
 		}
 		if cfg.Usage.RetentionDays != 90 {

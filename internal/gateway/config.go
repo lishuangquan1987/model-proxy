@@ -64,7 +64,7 @@ const defaultEnabledProviderConfig = `{"enabled":true}`
 func DefaultConfig() Config {
 	return Config{
 		SchemaVersion: 1,
-		Server:        ServerConfig{Host: "127.0.0.1", Port: 5678, ShutdownGraceMs: 10000},
+		Server:        ServerConfig{Host: "0.0.0.0", Port: 5678, ShutdownGraceMs: 10000},
 		Usage:         UsageConfig{Enabled: true, RetentionDays: 90},
 		UI:            UIConfig{Theme: "system", AutoCheckUpdates: true},
 		Providers: map[string]json.RawMessage{
@@ -185,7 +185,7 @@ func warnUnknownMap(prefix string, obj map[string]json.RawMessage, allowed ...st
 
 func normalizeConfig(cfg *Config) {
 	if cfg.Server.Host == "" {
-		cfg.Server.Host = "127.0.0.1"
+		cfg.Server.Host = "0.0.0.0"
 	}
 	if cfg.Server.Port == 0 {
 		cfg.Server.Port = 5678
