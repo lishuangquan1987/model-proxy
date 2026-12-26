@@ -4,6 +4,7 @@ package ui
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	mgo "github.com/egoist/mygo/ui"
@@ -47,6 +48,11 @@ func TestSettingsCopyAccessTokenUsesMemoryCallback(t *testing.T) {
 func TestSettingsHidesCopyAccessTokenWhenUnset(t *testing.T) {
 	stubUpdatesForTest(t)
 	a := newTestUI(t)
+	var called atomic.Bool
+	a.opts.Token = func() string {
+		called.Store(true)
+		return "unexpected-token"
+	}
 	tt := mgo.NewTester(a.View, 1240, 1800)
 	defer tt.Close()
 	tt.Frame()
@@ -56,5 +62,8 @@ func TestSettingsHidesCopyAccessTokenWhenUnset(t *testing.T) {
 	tt.Frame()
 	if joined := strings.Join(tt.Texts(), " | "); strings.Contains(joined, "复制访问令牌") {
 		t.Fatalf("copy access token visible without token: %s", joined)
+	}
+	if called.Load() {
+		t.Fatal("token callback was called while no token was set")
 	}
 }
