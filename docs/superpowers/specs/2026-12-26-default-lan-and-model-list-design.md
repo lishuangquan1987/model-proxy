@@ -41,16 +41,18 @@ WorkBuddy 等 provider 的模型列表。当前实现：
 
 ### 首次启动自动生成令牌
 
-`setupRuntime` 在 `gateway.LoadConfig` 后、校验非回环监听并 `net.Listen` 前执行一个
-小 helper（无需新接口）：
+`setupRuntime` 在 `gateway.LoadConfig` 后先记下一次性的 `freshConfig`（启动前
+`config.json` 不存在），并在算出最终监听 host 后调用一个小 helper：
 
 - 只在满足全部条件时生成：**启动前不存在 `config.json`**（全新数据目录）、最终生效的
   监听 host 不是回环、当前 `server.apiKey` 为空。
 - 生成：`crypto/rand` 读 32 字节，`base64.RawURLEncoding` 编码（43 个 URL 安全字符）。
-  使用可注入的 `io.Reader` 以便单测失败路径；生成失败中止启动，不继续绑定。
-- 通过既有 `ConfigStore.Update` 写入 `server.apiKey`（临时文件 + fsync + rename，0600），
-  再重新取配置继续原有的非回环校验。这样首次启动即可正常监听 `0.0.0.0`，后续每次启动
-  读到同一令牌。
+  使用可注入的 `io.Reader` 以便单测失败路径；生成失败中止启动，不继续绑定。令牌先只放在
+  局部变量，尚未进入 `ConfigStore`，也没有监听或对外服务。
+- `net.Listen` 成功后才通过既有 `ConfigStore.Update` 写入 `server.apiKey`
+  （临时文件 + fsync + rename，0600），再继续 CLI override 的保存与后续启动步骤。这样首次
+  启动即可正常监听 `0.0.0.0`，后续每次启动读到同一令牌；端口占用等 bind 失败不会留下配置。
+  若 `ConfigStore.Update` 失败，共用 defer 关闭 listener 并返回错误。
 - 若 `config.json` 已存在而 host 非回环、令牌为空（例如用户手工删了令牌/旧错误配置），
   仍按原逻辑报 `non-loopback host requires server.apiKey`，不偷偷生成或绕过校验。
 - 若全新数据目录用 `--host 127.0.0.1` 启动，最终生效 host 是回环，不生成令牌；之后的

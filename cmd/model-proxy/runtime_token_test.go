@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -70,11 +71,17 @@ func TestSetupRuntimeDefaultLANGeneratesAndPersistsToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("setupRuntime default LAN: %v", err)
 	}
-	t.Cleanup(func() {
+	stop := func(rt *appRuntime) {
 		rt.warmCancel()
 		rt.warmWG.Wait()
 		_ = rt.ln.Close()
 		closeProviders(rt.prov)
+	}
+	stopped := false
+	t.Cleanup(func() {
+		if !stopped {
+			stop(rt)
+		}
 	})
 
 	cfg := rt.cfg.Get()
@@ -94,22 +101,6 @@ func TestSetupRuntimeDefaultLANGeneratesAndPersistsToken(t *testing.T) {
 	if persisted.Get().Server.APIKey == "" {
 		t.Fatal("persisted access token is empty")
 	}
-	again, err := setupRuntime(cliOptions{dataDir: dataDir, port: port, headless: true})
-	if err == nil {
-		again.warmCancel()
-		again.warmWG.Wait()
-		_ = again.ln.Close()
-		closeProviders(again.prov)
-	}
-	// The first runtime still owns this port; the key must not have been rotated before bind.
-	if err == nil || strings.Contains(err.Error(), "access token") {
-		t.Fatalf("second bind error = %v", err)
-	}
-	reloaded, err := gateway.LoadConfig(dataDir)
-	if err != nil || reloaded.Get().Server.APIKey != cfg.Server.APIKey {
-		t.Fatalf("token changed after restart: %v", err)
-	}
-
 	handler := rt.srv.Handler
 	unauthorized := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
@@ -138,6 +129,18 @@ func TestSetupRuntimeDefaultLANGeneratesAndPersistsToken(t *testing.T) {
 		view.Server.APIKey != "****" {
 		t.Fatalf("masked config status=%d body=%s", configRecord.Code, configRecord.Body.String())
 	}
+
+	stop(rt)
+	stopped = true
+	again, err := setupRuntime(cliOptions{dataDir: dataDir, headless: true})
+	if err != nil {
+		t.Fatalf("restart same data dir: %v", err)
+	}
+	t.Cleanup(func() { stop(again) })
+	if again.cfg.Get().Server.APIKey != cfg.Server.APIKey || again.addr != rt.addr {
+		t.Fatalf("restart changed token or persisted address: addr=%q token length=%d",
+			again.addr, len(again.cfg.Get().Server.APIKey))
+	}
 }
 
 func TestSetupRuntimeExistingNonLoopbackWithoutKeyStillFails(t *testing.T) {
@@ -164,5 +167,59 @@ func TestSetupRuntimeExistingNonLoopbackWithoutKeyStillFails(t *testing.T) {
 	rt, err := setupRuntime(cliOptions{dataDir: dir, port: port, headless: true})
 	if err == nil || !strings.Contains(err.Error(), "non-loopback") {
 		t.Fatalf("existing exposed config without key: rt=%v err=%v", rt, err)
+	}
+}
+
+func TestSetupRuntimeFreshLoopbackOverrideKeepsNoToken(t *testing.T) {
+	isolateLocalAgentConfig(t)
+	t.Setenv("WORKBUDDY_AUTH_FILE", filepath.Join(t.TempDir(), "missing-workbuddy.info"))
+	t.Setenv("WORKBUDDY_ELECTRON_BIN", "")
+	portListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := portListener.Addr().(*net.TCPAddr).Port
+	if err := portListener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	rt, err := setupRuntime(cliOptions{dataDir: dataDir, host: "127.0.0.1", port: port, headless: true})
+	if err != nil {
+		t.Fatalf("setupRuntime fresh loopback: %v", err)
+	}
+	rt.warmCancel()
+	rt.warmWG.Wait()
+	_ = rt.ln.Close()
+	closeProviders(rt.prov)
+	if got := rt.cfg.Get().Server; got.Host != "127.0.0.1" || got.APIKey != "" {
+		t.Fatalf("fresh loopback override server host=%q token length=%d", got.Host, len(got.APIKey))
+	}
+	persisted, err := gateway.LoadConfig(dataDir)
+	if err != nil || persisted.Get().Server.APIKey != "" {
+		t.Fatalf("fresh loopback override wrote a token: %v", err)
+	}
+}
+
+func TestSetupRuntimeFreshNonLoopbackBindFailureWritesNoConfig(t *testing.T) {
+	isolateLocalAgentConfig(t)
+	t.Setenv("WORKBUDDY_AUTH_FILE", filepath.Join(t.TempDir(), "missing-workbuddy.info"))
+	occupied, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	port := occupied.Addr().(*net.TCPAddr).Port
+	dataDir := t.TempDir()
+	rt, err := setupRuntime(cliOptions{dataDir: dataDir, port: port, headless: true})
+	if err == nil || rt != nil || !strings.Contains(err.Error(), "listen") {
+		t.Fatalf("expected bind failure: rt=%v err=%v", rt, err)
+	}
+	for _, path := range []string{
+		filepath.Join(dataDir, "config.json"),
+		filepath.Join(dataDir, "usage"),
+	} {
+		if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+			t.Fatalf("bind failure created %s: stat err=%v", path, statErr)
+		}
 	}
 }
