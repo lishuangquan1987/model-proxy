@@ -75,11 +75,11 @@ func (a *App) settingsPage(t *mgo.Theme) {
 func (a *App) gatewayCard(t *mgo.Theme) {
 	ant.Card("网关", func() {
 		mgo.Column().Style(style.Width(style.Fill), style.Gap(t.Space(2))).Children(func() {
-			hint("监听地址与端口保存后持久化，但运行中的监听不会重绑，需重启应用生效。")
+			hint("监听地址默认 0.0.0.0（本机所有 IP）；保存后持久化，但运行中的监听不会重绑，需重启应用生效。")
 			mgo.Dynamic(func() {
 				_ = a.configRev.Get()
 				hint("监听地址")
-				ant.TextInput(a.hostEdit, ant.Placeholder("127.0.0.1"), ant.AriaLabel("监听地址"))
+				ant.TextInput(a.hostEdit, ant.Placeholder("0.0.0.0"), ant.AriaLabel("监听地址"))
 				hint("端口")
 				ant.NumberInput(a.portEdit, ant.NumberRange(1, 65535), ant.AriaLabel("端口"))
 				hint(tokenStatus(a.config.Server.APIKey))
@@ -87,10 +87,11 @@ func (a *App) gatewayCard(t *mgo.Theme) {
 				mgo.Row().Style(style.Width(style.Fill), style.Gap(t.Space(2)), style.Wrap(true), style.Align(style.Center)).Children(func() {
 					ant.Button("保存网关设置", ant.Primary(), ant.OnClick(a.saveGateway))
 					if a.config.Server.APIKey != "" {
+						ant.Button("复制访问令牌", ant.ButtonIcon(ant.Copy), ant.ButtonText(), ant.OnClick(func() { a.copyAccessToken() }))
 						ant.Button("清除访问令牌", ant.Danger(), ant.ButtonText(), ant.OnClick(func() { a.clearOpen.Set(true) }))
 					}
 				})
-				hint("访问令牌立即生效；本界面后续请求会自动改用新令牌。非回环监听必须设置访问令牌。")
+				hint("首次启动会自动生成访问令牌；非回环监听必须有访问令牌。输入新值保存会覆盖，留空不修改；访问令牌立即生效，本界面后续请求会自动改用新令牌。")
 			})
 		})
 	})

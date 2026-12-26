@@ -416,17 +416,33 @@ func themeIndex(mode string) int {
 	return 0
 }
 
-func (a *App) copyText(text string) {
-	if text == "" {
-		return
-	}
+// clipboardWrite 可在测试中替换；实际桌面实现仍走 MyGo 剪贴板并在无窗口上下文时兜底失败。
+var clipboardWrite = func(text string) bool {
 	copied := false
 	func() {
 		defer func() { _ = recover() }()
 		mygo.Clipboard.WriteText(text)
 		copied = true
 	}()
-	if copied {
-		ant.Message("已复制", ant.MessageType(ant.StatusSuccess), ant.MessageDuration(1500*time.Millisecond))
+	return copied
+}
+
+func (a *App) copyTextWithNotice(text, notice string) {
+	if text == "" {
+		return
 	}
+	if clipboardWrite(text) {
+		ant.Message(notice, ant.MessageType(ant.StatusSuccess), ant.MessageDuration(1500*time.Millisecond))
+	}
+}
+
+func (a *App) copyText(text string) {
+	a.copyTextWithNotice(text, "已复制")
+}
+
+func (a *App) copyAccessToken() {
+	if a.opts.Token == nil {
+		return
+	}
+	a.copyTextWithNotice(a.opts.Token(), "已复制访问令牌")
 }
