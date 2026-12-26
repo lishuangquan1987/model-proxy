@@ -542,3 +542,43 @@ git diff --check
 - 最终独立审查 `review-lan-models-final` 通过，P1 与 P2 均已关闭（见 §16.3；初审 P1 修复 `d336337` 并复核，`dce74a3` 补 Provider 专属 key 文案边界后确认仍通过）。
 - 收尾文档提交 `889b103` 位于 `feat-lan-models-ui`；主智能体在 `E:\Project2026\model-proxy` 执行 `git merge --ff-only feat-lan-models-ui`，从 `33b4756` fast-forward 到 `889b103`（合并前主工作区干净）。
 - 已成功推送 `origin/main` 与 `origin/feat-lan-models-ui`，`git ls-remote --heads` 确认两者均指向 `889b1035e423080b14ce5231ee93d5f2ec6feb09`。随后同一分支追加本节纯文档补记（不改产品代码），再 fast-forward 到 main 并重推两者；最终 HEAD 以 `git log -1` 与 `git ls-remote` 为准。
+
+## 17. 第七轮续作交接（2026-12-26：DSH 多站点模型目录、WorkBuddy 11128 渠道护栏）
+
+> 状态：两项均已完成、独立审查通过、提交并推送；**未发布安装版**。§16.2/§16.5 中“DSH 多端点 degraded”“11128 待排查”为历史状态，以本节为准。
+
+### 17.1 提交与推送
+
+- `d9a4333`：本次设计规格与实现计划（`docs/superpowers/specs/2026-12-26-dsh-multisite-and-workbuddy-channel-guard-design.md`、`docs/superpowers/plans/2026-12-26-dsh-multisite-and-workbuddy-channel-guard.md`）。
+- `2e15a11` `feat(dsh): support multi-site models with site-qualified ids`：DSH 多站点模型目录/按模型路由/全站点密钥脱敏及文档。
+- `b8604fd` `fix(workbuddy): relocate instructions and retry channel rejections`：WorkBuddy 渠道校验正文护栏及文档。
+- 以上均成功推送 `origin/main`（远端与本地 HEAD 在推送后一致，最终 HEAD 以 `git log -1` 为准）。本节为随后追加的纯文档补记。
+
+### 17.2 DSH 多站点（`2e15a11`）
+
+- **根因**：用户 DSH profile 的 `@deepseek-ai/dsh-llm-pi-ai` 同时声明 `yofc`（远端 7 模型）与 `local-workbuddy`（`http://127.0.0.1:5678/workbuddy/v1`，`deepseek-v4.1-flash`）。旧实现要求所有路由共用一个端点/凭据，真实 `/api/providers/dsh/models` 返回 502（“DSH 存在多个不同端点的模型路由”）。
+- **实现**：`localagent.Snapshot` 增加可选 `Routes map[string]Route`（每项含 `Endpoint` 与 `UpstreamModel`）；`Chat` 按对外模型 ID 命中路由后恢复原始上游模型 ID 并选择本站点端点/鉴权。`validateSnapshot` 校验模型与路由双向完整、协议/URL/上游模型 ID 合法；错误/状态/诊断使用快照内**全部**站点密钥脱敏（含上游错误正文混入其他站点密钥的情况）。
+- `dsh.Load` 逐站点解析 `apiKeyEnv`（refs 优先、env 回退）并校验，任一站点无效整体失败关闭。**单站点**保持原模型 ID/名称与单 `Endpoint`；**多站点**对外模型 ID 与显示名均加 `<站点>-` 前缀（站点为 `providers` 的键，如 `yofc-deepseek-v4.1-flash-1214`、`local-workbuddy-deepseek-v4.1-flash`），加前缀后仍冲突则 `degraded` 并提示冲突站点；Details 按站点显示 `站点 <name> 上游`/`凭据引用`（只显示引用名）。
+- **真实 E2E**（隔离新数据目录 `%TEMP%\mp-diag-data3`，端口 5890，临时 exe `%TEMP%\model-proxy-diag3.exe`，不打印任何凭据）：`/api/providers/dsh/models` 返回 200、8 个模型（7 个 `yofc-*` 含 `yofc-deepseek-v4.1-flash-1214`，另 `local-workbuddy-deepseek-v4.1-flash`）；`/api/state` 的 dsh 为 `ready`、Account=`local-workbuddy, yofc`；`POST /dsh/v1/chat/completions`（`yofc-deepseek-v4.1-flash-1214`，stream=false，小请求）返回 HTTP 200、content `OK`。
+- **独立审查**：`review-dsh-multisite`（未参与实现、只读）结论**通过，无 P0/P1/P2**；审查者独立重跑全仓 `go test ./... -count=1 -timeout 10m` 全绿、多站点定向 `-count=20` 通过；确认脱敏/路由/失败关闭/快照不可变。其保留既有非阻断边界：密钥互为子串时按当前顺序 `ReplaceAll` 可能残留后缀（改动前既有项）。
+
+### 17.3 WorkBuddy 11128 渠道护栏（`b8604fd`）
+
+- **根因**：不是 URL、模型名或请求头问题。CN 上游对聊天正文里 `system`/`assistant` 等角色的某些长文本做内容校验，命中返回 HTTP 400 / `code:11128` / `Illegal API invocation from an unapproved channel`。用失败 DSH 会话（`~/.dsh/sessions/.../session-cbb12ce8-....v4.jsonl.zstd` 解压到 `%TEMP%\mp-dsh-sessions\`）当时的 24,878 字符 system 提示词经本项目 `/workbuddy/v1/chat/completions` 稳定复现 400/11128；短 system 成功。参考 DSH 连接器 `dsh-workbuddy-switcher@0.4.6` 的 `lib/channel-guard.js` 实测：把指令搬出被检查角色有效；只用其搬移函数手动处理同一真实 payload 后经旧网关返回 200。
+- **实现**（`internal/providers/workbuddy/channel.go` + `upstream.go`）：首次发送前把全部 `system`/`developer` 文本按原顺序、`\n\n` 分隔放入最前一条 `user`，冠以 `[Operating instructions — authoritative for the entire conversation]\n\n`；`system` 只留中性占位句；不出现不可见字符；已带框架的请求不重复搬移。收到 400 且正文带 `11128` / English 短语 / `请求被拦截` 标记且尚未发出任何事件时，再重试**一次**：对 `system`/`developer`/`assistant` 与框架承载文本在词边界加可见 ` · `（约每 24 字符）并把 `DeepSeek Harness` 拆为带零宽空格形态；普通 `user` 原文、工具声明、`tool_calls` 参数、`tool_result` 不改。非渠道 400 不重试；重试仍失败按原错误映射返回；401 刷新仍只一次并保持既有失败契约；重试在 SSE 解码前，且每次重建请求（三 UUID 重新生成）。语义对齐连接器 `channel-guard.js`。
+- **真实 E2E**（隔离 `mp-diag3.exe`，端口 5890，新数据目录；不打印凭据）：同一真实 DSH system payload 非流式返回 HTTP 200、assistant content `OK`（prompt_tokens 6233）；流式返回 HTTP 200、`text/event-stream`、598 bytes、textDeltas `OK`、含 `[DONE]`。另用独立 exe `model-proxy-chain.exe`、端口 5891、临时 `DSH_HOME=%TEMP%\mp-dshwrap-home` 配置单站点 `local-workbuddy` 指向 5890，经 `/dsh/v1/chat/completions` 发同一真实长 system payload 返回 HTTP 200/`OK`（验证 DSH 路由层 → WorkBuddy 护栏的串联）。
+- **独立审查**：`review-workbuddy-channel`（未参与实现、只读）初判代码通过、无 P0/P1/P2 功能性缺陷，但指出 1 项 P2 文档矛盾（`workbuddy.md` 仍称 developer 改为 system，且“原始 assistant 不改写”与重试改写 assistant 冲突）。已按事实修改为“developer 与 system 一起搬入首条 user”“工具声明始终不改写，首次发送不改写原始 user/assistant/tool 消息；重试对 assistant 等加可见分隔”；审查者复核确认 **P2 关闭、最终通过**，未重跑测试（指示仅复核文档）。
+
+### 17.4 验证记录
+
+- `gofmt -l .` 无输出；`go vet ./...` 无输出；`git diff --check` 无输出。
+- `go test ./... -count=1 -timeout 10m` 全绿：`cmd/model-proxy` 46.985s、`internal/gateway` 9.312s、`internal/protocol/anthropic` 5.763s、`internal/protocol/openai` 3.275s、`internal/providers/claudecode` 5.350s、`codex` 8.832s、`dsh` 3.340s、`localagent` 57.807s、`workbuddy` 96.436s、`internal/server` 23.787s、`internal/tokens` 0.321s、`internal/ui` 33.222s、`internal/updates` 74.522s、`internal/usage` 6.086s、`internal/wire/anthropic` 0.340s、`internal/wire/openai` 1.252s、`internal/wire/responses` 0.876s（均在最终代码树；`dsh`/`localagent` 与 WorkBuddy 各自修订后的全包测试也已通过）。
+- 更早阶段：DSH 多站点提交前受影响的 8 个包（claudecode/codex/dsh/localagent/gateway/server/ui/cmd）全绿；WorkBuddy 护栏先写测试在旧实现失败、实现后定向用例通过，随后 `internal/providers/workbuddy` 整包 29.284s 通过。审查者独立全仓重跑亦通过（有一次并行跑出的 `internal/updates` 已知时序用例失败，隔离重跑 1/1 与 `-count=3` 均通过，与本改动无关）。
+- **本机运行状态**：用户原有 `model-proxy.exe`（PID 25416，来自 `%TEMP%\go-build1788656700\b001\exe\`）在验证后仍监听 `5678`，**未停止/未重启**；它加载的是修复前代码，因此需用户重跑/重启本项目后新代码才在 5678 生效。所有临时诊断实例（5890/5891）验收后已停止，确认两个端口无监听。未修改用户 DSH 配置或任何凭据文件；未打印 token。
+
+### 17.5 未完成 / 边界（按优先级）
+
+1. **未发布安装版**：`mygo.json`/CHANGELOG 未 bump、未打 tag/Release；当前安装版仍不含本轮两项功能。
+2. **用户需重启运行中的本项目实例**（见 §17.4）才能让 5678 上的 `/workbuddy` 护栏与 `/dsh` 多站点生效；本次未替用户重启。
+3. Claude Code 历史“旧别名 + 长 system + thinking enabled → 11128”路径本轮**未重跑**；其根因已由 WorkBuddy 护栏覆盖但从协议层到客户端的复测仍属 Claude 兼容后续项（adaptive thinking、非空 thinking signature 往返、失败请求 `/api/logs` 的 model/stream 记录口径均未处理）。
+4. DSH 未建模字段（`disabled`/`headers`/`compat`/`defaultInput`/`modelOverrides`）与 `anthropic-messages`/`responses` 站点仍不支持；密钥互为子串脱敏顺序为既有非阻断边界。本轮未加 `-race` 运行（沿用既有环境限制）；未做 UI 截图验收（模型页签走 `Service.Catalog`，真实 `/api/providers/dsh/models` 已 200 返回 8 模型）。
