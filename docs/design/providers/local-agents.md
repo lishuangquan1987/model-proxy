@@ -16,7 +16,7 @@
 
 每个前缀下还有 `GET /{provider}/v1/models`，与原有协议一样支持 OpenAI 和 Anthropic 两种列表形状。三个 provider 都由 `cmd/model-proxy/main.go` 的插件表注册，并加入 `gateway.DefaultConfig()`；已有配置缺少这三个键时会在加载时补回默认启用项，不会覆盖已有的显式配置。
 
-OpenAI SDK 的 `base_url` 填到 `/v1`，例如 `http://127.0.0.1:5678/dsh/v1`。Anthropic SDK / Claude Code 的 `ANTHROPIC_BASE_URL` 填到 provider 这一层，例如 `http://127.0.0.1:5678/claude-code`。客户端 API key 仍可填任意非空占位符；若启用了 `server.apiKey`，则填实际网关令牌。
+OpenAI SDK 的 `base_url` 填到 `/v1`，例如 `http://127.0.0.1:5678/dsh/v1`。Anthropic SDK / Claude Code 的 `ANTHROPIC_BASE_URL` 填到 provider 这一层，例如 `http://127.0.0.1:5678/claude-code`。仅显式回环且 `server.apiKey` 为空时，客户端 API key 可填任意非空占位符；已自动生成或手动设置 `server.apiKey` 时必须填实际网关访问令牌。若为该 provider 单独配置了 `apiKey`，则使用该 provider 的专属 key（覆盖网关令牌）。
 
 三个 provider 共用统一的流式/非流式、工具调用、别名/白名单、模型能力校验、鉴权、日志与本地用量统计。它们只做模型调用，不借用 Claude Code / Codex / DSH 的本地执行能力。
 

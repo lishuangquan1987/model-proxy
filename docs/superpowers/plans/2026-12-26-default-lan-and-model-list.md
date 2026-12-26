@@ -40,24 +40,19 @@ func TestGenerateAccessTokenUsesRandomBytes(t *testing.T) {
 	}
 }
 
-func TestFirstRunNonLoopbackGetsPersistedToken(t *testing.T) {
-	dir := t.TempDir()
-	cfg, err := gateway.LoadConfig(dir)
-	if err != nil { t.Fatal(err) }
+func TestInitialAccessTokenRules(t *testing.T) {
 	oldRead := randomAccessTokenReader
 	randomAccessTokenReader = bytes.NewReader(bytes.Repeat([]byte{7}, 32))
 	t.Cleanup(func() { randomAccessTokenReader = oldRead })
-	if err := ensureInitialAccessToken(cfg, true, "0.0.0.0"); err != nil { t.Fatal(err) }
-	got := cfg.Get().Server.APIKey
-	if len(got) != 43 { t.Fatalf("generated token length = %d", len(got)) }
-	reloaded, _ := gateway.LoadConfig(dir)
-	if reloaded.Get().Server.APIKey != got { t.Fatal("token was not persisted") }
-	if err := ensureInitialAccessToken(cfg, false, "0.0.0.0"); err != nil { t.Fatal(err) }
-	if cfg.Get().Server.APIKey != got { t.Fatal("existing token regenerated") }
+	tok, err := initialAccessToken(true, "0.0.0.0", "")
+	if err != nil || len(tok) != 43 { t.Fatalf("generated token length = %d err=%v", len(tok), err) }
+	if _, err := initialAccessToken(false, "0.0.0.0", ""); err == nil { t.Fatal("existing config without key accepted") }
+	if tok, err := initialAccessToken(true, "127.0.0.1", ""); err != nil || tok != "" { t.Fatal("loopback generated token") }
 }
 ```
 
-另测：`fresh=false` 且非回环无令牌返回错误、`listenHost=127.0.0.1` 不生成令牌。
+另用 `setupRuntime`（全新临时目录）验证生成的 43 字符令牌已持久化、重启复用、无令牌 401/带令牌 200；
+`fresh=false` 且非回环无令牌返回错误、`listenHost=127.0.0.1` 不生成令牌、已有 token 不重生成。
 
 - [x] **步骤 2：运行失败测试。** `go test ./internal/gateway ./cmd/model-proxy -count=1`；预期旧的 host 断言失败、新符号未定义。
 
@@ -87,21 +82,21 @@ func generateAccessToken(random io.Reader) (string, error) {
 }
 ```
 
-让生成 helper 接收 `cfg *gateway.ConfigStore, fresh bool, listenHost string`：仅当
-`fresh && !server.IsLoopback(listenHost) && cfg.Get().Server.APIKey == ""` 时调用
-`generateAccessToken(randomAccessTokenReader)`，再 `cfg.Update` 只写 `Server.APIKey`。
+生成 helper 保持纯函数：`initialAccessToken(fresh bool, listenHost, currentKey string) (string, error)`。
+仅当 `fresh && !server.IsLoopback(listenHost) && currentKey == ""` 时调用
+`generateAccessToken(randomAccessTokenReader)`；已有非回环空 key 返回原错误，loopback 或已有 key 返回空。
 
 `setupRuntime` 在 `LoadConfig` 后先用 `os.Stat(filepath.Join(opts.dataDir,"config.json"))`
 （`errors.Is(err, os.ErrNotExist)` → `fresh=true`），算出最终 `listenHost` 后调用
-`ensureInitialAccessToken`；此时不要提前落盘。保留原 non-loopback 校验。为了不把首次令牌
+`initialAccessToken`；此时不要提前落盘。保留原 non-loopback 校验。为了不把首次令牌
 写进一个随后 bind 失败的配置，把生成后的持久化放在 `net.Listen` 成功之后、CLI override
 持久化之前；在没有 `--host/--port` 时再次 `cfg.Update` 写令牌后 `cfgNow = cfg.Get()`。
 closing listener defer 已保证后续失败会释放端口。生成失败直接返回，不得 bind 或继续。
 
 更新 `cmd/model-proxy/main_test.go`：
 - `TestRunRejectsNonLoopbackWithoutKeyBeforeWritingConfig` 改名/改成“fresh `--host 0.0.0.0`
-  自动生成令牌并能够启动/健康检查”；可通过 `--version`? 更直接调用 `ensureInitialAccessToken`
-  和 `setupRuntime` 后的 `cfg.Get().Server.APIKey`、`/healthz` 断言。
+  自动生成令牌并能够启动/健康检查”；更直接调用 `initialAccessToken` 和 `setupRuntime` 后的
+  `cfg.Get().Server.APIKey`、`/healthz` 断言。
 - 保留 `TestRunListenFailureDoesNotPersistOverride` 的“无 config 写盘”断言，验证持久化放到 bind 后；
   再加一个已存在无令牌配置（先 `cfg.Update` 写 host `0.0.0.0` 但无 key 或直接写 config JSON）必须拒绝启动。
 - 把原“no config on non-loopback validation failure”的旧期望删除（现在全新配置合法）。
@@ -175,8 +170,10 @@ handler 调 `svc.Catalog(c.Request.Context(), id)`；出错时 `writeAPIError(c,
 - [x] **步骤 1：写失败 UI 测试。**
 
 在 `internal/ui` 用 `httptest` 提供 `/api/providers/workbuddy/models`，让
-`a.client = newAPIClient(server.URL, func() string { return "" })`、`a.postUIHook = func(fn func()) { fn() }`、
-`a.ctx = context.Background()`；用 `mgo.NewTester(a.View, 1240, 1400)` 点击“查看详情”再点“模型”；
+`a.client = newAPIClient(server.URL, func() string { return "" })`、`a.ctx = context.Background()`；
+新增 `newModelsTester` 用 channel 排队 `postUIHook` 回调，再由 Tester 主线程的 `mgo.Shortcut(Cmd, F12)`
+事件消费（不能直接用 `postUIHook = func(fn){ fn() }`，否则测试夹具自己制造跨 goroutine 写竞争）。
+用 `mgo.NewTester(a.View, 1240, 1400)` 点击“查看详情”再点“模型”；
 `waitFor(t, ..., func() bool { return a.modelsLoaded })` 后 `tt.Frame()` 断言文本包含
 “模型列表（1）”、“hy3”、“HY3”、“131,072”、“工具 / 推理 / 档位：low, high”。
 断言请求次数为 1；再 `tt.Frame()` 不会重复请求；点击“刷新模型”才再次请求。
@@ -214,7 +211,8 @@ goroutine 用 `context.WithTimeout(a.ctx, 8*time.Second)` GET `/api/providers/{i
 - [x] **步骤 4：实现页签。**
 
 `pages.go` 的 `providerPage`：Tabs 改为 `ant.Tab("概览"), ant.Tab("模型"), ant.Tab("接入")`，加
-`ant.TabsOnChange(func(tab int) { if tab == 1 { a.loadProviderModels(p.ID) } })`。`DynamicOn(providerTab.Get)`：
+`ant.TabsOnChange(func(tab int) { if tab == 1 { a.loadProviderModels(a.providerID.Peek()) } })`。
+`providerPage` 的 Dynamic 同时订阅 `providerID.Get()` 以在切换后立即重建；`DynamicOn(providerTab.Get)`：
 `tab == 1` 走 `a.providerModelsTab(p,t)`，`tab == 2` 走原 `providerAccess(p)`，0 保持概览。
 
 `providerModelsTab` 用 `mgo.Dynamic(func(){ _ = a.modelsRev.Get(); ... })`：
@@ -242,16 +240,16 @@ Provider 配置管理尚未接入本桌面版本。”
 - 修改：`internal/ui/view_test.go` / `flow_test.go`
 
 - [x] **步骤 1：写失败测试。**
-`view_test.go` 的 settings 用例给 `Options.Token` 返回合成 `"ui-secret-token"` 并
+`settings_token_test.go` 的 settings 用例给合成 token 并
 设置 `cfg.Server.APIKey = "****"`，点击设置后断言出现“复制访问令牌”；空 token 时无按钮。
-在 flow 测试中把 clipboard writer 替换为捕获函数，调用 `a.copyAccessToken()` 断言捕获到
-`ui-secret-token`、最后一次成功提示为“已复制访问令牌”；仅在当前 `server.apiKey` 非空时显示按钮。
+在 `settings_token_test.go` 中把 `clipboardWrite` 替换为捕获函数，点击“复制访问令牌”断言捕获到
+`Options.Token` 的返回值、成功提示为“已复制访问令牌”、仍停留设置页；仅在当前 `server.apiKey` 非空时显示按钮。
 不要打印真实令牌（测试使用明文合成的 `ui-secret-token`）。
 
 - [x] **步骤 2：运行失败测试。**
 - [x] **步骤 3：实现。**
 `app.go` 把现有 `copyText` 的 `mygo.Clipboard.WriteText` 调用抽成测试可替换的
-`writeClipboard func(string) bool`（保留 recover 兜底和“已复制”提示）；新增
+`clipboardWrite func(string) bool`（保留 recover 兜底和“已复制”提示）；新增
 `copyAccessToken()`：若 `a.opts.Token == nil` 或返回空则 return，成功写剪贴板后
 `ant.Message("已复制访问令牌", ant.MessageType(ant.StatusSuccess), ant.MessageDuration(1500*time.Millisecond))`。
 `settings.go` gatewayCard 在 `a.config.Server.APIKey != ""` 时加按钮“复制访问令牌”

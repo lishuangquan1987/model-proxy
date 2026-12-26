@@ -97,7 +97,7 @@ func TestViewOverviewAndProviderPages(t *testing.T) {
 	containsAll(t, tt.Texts(),
 		"返回概览", "WorkBuddy", "接入地址", "状态", "已启用",
 		"http://127.0.0.1:5678/workbuddy/v1", "http://127.0.0.1:5678/workbuddy",
-		"凭据来源", "本机缓存",
+		"凭据来源", "本机缓存", "仅本机回环监听且未设置访问令牌时免鉴权",
 	)
 	if err := tt.Click("接入"); err != nil {
 		t.Fatalf("click access tab: %v", err)
@@ -107,6 +107,46 @@ func TestViewOverviewAndProviderPages(t *testing.T) {
 		"接入片段", "ANTHROPIC_BASE_URL=http://127.0.0.1:5678/workbuddy",
 		"ANTHROPIC_AUTH_TOKEN=sk-local",
 	)
+}
+
+func TestProviderAccessUsesGatewayTokenWhenConfigured(t *testing.T) {
+	a := newTestUI(t)
+	a.config.Server.Host = "0.0.0.0"
+	a.config.Server.APIKey = "****"
+	a.opts.Token = func() string { return "super-secret-token-value" }
+	a.state.Gateway.Host = "0.0.0.0"
+	a.stateRev.Set(a.stateRev.Peek() + 1)
+
+	tt := mgo.NewTester(a.View, 1240, 1400)
+	defer tt.Close()
+	tt.Frame()
+	containsAll(t, tt.Texts(), "网关运行中 · 0.0.0.0:5678")
+	if err := tt.Click("查看详情"); err != nil {
+		t.Fatalf("click provider detail: %v", err)
+	}
+	tt.Frame()
+	texts := strings.Join(tt.Texts(), " | ")
+	containsAll(t, tt.Texts(), "仅本机回环监听且未设置访问令牌时免鉴权", "新配置默认监听 0.0.0.0 并生成访问令牌")
+	if strings.Contains(texts, "回环环境下默认免鉴权") {
+		t.Fatalf("overview still claims loopback is unauthenticated by default: %s", texts)
+	}
+	if err := tt.Click("接入"); err != nil {
+		t.Fatalf("click access tab: %v", err)
+	}
+	tt.Frame()
+	texts = strings.Join(tt.Texts(), " | ")
+	containsAll(t, tt.Texts(),
+		"ANTHROPIC_AUTH_TOKEN=<网关访问令牌>",
+		"在“设置 → 网关”点击“复制访问令牌”",
+		"不能用 sk-local 等任意占位符",
+		"OpenAI SDK 的 api_key",
+	)
+	if strings.Contains(texts, "ANTHROPIC_AUTH_TOKEN=sk-local") || strings.Contains(texts, "填任意非空占位符") {
+		t.Fatalf("access tab still recommends a placeholder despite configured token: %s", texts)
+	}
+	if strings.Contains(texts, "super-secret-token-value") {
+		t.Fatal("access tab rendered the real gateway token")
+	}
 }
 
 func TestViewSettingsAndUpdatesCard(t *testing.T) {

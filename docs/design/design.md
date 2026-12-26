@@ -88,7 +88,7 @@ http://127.0.0.1:5678/{provider}/v1/*         标准协议入口
 
 - OpenAI SDK：`base_url = http://127.0.0.1:5678/{provider}/v1`（例如 `workbuddy`、`dsh`、`codex`）
 - Anthropic SDK / Claude Code：`ANTHROPIC_BASE_URL = http://127.0.0.1:5678/{provider}`（例如 `workbuddy`、`claude-code`）
-- `api_key` / `ANTHROPIC_AUTH_TOKEN` 填任意非空占位符，如 `sk-local`。
+- 客户端凭据：新配置首次启动会生成 `server.apiKey`，`api_key` / `ANTHROPIC_AUTH_TOKEN` 填该网关访问令牌（在设置页“复制访问令牌”）；仅显式回环监听且 `server.apiKey` 为空时才可填任意非空占位符（如 `sk-local`）。若为某 provider 单独配置了 `apiKey`，该 provider 数据面使用其专属 key（覆盖网关令牌）。
 
 v1 暂不支持 OpenAI `/v1/responses` 入站；以后作为新的 protocol 适配器加入，已有 provider 无需改动。注意上游适配是另一层：`codex` 当前使用 Responses 作为**上游**协议，经标准 OpenAI Chat Completions 或 Anthropic Messages 入站调用。
 
@@ -166,7 +166,7 @@ POST /workbuddy/v1/messages
 {
   "schemaVersion": 1,
   "server": {
-    "host": "127.0.0.1",
+    "host": "0.0.0.0",
     "port": 5678,
     "apiKey": "",
     "shutdownGraceMs": 10000
@@ -246,7 +246,7 @@ POST /workbuddy/v1/messages
 - **概览**：运行状态、监听地址/端口、各 provider 状态（就绪 / 未登录 / 降级）、模型数、今日请求与错误、今日 token 消耗、当前生效的模型映射。
 - **模型**：按 provider 分组的模型表（名称、id、上下文、最大输出、图片/工具/推理能力、来源 live/cache/fallback）、启停开关、别名映射、刷新目录、发送测试消息验证连通。
   2026-12-26：Provider 详情页的只读“模型”页签已接入（打开页签或手动刷新才调用 `GET /api/providers/{id}/models`，不参与 2s `/api/state` 轮询）；启停开关、别名映射编辑、发送测试消息仍未实现。
-- **接入**：一键复制 OpenAI/Anthropic base URL、`api_key` 占位符、curl 示例、Claude Code 环境变量、常见 Agent 配置片段；区分“本机回环”与“已开启局域网访问”的提示。
+- **接入**：一键复制 OpenAI/Anthropic base URL、curl 示例、Claude Code 环境变量、常见 Agent 配置片段；已设置 `server.apiKey` 时必须提示填网关访问令牌（不要用 `sk-local`），仅显式回环且无令牌时可填任意非空占位符，并提示其他主机需替换为局域网 IP 且携带令牌。
 - **统计**：时间范围（今日 / 7 天 / 30 天 / 自定义）、按日趋势图（`ant.ChartPlot` 自绘输入/输出堆叠柱状图）、按 provider 与模型的排行表、本地计数口径（`heuristic-v1`）说明、导出 CSV；不计算金额。
 - **日志**：实时请求流水（SSE 推送，时间、provider、协议、请求模型/实际模型、输入输出 token、首字耗时、总耗时、状态、错误摘要）。默认只记录元数据，不记录 prompt 内容；调试明细默认关闭，开启后仅在内存环形缓冲保留最近 100 条脱敏摘要。
 - **设置**：端口、监听地址、访问令牌、数据目录、模型别名与启停、主题、软件更新、开机自启/托盘；`＋` 打开「发现的应用」抽屉/页。
