@@ -110,6 +110,14 @@ type App struct {
 	logsErr     string
 	logsGen     int
 
+	modelsRev     *mgo.Signal[int]
+	modelsFor     string
+	modelsData    providerModelsView
+	modelsLoaded  bool
+	modelsLoading bool
+	modelsErr     string
+	modelsGen     int
+
 	config          gateway.Config
 	configRev       *mgo.Signal[int]
 	configWriteTail chan struct{}
@@ -146,6 +154,7 @@ func NewApp(opts Options) *App {
 		usageRev:      mgo.NewSignal(0),
 		usageRange:    mgo.NewSignal(1),
 		logsRev:       mgo.NewSignal(0),
+		modelsRev:     mgo.NewSignal(0),
 		config:        cfg,
 		configRev:     mgo.NewSignal(0),
 		themeMode:     cfg.UI.Theme,
@@ -264,6 +273,13 @@ func (a *App) navigate(page string) {
 }
 
 func (a *App) openProvider(id string) {
+	a.modelsGen++
+	a.modelsFor = ""
+	a.modelsLoaded = false
+	a.modelsLoading = false
+	a.modelsErr = ""
+	a.modelsData = providerModelsView{}
+	a.modelsRev.Set(a.modelsRev.Peek() + 1)
 	a.providerID.Set(id)
 	a.providerTab.Set(0)
 	a.page.Set(pageProvider)

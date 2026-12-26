@@ -379,9 +379,18 @@ func (a *App) providerPage(t *mgo.Theme) {
 					}
 					providerStatusTag(p)
 				})
-				ant.Tabs(a.providerTab, []ant.TabItem{ant.Tab("概览"), ant.Tab("接入")}, ant.TabsSize(ant.Small))
+				ant.Tabs(a.providerTab, []ant.TabItem{ant.Tab("概览"), ant.Tab("模型"), ant.Tab("接入")},
+					ant.TabsSize(ant.Small), ant.TabsOnChange(func(tab int) {
+						if tab == 1 {
+							a.loadProviderModels(p.ID)
+						}
+					}))
 				mgo.DynamicOn(a.providerTab.Get, func(tab int) {
 					if tab == 1 {
+						a.providerModelsTab(p, t)
+						return
+					}
+					if tab == 2 {
 						a.providerAccess(p)
 						return
 					}
@@ -410,7 +419,7 @@ func (a *App) providerOverview(p providerState, t *mgo.Theme) {
 		a.copyRow("Anthropic base URL", a.anthropicBaseURL(p.ID), t)
 		hint("回环环境下默认免鉴权；若设置了访问令牌，请在数据面请求中携带该令牌。")
 	})
-	ant.Paragraph("模型、启停与 Provider 配置管理尚未接入本桌面版本；当前页面只读展示运行状态与接入信息。", ant.TextSecondary())
+	ant.Paragraph("当前只读展示 Provider 状态与模型目录；启停与 Provider 配置管理尚未接入本桌面版本。", ant.TextSecondary())
 }
 
 func (a *App) providerAccess(p providerState) {
