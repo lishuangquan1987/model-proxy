@@ -496,7 +496,7 @@ git diff --check
 
 ## 16. 第六轮续作交接（2026-12-26：默认 0.0.0.0、首次访问令牌、Provider 模型只读页签）
 
-> 状态：实现、文档与真实桌面验收完成；最终整合独立审查、main 合并/推送结果见 §16.6（以 `git log` 与远端为准）。**尚未发布安装版**，已发布/安装的版本仍为 v0.2.4，不包含本轮增量。
+> 状态：实现、文档、独立审查、真实桌面验收与 main 合并/推送完成；结果见 §16.6（以 `git log` 与远端为准）。**尚未发布安装版**，已发布/安装的版本仍为 v0.2.4，不包含本轮增量。
 
 ### 16.1 关键实现
 
@@ -539,4 +539,6 @@ git diff --check
 
 ### 16.6 最终整合状态
 
-最终独立审查结论见 §16.3（通过）。主智能体将在本节提交后把 `feat-lan-models-ui` fast-forward 合并到 `main` 并推送 `origin/main` 与 `feat-lan-models-ui`；实际合并/推送 hash 由紧随的 main 文档收尾提交补记。
+- 最终独立审查 `review-lan-models-final` 通过，P1 与 P2 均已关闭（见 §16.3；初审 P1 修复 `d336337` 并复核，`dce74a3` 补 Provider 专属 key 文案边界后确认仍通过）。
+- 收尾文档提交 `889b103` 位于 `feat-lan-models-ui`；主智能体在 `E:\Project2026\model-proxy` 执行 `git merge --ff-only feat-lan-models-ui`，从 `33b4756` fast-forward 到 `889b103`（合并前主工作区干净）。
+- 已成功推送 `origin/main` 与 `origin/feat-lan-models-ui`，`git ls-remote --heads` 确认两者均指向 `889b1035e423080b14ce5231ee93d5f2ec6feb09`。随后同一分支追加本节纯文档补记（不改产品代码），再 fast-forward 到 main 并重推两者；最终 HEAD 以 `git log -1` 与 `git ls-remote` 为准。
