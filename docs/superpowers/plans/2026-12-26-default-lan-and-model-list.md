@@ -26,7 +26,7 @@
 - 新建：`cmd/model-proxy/runtime_token_test.go`
 - 修改：`cmd/model-proxy/main_test.go`（把旧的“`0.0.0.0` 无令牌必须失败”改成新语义测试）
 
-- [ ] **步骤 1：写失败的默认值/令牌测试。**
+- [x] **步骤 1：写失败的默认值/令牌测试。**
 
 `internal/gateway/config_test.go` 的 `TestGatewayDefaultConfig` 改为断言 `Host == "0.0.0.0"`；
 host 为空时的归一化测试断言 `0.0.0.0`。在 `runtime_token_test.go` 写：
@@ -59,9 +59,9 @@ func TestFirstRunNonLoopbackGetsPersistedToken(t *testing.T) {
 
 另测：`fresh=false` 且非回环无令牌返回错误、`listenHost=127.0.0.1` 不生成令牌。
 
-- [ ] **步骤 2：运行失败测试。** `go test ./internal/gateway ./cmd/model-proxy -count=1`；预期旧的 host 断言失败、新符号未定义。
+- [x] **步骤 2：运行失败测试。** `go test ./internal/gateway ./cmd/model-proxy -count=1`；预期旧的 host 断言失败、新符号未定义。
 
-- [ ] **步骤 3：实现。**
+- [x] **步骤 3：实现。**
 
 `internal/gateway/config.go`：
 
@@ -106,8 +106,8 @@ closing listener defer 已保证后续失败会释放端口。生成失败直接
   再加一个已存在无令牌配置（先 `cfg.Update` 写 host `0.0.0.0` 但无 key 或直接写 config JSON）必须拒绝启动。
 - 把原“no config on non-loopback validation failure”的旧期望删除（现在全新配置合法）。
 
-- [ ] **步骤 4：运行测试。** `go test ./internal/gateway ./cmd/model-proxy -count=1 -timeout 5m` 通过。
-- [ ] **步骤 5：提交。** `git add internal/gateway/config.go internal/gateway/config_test.go cmd/model-proxy/runtime_token.go cmd/model-proxy/runtime_token_test.go cmd/model-proxy/main.go cmd/model-proxy/main_test.go && git commit -m "feat: default to LAN listen with generated access token"`。
+- [x] **步骤 4：运行测试。** `go test ./internal/gateway ./cmd/model-proxy -count=1 -timeout 5m` 通过。
+- [x] **步骤 5：提交。** `git add internal/gateway/config.go internal/gateway/config_test.go cmd/model-proxy/runtime_token.go cmd/model-proxy/runtime_token_test.go cmd/model-proxy/main.go cmd/model-proxy/main_test.go && git commit -m "feat: default to LAN listen with generated access token"`。
 
 ---
 
@@ -118,7 +118,7 @@ closing listener defer 已保证后续失败会释放端口。生成失败直接
 - 修改：`internal/server/server.go`（在每个 provider 注册循环中挂 GET 管理路由）
 - 新建：`internal/server/provider_models_test.go`
 
-- [ ] **步骤 1：写失败测试。** 用既有 `newTestEnv` 和 `serve`：
+- [x] **步骤 1：写失败测试。** 用既有 `newTestEnv` 和 `serve`：
 
 ```go
 func TestProviderModelsEndpointReturnsCatalog(t *testing.T) {
@@ -146,8 +146,8 @@ func TestProviderModelsEndpointReturnsCatalog(t *testing.T) {
 另写：`catalogErr` 经 `writeAPIError` 变成对应 HTTP 状态；空目录 200 且 `models` 是空数组（非 null）；
 设置 `server.apiKey` 后无令牌 GET 为 401、带令牌 200（使用现有 `updateConfig`/`bearer` helper）。
 
-- [ ] **步骤 2：运行失败测试。** `go test ./internal/server -run TestProviderModels -count=1`。
-- [ ] **步骤 3：实现。**
+- [x] **步骤 2：运行失败测试。** `go test ./internal/server -run TestProviderModels -count=1`。
+- [x] **步骤 3：实现。**
 
 `provider_models.go` 中定义可 `json.Unmarshal` 的视图（UI 用同一 JSON shape）：
 `providerModelsView{Models []providerModelView, Disabled []string, Aliases map[string]string, Source core.Source, FetchedAt time.Time}`，
@@ -159,7 +159,7 @@ handler 调 `svc.Catalog(c.Request.Context(), id)`；出错时 `writeAPIError(c,
 `r.GET("/api/providers/"+id+"/models", providerModelsHandler(cfg, svc, id))`。
 不更改任何标准 `/{provider}/v1/models` 响应。
 
-- [ ] **步骤 4：运行测试并提交。**
+- [x] **步骤 4：运行测试并提交。**
 `go test ./internal/server -count=1 -timeout 5m`；`git add internal/server/provider_models.go internal/server/provider_models_test.go internal/server/server.go && git commit -m "feat(server): expose provider catalog for desktop UI"`。
 
 ---
@@ -172,7 +172,7 @@ handler 调 `svc.Catalog(c.Request.Context(), id)`；出错时 `writeAPIError(c,
 - 修改：`internal/ui/pages.go`（Tabs 加“模型”、接入移动为第 3 项、接入 `TabsOnChange`、删除旧“模型尚未接入”提示）
 - 新建：`internal/ui/models_test.go` / 或写入 `view_test.go`（交互与请求测试）
 
-- [ ] **步骤 1：写失败 UI 测试。**
+- [x] **步骤 1：写失败 UI 测试。**
 
 在 `internal/ui` 用 `httptest` 提供 `/api/providers/workbuddy/models`，让
 `a.client = newAPIClient(server.URL, func() string { return "" })`、`a.postUIHook = func(fn func()) { fn() }`、
@@ -182,8 +182,8 @@ handler 调 `svc.Catalog(c.Request.Context(), id)`；出错时 `writeAPIError(c,
 断言请求次数为 1；再 `tt.Frame()` 不会重复请求；点击“刷新模型”才再次请求。
 另写服务错误显示“错误 + 重试模型”、空模型列表文案、切换 provider 后旧响应被忽略的 flow 测试。
 
-- [ ] **步骤 2：运行失败测试。** `go test ./internal/ui -run 'TestViewProviderModels|TestProviderModels' -count=1`。
-- [ ] **步骤 3：实现 DTO + 状态。**
+- [x] **步骤 2：运行失败测试。** `go test ./internal/ui -run 'TestViewProviderModels|TestProviderModels' -count=1`。
+- [x] **步骤 3：实现 DTO + 状态。**
 
 `app.go` 的 App 增加：
 
@@ -211,7 +211,7 @@ goroutine 用 `context.WithTimeout(a.ctx, 8*time.Second)` GET `/api/providers/{i
 `loadProviderModels(id)`（供 TabsOnChange）：`if id == "" || a.modelsLoading { return }`；
 若 `modelsFor == id && modelsLoaded && modelsErr == ""` 直接返回，否则 `requestProviderModels(id)`。
 
-- [ ] **步骤 4：实现页签。**
+- [x] **步骤 4：实现页签。**
 
 `pages.go` 的 `providerPage`：Tabs 改为 `ant.Tab("概览"), ant.Tab("模型"), ant.Tab("接入")`，加
 `ant.TabsOnChange(func(tab int) { if tab == 1 { a.loadProviderModels(p.ID) } })`。`DynamicOn(providerTab.Get)`：
@@ -230,7 +230,7 @@ goroutine 用 `context.WithTimeout(a.ctx, 8*time.Second)` GET `/api/providers/{i
 删除 `providerOverview` 末尾旧段落，改为“当前只读展示 Provider 状态与模型目录；启停与
 Provider 配置管理尚未接入本桌面版本。”
 
-- [ ] **步骤 5：运行 UI 测试并提交。** `go test ./internal/ui -count=1 -timeout 5m`；`git add internal/ui && git commit -m "feat(ui): show provider model lists on demand"`。
+- [x] **步骤 5：运行 UI 测试并提交。** `go test ./internal/ui -count=1 -timeout 5m`；`git add internal/ui && git commit -m "feat(ui): show provider model lists on demand"`。
 
 ---
 
@@ -241,15 +241,15 @@ Provider 配置管理尚未接入本桌面版本。”
 - 修改：`internal/ui/settings.go`（默认 placeholder `0.0.0.0`、说明文案、复制按钮）
 - 修改：`internal/ui/view_test.go` / `flow_test.go`
 
-- [ ] **步骤 1：写失败测试。**
+- [x] **步骤 1：写失败测试。**
 `view_test.go` 的 settings 用例给 `Options.Token` 返回合成 `"ui-secret-token"` 并
 设置 `cfg.Server.APIKey = "****"`，点击设置后断言出现“复制访问令牌”；空 token 时无按钮。
 在 flow 测试中把 clipboard writer 替换为捕获函数，调用 `a.copyAccessToken()` 断言捕获到
 `ui-secret-token`、最后一次成功提示为“已复制访问令牌”；仅在当前 `server.apiKey` 非空时显示按钮。
 不要打印真实令牌（测试使用明文合成的 `ui-secret-token`）。
 
-- [ ] **步骤 2：运行失败测试。**
-- [ ] **步骤 3：实现。**
+- [x] **步骤 2：运行失败测试。**
+- [x] **步骤 3：实现。**
 `app.go` 把现有 `copyText` 的 `mygo.Clipboard.WriteText` 调用抽成测试可替换的
 `writeClipboard func(string) bool`（保留 recover 兜底和“已复制”提示）；新增
 `copyAccessToken()`：若 `a.opts.Token == nil` 或返回空则 return，成功写剪贴板后
@@ -260,7 +260,7 @@ Provider 配置管理尚未接入本桌面版本。”
 输入新值保存会覆盖，留空不修改。可使用“复制访问令牌”配置客户端。”；
 `tokenStatus` 可保留“已设置”的掩码描述。不要从 `/api/config` 取值或明文打印令牌。
 
-- [ ] **步骤 4：运行测试并提交。** `go test ./internal/ui -count=1 -timeout 5m`；`git add internal/ui && git commit -m "feat(ui): copy generated gateway access token"`。
+- [x] **步骤 4：运行测试并提交。** `go test ./internal/ui -count=1 -timeout 5m`；`git add internal/ui && git commit -m "feat(ui): copy generated gateway access token"`。
 
 ---
 
@@ -272,18 +272,18 @@ Provider 配置管理尚未接入本桌面版本。”
   GET `/api/providers/{id}/models` 已落地、模型只读页签状态）
 - 新建：`HANDOFF.md` §16（本轮最终验证/提交/审查）
 
-- [ ] **步骤 1：同步文档。** 把所有“默认 127.0.0.1”的默认描述改为 `0.0.0.0`，保留“显式回环仍免鉴权
+- [x] **步骤 1：同步文档。** 把所有“默认 127.0.0.1”的默认描述改为 `0.0.0.0`，保留“显式回环仍免鉴权
   且校验 Host；非回环必须有 `server.apiKey`；已有显式配置不改写”。在 API 表把
   `GET /api/providers/{id}/models` 标成本轮落地，注明响应 shape 及 PATCH 仍未实现。
-- [ ] **步骤 2：全量验证。**
+- [x] **步骤 2：全量验证。**
   `go fmt` 用 `gofmt -l .`；`go vet ./...`；`mygo vet .`；`go mod verify`；`go mod tidy -diff`；
   `go test ./... -count=1 -timeout 10m`；全通过后启动全新临时数据目录的 headless 实例（不用用户数据）
   验证：默认监听 `0.0.0.0`、无令牌访问 `/api/state` 401、用配置中自动生成令牌访问 200、
   `/api/providers/.../models` 返回四家真实模型；`/api/config` 仍为 `****`。
-- [ ] **步骤 3：真实桌面验收。** 用同一全新临时目录和另行端口启动桌面端；通过 Win32/Pillow 截图（CUA
+- [x] **步骤 3：真实桌面验收。** 用同一全新临时目录和另行端口启动桌面端；通过 Win32/Pillow 截图（CUA
   可用时优先）看到侧栏四家 ready；打开 provider → 模型页签看到 WorkBuddy/dsh/claude-code/codex
   真实模型表格；设置页可见“复制访问令牌”按钮。若点击复制，验证剪贴板内容等于内存回调令牌（不写输出）。
   记录实际观察、限制、进程清理。
-- [ ] **步骤 4：独立审查。** 新子智能体只读审所有改动 + 文档 + 验证；核实并修复 P0/P1/P2 直到复核通过。
-- [ ] **步骤 5：最终提交、合并 main、推送。** 提交剩余文档与修复，fast-forward 合并 main，尝试 push
+- [x] **步骤 4：独立审查。** 新子智能体只读审所有改动 + 文档 + 验证；核实并修复 P0/P1/P2 直到复核通过。
+- [x] **步骤 5：最终提交、合并 main、推送。** 提交剩余文档与修复，fast-forward 合并 main，尝试 push
   origin main 与 feature 分支；确认工作树干净，完成 goal。

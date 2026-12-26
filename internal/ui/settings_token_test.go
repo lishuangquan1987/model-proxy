@@ -39,7 +39,10 @@ func TestSettingsCopyAccessTokenUsesMemoryCallback(t *testing.T) {
 	if copied != "ui-secret-token" {
 		t.Fatalf("clipboard got token %q, want in-memory callback value", copied)
 	}
-	containsAll(t, tt.Texts(), "已复制访问令牌")
+	containsAll(t, tt.Texts(), "监听地址", "已复制访问令牌")
+	if a.page.Peek() != pageSettings {
+		t.Fatalf("copy access token changed page to %q", a.page.Peek())
+	}
 	if strings.Contains(strings.Join(tt.Texts(), " | "), "ui-secret-token") {
 		t.Fatal("access token was rendered in UI text")
 	}

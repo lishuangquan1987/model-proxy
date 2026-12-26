@@ -493,3 +493,48 @@ git diff --check
 2. 上述 DSH 未建模配置语义、Claude 保留别名、极端脱敏顺序属于后续低风险项；DSH 真实 profile 当前为单 yofc 路由 7 模型。
 3. `-race` 环境不可用；macOS/Linux 未做本次本地智能体真实配置/窗口验收（只有 Windows 本机）。
 4. 此前未完成项仍有效（见 §14.3：adaptive thinking、非空 signature 的真实 WorkBuddy E2E、UI 管理面欠账等）；本轮未扩大范围。
+
+## 16. 第六轮续作交接（2026-12-26：默认 0.0.0.0、首次访问令牌、Provider 模型只读页签）
+
+> 状态：实现、文档与真实桌面验收完成；最终整合独立审查、main 合并/推送结果见 §16.6（以 `git log` 与远端为准）。**尚未发布安装版**，已发布/安装的版本仍为 v0.2.4，不包含本轮增量。
+
+### 16.1 关键实现
+
+- **默认局域网监听与首次令牌**：`gateway.DefaultConfig()` 与空 host 归一化改用 `0.0.0.0`。全新数据目录（加载前 `config.json` 不存在）首次以非回环地址启动且 `server.apiKey` 为空时，运行时用 `crypto/rand` 生成 32 字节随机令牌（RawURLEncoding，43 字符）；成功 `net.Listen` 后才经 `cfg.Update` 原子写入 `server.apiKey`，随后重启复用。已有配置不自动补发；已有非回环空令牌配置仍拒绝启动；显式回环/`--host 127.0.0.1` 且无令牌时仍免鉴权。绑定失败不写 config/usage。`apiBaseURL` 把 `0.0.0.0`/`::` 转为 `127.0.0.1`/`::1` 供桌面 UI 调用控制面。
+- **设置页复制访问令牌**：已设置 `server.apiKey`（配置快照掩码 `"****"`）时显示“复制访问令牌”；点击经内存 `Options.Token` 回调取当前令牌写系统剪贴板并提示“已复制访问令牌”，保持设置页；不回填/渲染/打印明文，`/api/config` 仍为 `"****"`，`configForUI` 不向界面层传真实令牌。
+- **模型目录管理 API**：新增受统一 `authMiddleware` 保护的只读 `GET /api/providers/{id}/models`；调用 `Service.Catalog`（遵守禁用 provider/别名），返回 `models[{id,name,contextWindow,maxOutput,capabilities{images,tools,reasoning,efforts}}]`、`disabled`、`aliases`、`source`、`fetchedAt`，空集合为 `[]`/`{}`。无敏感字段；provider 私有 `apiKey` 不能解锁管理路由；错误走统一 `writeAPIError`。
+- **Provider 详情模型页签**：页签为“概览 / 模型 / 接入”；进入“模型”或点“刷新模型”才 GET 上述端点（8s 超时、generation guard），不参与 2s `/api/state` 轮询。显示 loading、首次失败 Alert+重试、空列表文案、刷新失败保留旧数据+warning、来源与模型 ID/名称/上下文/最大输出/能力。切换 provider 立即重建详情，页签回调读取当前 `a.providerID.Peek()`，修复了真实桌面发现的“切换后仍请求旧 provider 导致永久 loading”；`navigate` 离开详情与同 provider 重开都会清空状态并递增 generation，晚到响应不污染。
+- **提交**：设计 `eff9690`、计划 `b671792`；默认/令牌 `a616b7f`、补测 `bf4f206`；API `6cf940c`、补测 `27510f2`；UI `a388c71`、测试/失效修复 `859a0e8`；复制令牌 `2c24cbc`、文案/测试 `6d8bdb8`；切换修复 `29eae9a`；其后为文档/计划/测试断言收尾提交。当前 HEAD 以 `git log -1` 为准。
+- 设计与完整计划见 [设计规格](docs/superpowers/specs/2026-12-26-default-lan-and-model-list-design.md)、[实现计划](docs/superpowers/plans/2026-12-26-default-lan-and-model-list.md)；README、`docs/design/design.md`、`api.md`、`ui.md` 已同步。
+
+### 16.2 安全语义与已知边界
+
+- 新默认等于监听本机所有接口；非回环无访问令牌仍拒绝启动/保存。只有**全新配置首次非回环启动**自动生成一次令牌；已有配置（包括用户显式保存的 host）不被改写。HTTP 无传输加密，只建议可信局域网或外部 TLS 反代；令牌通过设置页复制，界面/API 不明文回显。
+- 模型页签/管理 API 只读；模型别名/启停写操作、Provider 启停与 10s draining、配置表单、诊断/测试连通、日志 SSE 等仍为后续 M3 增量，不能视为已交付。
+- DSH 当前本机状态为 `degraded`：用户 DSH profile 于 2026-12-26 11:42 被外部修改，包含多个不同端点路由（yofc 远端以及本机 5678、8790）；既有 v1 仅支持单个 `openai-completions` 路由，因此 `/api/providers/dsh/models` 返回 502 `upstream_unavailable`（“DSH 存在多个不同端点的模型路由…”）。这是外部配置下的既有 fail-closed 限制，不是本轮代码回归；未改用户 DSH 配置。WorkBuddy 21、Claude Code 1、Codex 2 个模型正常。
+
+### 16.3 独立审查
+
+- 子功能独立审查通过：`review-lan-token`（a616b7f 通过，P2 补测 bf4f206 后确认关闭）、`review-provider-models-api`（6cf940c 通过，测试加固 27510f2）、`review-provider-models-ui`（a388c71 初判因新增测试夹具 `postUIHook` 在 HTTP goroutine 直接写状态存在 P1 数据竞争而未通过；859a0e8 改为 channel 排队、由 Tester 主线程消费，并补 navigate 失效/同 provider 重开覆盖后复审通过，P2 全关；切换修复 29eae9a 的回归用例先红后绿）、`review-copy-access-token-ui`（2c24cbc 通过，P2 文案/无令牌不调回调测试在 6d8bdb8 修正）。
+- **最终整合审查**：待 §16.6 补记（覆盖 29eae9a 切换修复、后续文档与设置页测试断言）。
+
+### 16.4 验证与真实 E2E
+
+- 最终代码静态：`gofmt -l .` 无输出；`go vet ./...`、`mygo vet .` 通过；`go mod verify` 全部校验；`go mod tidy -diff` 无 diff。`go test ./... -count=1 -timeout 10m` 全绿（87.5s）。
+- `-race`：本机需用 Scoop MinGW（`CC/CXX` 指向 `mingw-winlibs/current/bin/gcc.exe/g++.exe`，`CGO_ENABLED=1`，`GOTOOLCHAIN=local`），默认 PATH 的 FPC gcc 会报 `stddef.h`。定向新 UI 模型测试（含切换）、令牌复制测试与 `internal/gateway ./internal/server ./cmd/model-proxy` 的 race 通过。**完整 `internal/ui -race` 仍失败于既有旧测试** `TestFetchStateUsageLogsFromControlPlane` / `TestSaveFlowsSendExpectedConfigPatches` 的旧 `postUIHook=fn()` 写法（不在本轮修改范围）；不能声称整个 ui 包 race 全绿。
+- **真实 headless 新数据目录**（`%TEMP%\model-proxy-lanmodels-data-77d6e927560c40c68e268adba6cece57`，端口 33044，exe `%TEMP%\model-proxy-lanmodels-e2e.exe`）：不传 `--host` 启动后 config `server.host=0.0.0.0`、`server.apiKey` 长度 43；`/api/config` 的 apiKey 为 `"****"`；`/api/state.gateway.host=0.0.0.0`；未带令牌 `/healthz`=401，带令牌=200；带令牌访问本机非回环 LAN IPv4 `/healthz`=200。实际监听显示 `::`（Go Windows 通配绑定）。未打印令牌。
+- **真实模型列表**：WorkBuddy 21（source live，含 hy4std 等）、Claude Code 1（deepseek-v4-pro）、Codex 2（deepseek-v4-flash、deepseek-v4-pro）；DSH 502（原因见 §16.2）。
+- **真实桌面窗口**（重建 29eae9a 后启动，PID 33688，hwnd 27135762，窗口 `Model Proxy` 1550×1025；使用既有开源 Pillow+Win32 `%TEMP%\model-proxy-ui\automation.py` 截图/系统输入，CUA 未重试）：主界面“网关运行中 · 0.0.0.0:33044 / 监听地址 0.0.0.0:33044 / 控制面 127.0.0.1:33044”，三家就绪、DSH 降级；WorkBuddy“模型”页 `模型列表（21）`、Claude Code `模型列表（1）`、沿 Claude Code→Codex→模型切换后 Codex `模型列表（2）`（证明旧 provider 请求 bug 已修复）。设置页显示 `0.0.0.0:33044`、首次令牌文案与“复制访问令牌”。
+- **真实复制**：点击设置页“复制访问令牌”后 200ms 截图仍在设置页顶部显示“已复制访问令牌”Toast，700ms/1700ms 页面不变；`Get-Clipboard` 长度 43 且 trim 后与 config 中真实令牌完全相等（只输出长度/布尔，不打印内容）。再走一次“WorkBuddy→模型→Codex→模型→设置→复制”完整路径，200ms/1100ms 同样成功且剪贴板匹配（`copy-debug-200ms.png`、`copy-cycle-after-200ms.png`、`copy-cycle-after-1100ms.png`）。
+- **一次未复现观察（保留供复核）**：验证中第一次点击复制后 600ms 截图显示先前访问的 claude-code 概览（稍后显示 WorkBuddy 概览），剪贴板仍为旧内容（334 字符）。未改代码，随后用同一 exe/数据目录重试与完整路径复测均成功；UI 用例也断言点击后 `page==settings`。原因未定（可能受当时外部输入/焦点影响），不能据此断言产品缺陷，也不能声称已定位根因。相关截图 `desktop-settings-token-copied.png`、`desktop-after-copy-click-now.png` 保留。
+- 验收后已停止临时桌面 PID 33688 并确认 33044 无监听、临时 exe 无进程；数据目录、截图、日志保留在 `%TEMP%` 供复核（不入库）。
+
+### 16.5 仍未完成
+
+1. 未发布新安装版；需后续按发布流程 bump/打包。
+2. 模型页签只读；模型启停/别名编辑、Provider 启停配置管理仍未实现（见上）。
+3. 默认监听 `0.0.0.0` 的安全边界与 TLS 说明见 §16.2；DSH 多端点 degraded 是用户外部配置导致，需用户将 DSH 配置收敛为单路由或后续版本扩展多路由支持。
+
+### 16.6 最终整合状态
+
+待补记：最终独立审查结论、文档收尾提交、main fast-forward 与推送结果。

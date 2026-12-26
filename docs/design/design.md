@@ -52,7 +52,7 @@
 - 技术栈：Go、[Gin](https://github.com/gin-gonic/gin)、[MyGo](https://github.com/egoist/mygo) + [mygo-antdesign](https://github.com/lishuangquan1987/mygo-antdesign)。
 - **版本锁定**（A1）：`github.com/lishuangquan1987/mygo-antdesign/v2@v2.0.0-rc.2` + `github.com/egoist/mygo@v1.0.0-beta.13` + Go `1.27.3`（对齐 Ant Design 6.7.2）；CI 固定 Go 1.27.3、`CGO_ENABLED=0`、`GOTOOLCHAIN=local`，禁止 toolchain 自动下载。原定 `v2.0.0` 的模块 zip 含全角文件名（`samples/testdata/golden/controls/...` 含 `、`），Go module zip 校验失败，goproxy 与本地均无法下载（上游 issue [#16](https://github.com/lishuangquan1987/mygo-antdesign/issues/16)）；`v2.0.0-rc.2` 是上游修复后的已发布 tag，`go.mod` 同样要求 `mygo v1.0.0-beta.13`，2026-12-25 经用户确认改锁 rc.2，仍满足“锁定可复现 tag”的约束。
 - 纯 Go、无 cgo 是硬约束：选型、打包和 CI 都围绕“一个可执行文件”来做。`mygo build` 直接产出各平台安装包（Windows NSIS 安装器 / macOS .app + dmg / Linux deb/rpm/AppImage），核心二进制为单文件（A2）。MVP 必保 Windows + macOS，Linux 编译通过但不做真机凭据验收；MyGo 原生 UI 在 Linux 需要 GTK 4.14+。
-- Gin 跑在 goroutine，MyGo 窗口占主线程；**MyGo 窗口启动时同时启动 Gin 监听 5678**。请求进来后经 provider 转换，与对应本地 Agent 交互，再返回给外部客户端。每个 provider 可独立禁用，禁用后请求进来返回该 provider 被禁用（`404 provider_disabled`）。
+- Gin 跑在 goroutine，MyGo 窗口占主线程；**MyGo 窗口启动时同时启动 Gin 监听（新配置默认 0.0.0.0:5678）**。请求进来后经 provider 转换，与对应本地 Agent 交互，再返回给外部客户端。每个 provider 可独立禁用，禁用后请求进来返回该 provider 被禁用（`404 provider_disabled`）。
 - 桌面 UI 通过 HTTP 调用 `127.0.0.1:5678/api/*`（后台 goroutine 异步请求 + `win.Update` 回写，MyGo 主线程绝不同步发 HTTP）；`/api/*` 是桌面 UI 与外部调用共用的唯一控制面，管理服务同进程直连 gateway/service（见 A4）。
 - 单实例锁基于 MyGo `RequestSingleInstanceLock` / `OnSecondInstance` 聚焦已有窗口（A23）；5678 被非本应用占用时报错退出并提示，不自动顺延端口。
 - 关窗行为（A5）：MVP 采用「关窗隐藏到托盘、Gin 继续服务」，托盘展示网关状态并提供「打开窗口」与「退出」菜单（**当前 M3 实现托盘为静态 Tooltip + 打开/退出菜单；动态状态展示仍为后续，见 ui.md §8**）；开机自启灰显「M4 支持」，退出走统一优雅关闭序列。
@@ -94,9 +94,9 @@ v1 暂不支持 OpenAI `/v1/responses` 入站；以后作为新的 protocol 适�
 
 ## 4. 访问控制与“免 Key”
 
-- 默认只监听 `127.0.0.1`，此时**不校验客户端 key**，实现“免 key”。很多 SDK 强制要求 `api_key` 非空，传入任何非空字符串都会被接受。
+- 新配置默认监听 `0.0.0.0`（本机所有 IP）。全新数据目录首次以非回环地址启动时，运行时用 `crypto/rand` 生成 32 字节随机访问令牌，并在监听 bind 成功后原子写入 `server.apiKey`；设置页可“复制访问令牌”。已有配置中显式保存的 host 不改写，已有非回环空令牌配置仍拒绝启动，已有 loopback + 空令牌仍**不校验客户端 key**，实现“免 key”。很多 SDK 强制要求 `api_key` 非空，传入任何非空字符串都会被接受。详见本轮 [设计规格](../superpowers/specs/2026-12-26-default-lan-and-model-list-design.md)。
 - WorkBuddy 上游使用**本机登录态（token）**，由代理读取和刷新；`dsh`、`claude-code`、`codex` 使用它们各自配置中显式声明的 API 凭据（细节见 [本地智能体 provider](providers/local-agents.md)）。它们都只在进程内使用，不返回给客户端，也不写进日志或 Model Proxy 配置。
-- `server.apiKey` 全局生效（可按 provider 可选覆盖）。`host` 改为非回环且 `apiKey` 为空时，**拒绝保存配置/启动**（A21）。配置令牌后，校验覆盖 `/api/*`、`/healthz`、`/{provider}/v1/*`（控制台静态资源可放行），同时接受 `Authorization: Bearer <key>` 与 `x-api-key`。回环无鉴权时校验 `Host` 头仅允许 `localhost` / `127.0.0.1` / `[::1]` 防 DNS rebinding。
+- `server.apiKey` 全局生效（可按 provider 可选覆盖）。`host` 非回环且 `apiKey` 为空时，**拒绝保存配置/启动**（A21）；只有全新配置首次非回环启动会自动生成一次令牌，后续任何已有配置都不自动补发。配置令牌后，校验覆盖 `/api/*`、`/healthz`、`/{provider}/v1/*`（控制台静态资源可放行），同时接受 `Authorization: Bearer <key>` 与 `x-api-key`。回环无鉴权时校验 `Host` 头仅允许 `localhost` / `127.0.0.1` / `[::1]` 防 DNS rebinding。
 - `/api/*`、`/healthz`、`/{provider}/v1/*` 及逃生口 `/v1/*` 均校验 `server.apiKey`；`providers.<id>.apiKey` 仅覆盖该 provider 的数据面（主端口与逃生口），不作用于 `/api/*` 与 `/healthz`。`server.apiKey` 非空时不再校验 `Host` 头（A21/A26）。
 - “免 key”不等于“免登录”：用户仍需在本机客户端登录一次；代理不会代替完成登录。
 - 若需要 HTTPS，由外部反向代理（Nginx / Caddy 等）终止 TLS；本项目只提供 HTTP。
@@ -245,6 +245,7 @@ POST /workbuddy/v1/messages
 - **Provider 启停**：左栏与详情页各有一个开关；禁用瞬间进入 `stopping`（新请求立即 404 `provider_disabled`），进行中的请求最多等待 10 秒后取消并发送协议错误事件；启用状态持久化，重启后保持；不禁用发现，不删除凭据、缓存和历史统计。
 - **概览**：运行状态、监听地址/端口、各 provider 状态（就绪 / 未登录 / 降级）、模型数、今日请求与错误、今日 token 消耗、当前生效的模型映射。
 - **模型**：按 provider 分组的模型表（名称、id、上下文、最大输出、图片/工具/推理能力、来源 live/cache/fallback）、启停开关、别名映射、刷新目录、发送测试消息验证连通。
+  2026-12-26：Provider 详情页的只读“模型”页签已接入（打开页签或手动刷新才调用 `GET /api/providers/{id}/models`，不参与 2s `/api/state` 轮询）；启停开关、别名映射编辑、发送测试消息仍未实现。
 - **接入**：一键复制 OpenAI/Anthropic base URL、`api_key` 占位符、curl 示例、Claude Code 环境变量、常见 Agent 配置片段；区分“本机回环”与“已开启局域网访问”的提示。
 - **统计**：时间范围（今日 / 7 天 / 30 天 / 自定义）、按日趋势图（`ant.ChartPlot` 自绘输入/输出堆叠柱状图）、按 provider 与模型的排行表、本地计数口径（`heuristic-v1`）说明、导出 CSV；不计算金额。
 - **日志**：实时请求流水（SSE 推送，时间、provider、协议、请求模型/实际模型、输入输出 token、首字耗时、总耗时、状态、错误摘要）。默认只记录元数据，不记录 prompt 内容；调试明细默认关闭，开启后仅在内存环形缓冲保留最近 100 条脱敏摘要。
@@ -252,7 +253,7 @@ POST /workbuddy/v1/messages
 - **本地发现**：按 Kind 列出本机已安装的候选（例如 WorkBuddy 国内版），显示版本、状态与探测路径；`ready` 可一键启用，`needs_login` 提示先登录，仅发现未支持的显示“接入开发中”。发现本身不改变运行状态。当前 `dsh` / `claude-code` / `codex` 作为直接读取显式配置的 provider 默认登记，不属于这套自动发现的候选。
 - **Provider 详情页**：页签为概览 / 模型 / 接入 / 设置；展示 `Meta`、`Status`、`Details`；按钮根据可选接口 `Refresher`、`Diagnoser`、`Configurable` 动态出现。诊断信息包含凭据文件路径、格式（明文/加密）、Electron 路径等，不包含 token。
 
-> **M3 本轮落地状态（2026-12-25）**：主窗口壳（侧栏导航、网关状态、Provider 状态列表）、概览、统计（数字表）、日志（最近 200 条）、设置页（网关/用量/外观/数据目录/应用更新/关于）、Provider 只读概览与接入片段、主题切换、单实例（headless 也持锁但不聚焦）、托盘与关窗隐藏、退出优雅关闭、`setupUpdater()` 与 `UpdatesCard()` 接线已实现；Gateway 状态用实际绑定地址，轮询失败时侧栏显示连接失败；配置写入串行化。`ui.md` 中 Provider 启停与 10s draining 状态机、`/api/providers*` 管理端点、发现重新扫描、模型表/启停/别名、测试连通、Provider 配置表单、日志 SSE/debug、趋势图与 CSV 导出按钮尚未实现，属于后续 M3 增量，不能视为已交付。`ui.autoCheckUpdates` 为保留字段（实际偏好由 updater 插件维护），设置页更新卡片在开发构建下禁用自动检查/检查按钮。
+> **M3 本轮落地状态（2026-12-25）**：主窗口壳（侧栏导航、网关状态、Provider 状态列表）、概览、统计（数字表）、日志（最近 200 条）、设置页（网关/用量/外观/数据目录/应用更新/关于）、Provider 只读概览与接入片段、主题切换、单实例（headless 也持锁但不聚焦）、托盘与关窗隐藏、退出优雅关闭、`setupUpdater()` 与 `UpdatesCard()` 接线已实现；Gateway 状态用实际绑定地址，轮询失败时侧栏显示连接失败；配置写入串行化。`ui.md` 中 Provider 启停与 10s draining 状态机、`/api/providers*` 管理端点、发现重新扫描、模型表/启停/别名、测试连通、Provider 配置表单、日志 SSE/debug、趋势图与 CSV 导出按钮尚未实现，属于后续 M3 增量，不能视为已交付。`ui.autoCheckUpdates` 为保留字段（实际偏好由 updater 插件维护），设置页更新卡片在开发构建下禁用自动检查/检查按钮。**2026-12-26 追加**：Provider 只读“模型”页签与 `GET /api/providers/{id}/models` 已落地；设置页可复制首次生成的网关访问令牌；默认监听改为 `0.0.0.0`。其余列表/开关/管理端点仍未实现。
 
 ## 10. 目录结构（拟定）
 
@@ -301,11 +302,13 @@ docs/design/                  本目录
 
 **本地智能体 provider 落地（2026-12-25）**：新增 `dsh`（DeepSeek Harness）、`claude-code`、`codex` 三个 provider，分别读取当前 DSH patch 组合、Claude Code `settings.json` 的显式 API 配置、Codex `config.toml` 当前 Responses provider 与模型目录；它们使用新增的 Anthropic Messages / OpenAI Responses 上游编解码层，复用现有 OpenAI 上游编解码，默认启用。经独立审查修复后，当前本机配置的真实 E2E 验证了 `/api/state` ready、模型目录、流式与非流式标准入口、两家 OpenAI 形态与一家 Anthropic 形态的工具调用，以及 WorkBuddy 回归；验收命令与记录在 `HANDOFF.md`。只做模型调用，不启动 CLI、不借用工具或 OAuth。范围与已知非阻断限制见 [本地智能体 provider](providers/local-agents.md)。
 
+**默认局域网监听与模型列表落地（2026-12-26）**：新配置默认 `server.host = 0.0.0.0`；全新数据目录首次以非回环地址启动时生成随机 `server.apiKey` 并原子持久化（bind 成功后才写盘），`GET /api/config` 仍掩码，设置页按内存回调复制令牌。Provider 详情新增只读“模型”页签，按需 GET `GET /api/providers/{id}/models`（复用 `Service.Catalog` 的禁用/别名过滤），展示 ID、名称、上下文、最大输出、能力与来源。已有配置显式 host/令牌不改写；`/api/providers*` 其余写操作与模型启停/别名编辑仍未实现。设计与验证见 [设计规格](../superpowers/specs/2026-12-26-default-lan-and-model-list-design.md) 与 `HANDOFF.md` §16。
+
 ## 12. 风险与边界
 
 - WorkBuddy 上游是非公开接口，客户端升级可能改变路径、字段、加密或 UA 校验；相关逻辑全部收敛在 `providers/workbuddy`，并提供诊断入口与明确错误信息。
 - 凭据加密依赖本机安装的桌面端二进制；Linux 没有官方桌面端时只能依赖明文凭据或用户显式提供（环境变量/配置），不做猜测。
-- HTTP 只适合回环；开放到非回环必须由用户显式开启访问控制（强制 apiKey）。
+- 新配置默认监听 `0.0.0.0`，首次启动自动生成 `server.apiKey`，非回环无令牌仍拒绝启动/保存；只建议在可信局域网使用并妥善保管/轮换访问令牌。HTTP 无传输加密，跨不可信网络需外部 TLS 反向代理。
 - 流式代理要处理客户端提前断开、上游挂起超时、服务关闭时的 goroutine 清理；不记录 prompt 内容以降低隐私风险。
 - 本地 token 计数是统一口径的近似值（`heuristic-v1`），不声称与各厂商 tokenizer 完全一致；切换计数方法必须更换 `Counter` 名称。
 - MyGo / mygo-antdesign 已锁定 `v1.0.0-beta.13` + `v2.0.0-rc.2` + Go 1.27.3（原 `v2.0.0` 模块 zip 因全角文件名不可下载，见上游 issue #16）；CI 固定版本并禁用 toolchain 自动下载。

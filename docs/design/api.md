@@ -6,7 +6,7 @@
 
 - 前缀 `/api`，JSON 请求与响应，UTF-8。
 - 统一错误体：`{"error":{"code":"...","message":"..."}}`，`code` 对齐 `core.ErrorCode`（见 [核心接口](interfaces.md) 第 5.1 节）；HTTP 状态码与 `core.Code` 映射一致。
-- 鉴权：`server.apiKey` 非空时，`/api/*`、`/healthz`、`/{provider}/v1/*` 及逃生口 `/v1/*` 均校验 `Authorization: Bearer <key>` 或 `x-api-key`；`server.apiKey` 非空时不再校验 `Host` 头。`providers.<id>.apiKey` 仅覆盖该 provider 的数据面，不作用于 `/api/*` 与 `/healthz`。`server.apiKey` 为空且仅监听回环时免鉴权，但校验 `Host` 头仅允许 `localhost` / `127.0.0.1` / `[::1]` 防 DNS rebinding。非回环且 `server.apiKey` 为空时拒绝保存配置/启动。
+- 鉴权：`server.apiKey` 非空时，`/api/*`、`/healthz`、`/{provider}/v1/*` 及逃生口 `/v1/*` 均校验 `Authorization: Bearer <key>` 或 `x-api-key`；`server.apiKey` 非空时不再校验 `Host` 头。`providers.<id>.apiKey` 仅覆盖该 provider 的数据面，不作用于 `/api/*` 与 `/healthz`。`server.apiKey` 为空且仅监听回环时免鉴权，但校验 `Host` 头仅允许 `localhost` / `127.0.0.1` / `[::1]` 防 DNS rebinding。非回环且 `server.apiKey` 为空时拒绝保存配置/启动。新配置默认 `server.host = 0.0.0.0`；全新 `config.json` 首次以非回环地址启动时会自动生成随机 `server.apiKey`（bind 成功后原子保存，随后每次启动复用）；已有显式配置不改写、已有非回环空令牌配置不自动补发。
 - `apiKey` 响应固定脱敏为 `"****"`（未设置返回 `""`）；PUT 中字段缺省、`""` 或 `"****"` 均表示不改（整份配置回写安全），`"__clear__"` 表示清空。
 - 配置写入统一原子落盘：临时文件 + fsync + `os.Rename` + 进程内串行锁。
 
@@ -16,10 +16,10 @@
 | --- | --- | --- | --- |
 | GET | `/api/state` | — | `StateView`（UI 2s 轮询） |
 | GET | `/api/config` | — | 主配置（`apiKey` 脱敏） |
-| PUT | `/api/config` | 主配置 JSON（部分字段） | 按当前热生效矩阵应用并返回最新配置。当前实现应用 `server`、`usage` 与 `ui.theme`：`server.host/port` 只校验并原子持久化，运行中不重绑监听、保存时不尝试 bind，需重启生效；`/api/state` 的 `gateway.host/port` 始终报告当前实际绑定地址。`usage.retentionDays` 写入 Store 内存值，下一次 Reload/跨日维护生效；`ui.theme` 仅接受 `system|light|dark`，非法值 400 且不改配置。`ui.autoCheckUpdates` 是保留字段（PUT 忽略；实际自动检查偏好由 MyGo updater 插件的 `updater.json` 管理，见 [软件更新](updates.md) §9）；`providers`/`models` 由各自管理端点（M3 后续）负责，本端点静默忽略并返回当前实际值，不会把脱敏的 `"****"` 写回真实 key |
+| PUT | `/api/config` | 主配置 JSON（部分字段） | 按当前热生效矩阵应用并返回最新配置。当前实现应用 `server`、`usage` 与 `ui.theme`：`server.host/port` 只校验并原子持久化，运行中不重绑监听、保存时不尝试 bind，需重启生效；`/api/state` 的 `gateway.host/port` 始终报告当前实际绑定地址。`usage.retentionDays` 写入 Store 内存值，下一次 Reload/跨日维护生效；`ui.theme` 仅接受 `system|light|dark`，非法值 400 且不改配置。`ui.autoCheckUpdates` 是保留字段（PUT 忽略；实际自动检查偏好由 MyGo updater 插件的 `updater.json` 管理，见 [软件更新](updates.md) §9）；`providers`/`models` 由各自管理端点负责（当前只读模型列表已实现，其余管理写端点仍为后续），本端点静默忽略并返回当前实际值，不会把脱敏的 `"****"` 写回真实 key |
 | GET | `/api/providers` | — | `[]ProviderView` |
 | PATCH | `/api/providers/{id}` | `{"enabled":bool}` | 最新 `ProviderView`；禁用走 10s draining，先返回 `stopping:true` |
-| GET | `/api/providers/{id}/models` | — | `ProviderModelsView` |
+| GET | `/api/providers/{id}/models` | — | 已实现（只读）；调用 `Service.Catalog` 返回当前可见目录（已应用禁用/别名过滤）、禁用/别名策略、来源与读取时间；未知 provider 走既有 404；受鉴权中间件保护 |
 | PATCH | `/api/providers/{id}/models` | `{"disabled":[...],"aliases":{...}}` | 校验别名循环/冲突后原子写入并即时生效，返回最新 `ProviderModelsView` |
 | POST | `/api/providers/{id}/refresh` | — | 调 `core.Refresher`，超时 15s、防重入；返回最新 `ProviderView` |
 | POST | `/api/providers/{id}/diagnose` | — | 调 `core.Diagnoser`，返回 `{"details":[core.Detail]}`（不含 token） |
@@ -74,11 +74,26 @@ type ProviderView struct {
 }
 
 type ProviderModelsView struct {
-	Models    []core.Model      `json:"models"`
+	Models    []ProviderModel   `json:"models"`
 	Disabled  []string          `json:"disabled"`
 	Aliases   map[string]string `json:"aliases"`
 	Source    core.Source       `json:"source"` // live | cache | fallback
 	FetchedAt time.Time         `json:"fetchedAt"`
+}
+
+type ProviderModel struct {
+	ID            string                      `json:"id"`
+	Name          string                      `json:"name"`
+	ContextWindow int                         `json:"contextWindow"`
+	MaxOutput     int                         `json:"maxOutput"`
+	Capabilities  ProviderModelCapabilities   `json:"capabilities"`
+}
+
+type ProviderModelCapabilities struct {
+	Images    bool     `json:"images"`
+	Tools     bool     `json:"tools"`
+	Reasoning bool     `json:"reasoning"`
+	Efforts   []string `json:"efforts"`
 }
 
 type TestResultView struct {
@@ -127,3 +142,4 @@ type UpdatesView struct {
 - `Status` 原样返回 `core.Status`；UI 状态映射：已启用项以 `Provider.Status` 为准，未启用项以 Discovery `AuthState` 为准，`AuthUnknown` → `degraded`。
 - `GET /api/state` 的 `gateway.host/port` 是进程实际绑定的监听地址；`PUT /api/config` 新保存的 host/port 到重启后才出现在这里（设置页同时提示需重启生效）。
 - 状态刷新频率：UI 每 2s 轮询 `GET /api/state`；Provider `Status` 只读进程内缓存（100ms 预算），401 事件立即更新内存状态；模型目录缓存 TTL 见 [WorkBuddy Provider](providers/workbuddy.md)。
+- Provider 模型列表只在打开详情“模型”页签或点击“刷新模型”时调用 `GET /api/providers/{id}/models`，不参与 2s `/api/state` 轮询；空目录是 200 且 `models`/`disabled` 为 `[]`、`aliases` 为 `{}`。

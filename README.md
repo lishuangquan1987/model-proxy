@@ -2,7 +2,7 @@
 
 把本机已登录应用的模型，暴露成 **OpenAI / Anthropic 兼容**接口，供其他 Agent 使用。
 
-> 当前处于**实现阶段**：M1+M2 数据面（OpenAI/Anthropic 协议、WorkBuddy provider、Gin 服务与消耗统计）和软件更新基础设施（签名更新源、更新 API、发布流水线）已实现；M3 桌面主窗口/设置页/应用内更新接线已落地并经两轮独立审查合并（Provider 启停等其余管理端点待后续增量）。已发布 `v0.1.0`、`v0.2.0`、`v0.2.1`、`v0.2.2`、`v0.2.3`、`v0.2.4`；Windows 安装版已完成 v0.2.2→v0.2.3 的自动检查→镜像下载→Ed25519 验签→替换→重启与失败回滚 E2E，以及 v0.2.2→v0.2.4 的真实更新窗口按钮链路和托盘/设置/主题交互验证（开源 Pillow+Win32 系统输入，非 CUA；详见 [软件更新](docs/design/updates.md) §12/§13）。真实 Claude Code 多轮工具调用通过；默认 adaptive thinking 未映射、非空 thinking signature 往返未验证（见 [核心接口](docs/design/interfaces.md) §8），协议兼容问题本轮按要求未继续验证。**本地智能体 provider（`dsh`、`claude-code`、`codex`）已实现并通过当前本机配置的真实模型列表、流式/非流式与工具调用 E2E；该分支功能尚未发布为安装版**，见 [本地智能体 provider](docs/design/providers/local-agents.md)。
+> 当前处于**实现阶段**：M1+M2 数据面（OpenAI/Anthropic 协议、WorkBuddy provider、Gin 服务与消耗统计）和软件更新基础设施（签名更新源、更新 API、发布流水线）已实现；M3 桌面主窗口/设置页/应用内更新接线已落地并经两轮独立审查合并（Provider 启停等其余管理端点待后续增量）。已发布 `v0.1.0`、`v0.2.0`、`v0.2.1`、`v0.2.2`、`v0.2.3`、`v0.2.4`；Windows 安装版已完成 v0.2.2→v0.2.3 的自动检查→镜像下载→Ed25519 验签→替换→重启与失败回滚 E2E，以及 v0.2.2→v0.2.4 的真实更新窗口按钮链路和托盘/设置/主题交互验证（开源 Pillow+Win32 系统输入，非 CUA；详见 [软件更新](docs/design/updates.md) §12/§13）。真实 Claude Code 多轮工具调用通过；默认 adaptive thinking 未映射、非空 thinking signature 往返未验证（见 [核心接口](docs/design/interfaces.md) §8），协议兼容问题本轮按要求未继续验证。**本地智能体 provider（`dsh`、`claude-code`、`codex`）已实现并通过当前本机配置的真实模型列表、流式/非流式与工具调用 E2E；该分支功能尚未发布为安装版**，见 [本地智能体 provider](docs/design/providers/local-agents.md)。2026-12-26 增量：新配置默认监听 `0.0.0.0`，全新配置首次以非回环地址启动自动生成访问令牌（设置页可复制）；Provider 详情新增按需“模型”只读列表。这两项也未发布为安装版。
 
 ## 它解决什么问题
 
@@ -14,18 +14,18 @@
 4. **本地模型来源**：除了 WorkBuddy 登录态，还可读取 DeepSeek Harness、Claude Code、Codex 当前显式配置的模型与端点，按统一 provider 展示；
 5. **消耗统计**：按请求内容和实际输出本地统计输入/输出 token（不读取上游 usage，但对客户端按本地口径合成标准 `usage` 字段），支持按日、provider、模型、协议汇总。
 
-对 Agent 来说就是**免 Key**：OpenAI / Anthropic SDK 里必填的 `api_key` 随便填一个占位符即可，真正的登录凭据只留在本机代理里，不会暴露给客户端。
+对 Agent 来说就是**免上游 Key**：OpenAI / Anthropic SDK 里必填的 `api_key` 在回环免鉴权时随便填一个占位符即可，真正的登录凭据只留在本机代理里，不会暴露给客户端。默认监听 `0.0.0.0` 时请使用自动生成或你自行设置的网关访问令牌。
 
 ## 核心决策
 
 | 主题 | 决策 |
 | --- | --- |
 | 技术栈 | Go 1.27.3；Gin（内嵌 HTTP 服务）；MyGo `v1.0.0-beta.13` + `mygo-antdesign/v2@v2.0.0-rc.2`（原生桌面 UI；原 `v2.0.0` 模块 zip 因全角文件名不可下载，见设计文档 issue #16）；纯 Go、无 cgo、核心单二进制 |
-| 部署形态 | 一个桌面进程 = 桌面窗口 + 内嵌 Gin 服务，MyGo 窗口启动时同时监听 `127.0.0.1:5678`；`mygo build` 产出各平台安装包 |
+| 部署形态 | 一个桌面进程 = 桌面窗口 + 内嵌 Gin 服务，MyGo 窗口启动时同时监听 `0.0.0.0:5678`（新配置默认）；`mygo build` 产出各平台安装包 |
 | 传输协议 | **只用 HTTP**，不做 HTTPS / 证书 |
 | 路由策略 | **单端口 + 路径前缀**：`/{provider}/v1/...`；保留“单个 provider 独占端口”的可选逃生口 |
 | 代理类型 | 反向代理 + 协议转换网关（不是 HTTP 正向代理） |
-| 访问控制 | 仅监听回环时默认免鉴权；开放到局域网时强制启用本地访问令牌 |
+| 访问控制 | 默认监听 `0.0.0.0` 并自动生成访问令牌；回环监听且令牌为空时免鉴权；非回环监听必须有访问令牌 |
 | 内部抽象 | `protocol`（协议层）与 `provider`（模型来源层）通过中立的 `core` 类型解耦，新增 provider 只增加实现 |
 | 本地发现 | 只读探测已知安装/凭据路径；**发现 ≠ 启用**；未接入完成的 Kind 也可“只发现” |
 | 消耗统计 | 网关按请求/响应内容本地统计 token，不使用上游 usage；计数口径版本化（`heuristic-v1`）；本地 JSONL 保留 90 天 |
@@ -57,6 +57,10 @@ http://127.0.0.1:5678/codex/v1/chat/completions
 ```
 
 新增 provider 只需注册 `/{provider}/v1/...` 前缀，协议转换、日志与 UI 无需改动；三个本地智能体 provider 的配置、模型来源与范围限制见 [本地智能体 provider](docs/design/providers/local-agents.md)。
+
+访问入口使用当前 `server.host:server.port`，新配置默认是 `0.0.0.0:5678`（本机所有 IP）。本机也可用 `127.0.0.1:5678`；从其他主机访问时使用本机局域网 IP 并带上网关访问令牌。全新配置首次以非回环地址启动时，会自动生成 32 字节随机访问令牌并持久化到配置；在「设置 → 网关」点“复制访问令牌”即可配置客户端，`GET /api/config` 仍只返回 `****`。已有配置中显式保存的 host 不会改写，已有非回环空令牌配置仍拒绝启动；`--host 127.0.0.1` 等回环无令牌配置仍免鉴权。
+
+模型列表可在桌面端打开任一 Provider 的详情 →「模型」页签按需查看（模型 ID、名称、上下文、最大输出、能力），也可直接调用标准入口的 `/{provider}/v1/models`。管理面的只读 `GET /api/providers/{id}/models` 只在打开该页签或点击刷新时调用，不参与状态轮询。
 
 ## 文档索引
 
