@@ -241,21 +241,21 @@ func (s *source) Load(ctx context.Context) (localagent.Snapshot, error) {
 		}
 	}
 
-	type chosenRoute struct {
-		name   string
-		spec   piAIProviderSpec
-		host   string
-		apiKey string
-		base   string
-	}
-	var chosen *chosenRoute
-	var models []core.Model
-	routeNames := make([]string, 0, len(routes))
 	names := make([]string, 0, len(routes))
 	for name := range routes {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	multipleSites := len(names) > 1
+	var routesByModel map[string]localagent.Route
+	if multipleSites {
+		// 多站点前缀避免同名模型冲突；每条路由保留自己的端点、凭据和上游原始模型 ID。
+		routesByModel = make(map[string]localagent.Route, len(names))
+	}
+	var models []core.Model
+	seenModels := make(map[string]string)
+	var singleEndpoint localagent.Endpoint
+	routeNames := make([]string, 0, len(names))
 	var refs map[string]string
 	refsLoaded := false
 	for _, name := range names {
@@ -301,21 +301,35 @@ func (s *source) Load(ctx context.Context) (localagent.Snapshot, error) {
 				}
 			}
 		}
-		if chosen == nil {
-			chosen = &chosenRoute{name: name, spec: spec, host: host, apiKey: apiKey, base: canonicalBaseURL(spec.BaseURL)}
-		} else if chosen.base != canonicalBaseURL(spec.BaseURL) || chosen.apiKey != apiKey {
-			return localagent.Snapshot{}, &localagent.LoadError{
-				State: core.StateDegraded, Details: details,
-				Message: "DSH 存在多个不同端点的模型路由，v1 仅支持单个 openai-completions 路由",
-			}
+		endpoint := localagent.Endpoint{Protocol: localagent.ProtocolOpenAIChat, BaseURL: spec.BaseURL, APIKey: apiKey}
+		if !multipleSites {
+			singleEndpoint = endpoint
 		}
 		routeNames = append(routeNames, name)
 		for _, ms := range spec.Models {
-			models = append(models, dshModel(ms, spec.DefaultContextWindow, spec.DefaultMaxTokens))
+			m := dshModel(ms, spec.DefaultContextWindow, spec.DefaultMaxTokens)
+			if multipleSites {
+				upstreamModel := m.ID
+				m.ID = name + "-" + m.ID
+				m.Name = name + "-" + m.Name
+				if first, exists := seenModels[m.ID]; exists {
+					return localagent.Snapshot{}, &localagent.LoadError{
+						State: core.StateDegraded, Details: details,
+						Message: fmt.Sprintf("DSH 模型名前缀冲突：站点 %s 与 %s 的模型都命名为 %s，请调整站点名或模型 id", first, name, m.ID),
+					}
+				}
+				seenModels[m.ID] = name
+				routesByModel[m.ID] = localagent.Route{Endpoint: endpoint, UpstreamModel: upstreamModel}
+			}
+			models = append(models, m)
 		}
-		details = append(details, core.Detail{Label: "上游", Value: host})
+		labelPrefix := ""
+		if multipleSites {
+			labelPrefix = "站点 " + name + " "
+		}
+		details = append(details, core.Detail{Label: labelPrefix + "上游", Value: host})
 		if spec.APIKeyEnv != "" {
-			details = append(details, core.Detail{Label: "凭据引用", Value: spec.APIKeyEnv})
+			details = append(details, core.Detail{Label: labelPrefix + "凭据引用", Value: spec.APIKeyEnv})
 		}
 	}
 	details = append(details,
@@ -323,17 +337,16 @@ func (s *source) Load(ctx context.Context) (localagent.Snapshot, error) {
 		core.Detail{Label: "模型数", Value: fmt.Sprint(len(models))},
 		core.Detail{Label: "DSH 路由", Value: strings.Join(routeNames, ", ")},
 	)
-	account := strings.Join(routeNames, ", ")
-	return localagent.Snapshot{
-		Models: models,
-		Endpoint: localagent.Endpoint{
-			Protocol: localagent.ProtocolOpenAIChat,
-			BaseURL:  chosen.spec.BaseURL,
-			APIKey:   chosen.apiKey,
-		},
-		Account: account,
+	snapshot := localagent.Snapshot{
+		Models:  models,
+		Routes:  routesByModel,
+		Account: strings.Join(routeNames, ", "),
 		Details: details,
-	}, nil
+	}
+	if !multipleSites {
+		snapshot.Endpoint = singleEndpoint
+	}
+	return snapshot, nil
 }
 
 func readCredentialRefs(path string) (map[string]string, error) {
@@ -437,17 +450,6 @@ func validateBaseURL(raw string) (string, error) {
 		return "", errors.New("baseURL must be an absolute http(s) URL")
 	}
 	return u.Scheme + "://" + u.Host, nil
-}
-
-func canonicalBaseURL(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return strings.TrimSpace(raw)
-	}
-	u.Scheme = strings.ToLower(u.Scheme)
-	u.Host = strings.ToLower(u.Host)
-	u.Path = strings.TrimRight(u.Path, "/")
-	return u.String()
 }
 
 func dshModel(ms modelSpec, defaultContextWindow, defaultMaxTokens int) core.Model {

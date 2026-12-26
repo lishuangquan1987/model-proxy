@@ -30,8 +30,9 @@ OpenAI SDK 的 `base_url` 填到 `/v1`，例如 `http://127.0.0.1:5678/dsh/v1`�
 
 - **配置位置**：`DSH_HOME`（默认 `~/.dsh`）下 `profiles/<DSH_PROFILE 或 desktop>/cordis.patch.yml`，以及优先级更高的 `$DSH_HOME/cordis.patch.yml`。两个 patch 按 profile → home 顺序组合；provider 配置可覆盖 `home` 与 `profile`（profile 名不能包含路径分隔符）。
 - **读取的路由**：`@deepseek-ai/dsh-llm-pi-ai` 行的 `providers` 字典，以及 `@deepseek-ai/dsh-llm-pi-ai/provider` 行。`providers` 每次声明整体替换上一层的字典；provider 行属于插入项，组合顺序上覆盖同路由的字典项。这对应 DSH 的 patch 组合语义，而不按文本行号猜优先级。
-- **凭据**：路由的 `apiKeyEnv` 先在 `<DSH_HOME>/.credentials.yaml` 的 `refs.<名称>` 里解析，再回退到进程环境变量 `<名称>`。`refs` 优先于环境变量；未配置时状态为 `needs_login`。空 `apiKeyEnv` 视为无鉴权请求。
-- **协议**：只支持 `api: openai-completions`，上游复用 `internal/wire/openai`。所有路由必须有同一个可调用的端点与凭据（base URL 做 scheme/host 大小写与尾部 `/` 归一化后比较）；存在多个不同端点或不同凭据的路由时 `degraded`，不会猜测或混用。失败关闭（fail-closed）。
+- **凭据**：每个站点的 `apiKeyEnv` 先在 `<DSH_HOME>/.credentials.yaml` 的 `refs.<名称>` 里解析，再回退到进程环境变量 `<名称>`。`refs` 优先于环境变量；任一站点未配置凭据时状态为 `needs_login`。空 `apiKeyEnv` 视为该站点无鉴权请求。
+- **协议**：只支持 `api: openai-completions`，上游复用 `internal/wire/openai`。多个站点（`providers` 字典的键）各自声明 `baseURL` 与 `apiKeyEnv`，请求按模型所属站点使用对应的端点与凭据，不猜测、不混用。任一站点协议不受支持、端点非法、没有模型或凭据缺失时整体失败关闭（fail-closed），不会静默跳过该站点。
+- **多站点模型命名**：仅一个站点时对外模型 ID/名称保持配置原值。配置多个站点时对外模型 ID 与显示名都加 `<站点>-` 前缀（站点是 `providers` 的键，不是 `displayName`）：例如站点 `yofc` 的 `deepseek-v4.1-flash-1214` 暴露为 `yofc-deepseek-v4.1-flash-1214`。不同站点的同名原始模型靠前缀区分；加前缀后仍与另一模型冲突时 `degraded` 并提示冲突站点。客户端用带前缀的模型 ID 调用 `/dsh/v1/*`，转发上游前恢复该站点声明的原始模型 ID。
 - **模型元数据**：模型 `id/name`、`contextWindow`、`maxTokens`、`input` 含 `image`、`reasoningEfforts`。路由或模型的容量未填时使用 DSH 默认值 1,000,000 上下文 / 128,000 最大输出。`reasoningEfforts: false` 表示无推理档位；映射里的非 `off`、非空 wire value 是暴露给上游的 effort 拼写（例如 `max: ultra` 暴露 `ultra`）。`input` 含 `image` 时标记图片能力；能力默认 `Tools=true`。
 - **路径拼接**：`openai-completions` 在配置的 base URL 后直接追加 `/chat/completions`（与 OpenAI SDK/DSH 一致），不会自动插入 `/v1`。因此 `https://ai-router.yofc.com` 会请求 `https://ai-router.yofc.com/chat/completions`；base 自带 `/v1` 时仍请求 `/v1/chat/completions`。
 
@@ -101,13 +102,13 @@ env_key = "EXAMPLE_API_KEY"
 三个 provider 共用 `internal/providers/localagent` 运行时：
 
 - 启动后由既有运行时预热循环读取本地配置，后续按现有退避/定时策略刷新；`Status` 只读内存，不读盘也不联网。没有读取过时是 `unavailable`。
-- 本地文件缺失 / 缺少必要凭据：`needs_login`；配置解析失败、缺少模型、多个不同端点、不支持协议或非法目录：`degraded`；可用：`ready`。每种失败都带可读消息，成功时显示来源应用与模型数。
+- 本地文件缺失 / 任一站点缺少必要凭据：`needs_login`；配置解析失败、缺少模型、不支持协议、非法端点、加前缀后模型名冲突或非法目录：`degraded`；可用：`ready`。每种失败都带可读消息，成功时显示来源应用与模型数；多站点时诊断按站点分别列出上游 host 与凭据引用名（不含凭据值）。
 - `Refresh` 和 `Models` 重新读取本地配置文件；不请求上游目录。配置变化后在下一次读取时生效，不需要重启。配置重读以不可变快照整体替换，避免一次请求混用两份配置。
 - 禁用 provider 时不预热、不读配置文件、不发上游请求；禁用错误遵循统一 `provider_disabled`。退出时关闭 provider 会释放内存中的快照凭据。
 - 上游 HTTP 错误按既有 `core.ErrorCode` 映射：401 → `needs_login`，403 → `permission`，402/429 → `rate_limited`，400/413/415/422 → `invalid_request`，404 → `not_found`，其余/网络错误 → `upstream_unavailable`。流解码错误会脱敏为 `upstream_unavailable`；客户端取消或写入失败时停止读取上游。
 
 ## 验证范围
 
-自动测试使用合成配置和 `httptest` 上游，覆盖三种上游协议（SSE、工具、tool result、思考/签名、取消、错误映射）、配置读取/组合、状态与刷新、脱敏与默认路由。真实 E2E 只使用当前本机配置发起小请求，不打印凭据；已验证三家的标准入口均为 `ready`，模型列表来自当前配置，流式与非流式文本、推理/思考内容与工具调用均能通过网关工作，WorkBuddy 保持可用。真实 E2E 的入口和当前结果记录在 `HANDOFF.md` 的本地智能体交接章节。
+自动测试使用合成配置和 `httptest` 上游，覆盖三种上游协议（SSE、工具、tool result、思考/签名、取消、错误映射）、配置读取/组合、状态与刷新、脱敏、默认路由以及 DSH 多站点各自端点/凭据/上游模型 ID 的映射。真实 E2E 只使用当前本机配置发起小请求，不打印凭据；已验证三家的标准入口均为 `ready`，模型列表来自当前配置，流式与非流式文本、推理/思考内容与工具调用均能通过网关工作，WorkBuddy 保持可用。真实 E2E 的入口和当前结果记录在 `HANDOFF.md` 的本地智能体交接章节。
 
 已知非阻断边界：DSH 的 `disabled` / `headers` / `compat` 等字段、Claude Code 的少数保留别名、极端情况下新旧 API 密钥互为子串时的脱敏替换顺序属于后续增量的低风险项。`go test -race` 在本机因 cgo 头文件环境（`stddef.h: Invalid argument`）无法运行，不能视为已通过。

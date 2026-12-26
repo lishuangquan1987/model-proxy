@@ -304,6 +304,8 @@ docs/design/                  本目录
 
 **默认局域网监听与模型列表落地（2026-12-26）**：新配置默认 `server.host = 0.0.0.0`；全新数据目录首次以非回环地址启动时生成随机 `server.apiKey` 并原子持久化（bind 成功后才写盘），`GET /api/config` 仍掩码，设置页按内存回调复制令牌。Provider 详情新增只读“模型”页签，按需 GET `GET /api/providers/{id}/models`（复用 `Service.Catalog` 的禁用/别名过滤），展示 ID、名称、上下文、最大输出、能力与来源。已有配置显式 host/令牌不改写；`/api/providers*` 其余写操作与模型启停/别名编辑仍未实现。设计与验证见 [设计规格](../superpowers/specs/2026-12-26-default-lan-and-model-list-design.md) 与 `HANDOFF.md` §16。
 
+**DSH 多站点模型目录（2026-12-26）**：`dsh` provider 不再要求所有 `openai-completions` 站点共用一个端点/凭据；每个站点用自己的 `baseURL` 与 `apiKeyEnv`。仅一个站点时对外模型 ID/名称保持配置原值；多个站点时对外 ID 与显示名加 `<站点>-` 前缀（如 `yofc-deepseek-v4.1-flash-1214`），调用上游前恢复原始模型 ID 并按站点路由。`localagent.Snapshot` 通过可选 `Routes` 按对外模型 ID 关联端点与上游模型；所有站点密钥统一脱敏。任一站点配置无效或加前缀后冲突仍整体失败关闭。详见 [本地智能体 provider](providers/local-agents.md) 与 [设计规格](../superpowers/specs/2026-12-26-dsh-multisite-and-workbuddy-channel-guard-design.md)。
+
 ## 12. 风险与边界
 
 - WorkBuddy 上游是非公开接口，客户端升级可能改变路径、字段、加密或 UA 校验；相关逻辑全部收敛在 `providers/workbuddy`，并提供诊断入口与明确错误信息。

@@ -183,13 +183,170 @@ func TestSourceMissingBadAndUnsupportedConfig(t *testing.T) {
       - id: other-model
 `
 		home := writeDSHConfig(t, extra)
-		writeDSHCredentials(t, home, "refs:\n  YOFC_API_KEY: a\n  OTHER_KEY: b\n")
-		_, err := (&source{}).Load(context.Background())
-		var le *localagent.LoadError
-		if !errors.As(err, &le) || le.State != core.StateDegraded || !strings.Contains(le.Message, "多个") {
-			t.Fatalf("error = %#v", err)
+		writeDSHCredentials(t, home, "refs:\n  YOFC_API_KEY: token-a\n  OTHER_KEY: token-b\n")
+		snap, err := (&source{}).Load(context.Background())
+		if err != nil {
+			t.Fatalf("multiple sites should be supported: %#v", err)
+		}
+		ids := map[string]bool{}
+		for _, m := range snap.Models {
+			ids[m.ID] = true
+		}
+		for _, id := range []string{"other-other-model", "yofc-deepseek-v4.1-flash-1214", "yofc-glm-5.3"} {
+			if !ids[id] {
+				t.Fatalf("missing qualified model %q in %#v", id, snap.Models)
+			}
+		}
+		if snap.Endpoint != (localagent.Endpoint{}) {
+			t.Fatalf("multi-site snapshot must not keep a single endpoint: %#v", snap.Endpoint)
+		}
+		if got := snap.Routes["other-other-model"]; got.UpstreamModel != "other-model" ||
+			got.Endpoint.BaseURL != "https://other.example/v1" || got.Endpoint.APIKey != "token-b" {
+			t.Fatalf("other route = %#v", got)
+		}
+		if got := snap.Routes["yofc-glm-5.3"]; got.UpstreamModel != "glm-5.3" ||
+			got.Endpoint.BaseURL != "https://router.example/v1" || got.Endpoint.APIKey != "token-a" {
+			t.Fatalf("yofc route = %#v", got)
 		}
 	})
+}
+
+func TestSourceMultiSiteQualifiesModelIDsAndUsesPerSiteRoutes(t *testing.T) {
+	home := writeDSHConfig(t, `
+- name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      alpha:
+        displayName: Alpha Display
+        apiKeyEnv: ALPHA_KEY
+        api: openai-completions
+        baseURL: https://alpha.example
+        models:
+          - id: shared-model
+            name: Shared Model
+      beta:
+        displayName: Beta Display
+        apiKeyEnv: BETA_KEY
+        api: openai-completions
+        baseURL: https://beta.example/v1
+        models:
+          - id: shared-model
+            name: Shared Model
+`)
+	writeDSHCredentials(t, home, "refs:\n  ALPHA_KEY: token-alpha\n  BETA_KEY: token-beta\n")
+	snap, err := (&source{}).Load(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Models) != 2 {
+		t.Fatalf("models = %#v", snap.Models)
+	}
+	byID := map[string]core.Model{}
+	for _, m := range snap.Models {
+		byID[m.ID] = m
+	}
+	alpha, okA := byID["alpha-shared-model"]
+	beta, okB := byID["beta-shared-model"]
+	if !okA || !okB {
+		t.Fatalf("model ids must use site prefix, got %#v", snap.Models)
+	}
+	if alpha.Name != "alpha-Shared Model" || beta.Name != "beta-Shared Model" {
+		t.Fatalf("display names must carry site prefix too: %q / %q", alpha.Name, beta.Name)
+	}
+	routeA, okA := snap.Routes["alpha-shared-model"]
+	routeB, okB := snap.Routes["beta-shared-model"]
+	if !okA || !okB {
+		t.Fatalf("routes must be keyed by qualified id: %#v", snap.Routes)
+	}
+	if routeA.UpstreamModel != "shared-model" || routeB.UpstreamModel != "shared-model" {
+		t.Fatalf("upstream model ids must stay unqualified: %#v / %#v", routeA, routeB)
+	}
+	if routeA.Endpoint.BaseURL != "https://alpha.example" || routeA.Endpoint.APIKey != "token-alpha" ||
+		routeB.Endpoint.BaseURL != "https://beta.example/v1" || routeB.Endpoint.APIKey != "token-beta" {
+		t.Fatalf("per-site endpoints wrong: %#v / %#v", routeA, routeB)
+	}
+	if routeA.Endpoint.Protocol != localagent.ProtocolOpenAIChat || routeB.Endpoint.Protocol != localagent.ProtocolOpenAIChat {
+		t.Fatalf("per-site protocols wrong: %#v / %#v", routeA, routeB)
+	}
+	if snap.Account != "alpha, beta" {
+		t.Fatalf("account = %q", snap.Account)
+	}
+	details := ""
+	for _, d := range snap.Details {
+		details += d.Label + "=" + d.Value + ";"
+		for _, secret := range []string{"token-alpha", "token-beta"} {
+			if strings.Contains(d.Value, secret) {
+				t.Fatalf("details leaked secret %q: %#v", secret, snap.Details)
+			}
+		}
+	}
+	for _, want := range []string{
+		"模型数=2", "DSH 路由=alpha, beta",
+		"站点 alpha 上游=https://alpha.example", "站点 alpha 凭据引用=ALPHA_KEY",
+		"站点 beta 上游=https://beta.example", "站点 beta 凭据引用=BETA_KEY",
+	} {
+		if !strings.Contains(details, want) {
+			t.Fatalf("details missing %q: %q", want, details)
+		}
+	}
+}
+
+func TestSourceMultiSiteRejectsQualifiedModelIDCollision(t *testing.T) {
+	home := writeDSHConfig(t, `
+- name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      a:
+        apiKeyEnv: A_KEY
+        api: openai-completions
+        baseURL: https://a.example
+        models: [{id: b-c}]
+      a-b:
+        apiKeyEnv: AB_KEY
+        api: openai-completions
+        baseURL: https://ab.example
+        models: [{id: c}]
+`)
+	writeDSHCredentials(t, home, "refs:\n  A_KEY: token-a\n  AB_KEY: token-ab\n")
+	_, err := (&source{}).Load(context.Background())
+	var le *localagent.LoadError
+	if !errors.As(err, &le) || le.State != core.StateDegraded || !strings.Contains(le.Message, "冲突") {
+		t.Fatalf("collision error = %#v", err)
+	}
+	for _, d := range le.Details {
+		if strings.Contains(d.Value, "token-a") || strings.Contains(d.Value, "token-ab") {
+			t.Fatalf("collision details leaked tokens: %#v", le.Details)
+		}
+	}
+}
+
+func TestSourceMultiSiteResolvesEachCredential(t *testing.T) {
+	home := writeDSHConfig(t, `
+- name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      alpha:
+        apiKeyEnv: ALPHA_KEY
+        api: openai-completions
+        baseURL: https://alpha.example
+        models: [{id: m}]
+      beta:
+        apiKeyEnv: BETA_KEY
+        api: openai-completions
+        baseURL: https://beta.example
+        models: [{id: m}]
+`)
+	writeDSHCredentials(t, home, "refs:\n  ALPHA_KEY: token-alpha\n")
+	_, err := (&source{}).Load(context.Background())
+	var le *localagent.LoadError
+	if !errors.As(err, &le) || le.State != core.StateNeedsLogin || !strings.Contains(le.Message, "BETA_KEY") {
+		t.Fatalf("missing per-site credential error = %#v", err)
+	}
+	for _, d := range le.Details {
+		if strings.Contains(d.Value, "token-alpha") {
+			t.Fatalf("missing credential details leaked other site's token: %#v", le.Details)
+		}
+	}
 }
 
 func TestParseDSHRoutesSupportsInsertAndProviderRows(t *testing.T) {
@@ -403,11 +560,5 @@ func TestDSHParseErrorDoesNotLeakConfigValue(t *testing.T) {
 		if strings.Contains(d.Value, "SYNTHETIC_REVIEW_SECRET") {
 			t.Fatalf("raw YAML value leaked to detail: %#v", d)
 		}
-	}
-}
-
-func TestDSHCanonicalBaseURL(t *testing.T) {
-	if got := canonicalBaseURL("HTTPS://Router.Example/v1/"); got != "https://router.example/v1" {
-		t.Fatalf("canonicalBaseURL = %q", got)
 	}
 }

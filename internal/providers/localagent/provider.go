@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -56,12 +57,58 @@ type Endpoint struct {
 	Auth     AuthMode
 }
 
-// Snapshot 是一次完整配置读取的结果；Models 与 Details 在提交后不可变。
+// Route 把一个对外模型 ID 映射到服务它的上游端点与线上使用的模型 ID。
+type Route struct {
+	Endpoint      Endpoint
+	UpstreamModel string
+}
+
+// Snapshot 是一次完整配置读取的结果；Models、Routes 与 Details 在提交后不可变。
 type Snapshot struct {
 	Models   []core.Model
 	Endpoint Endpoint
-	Account  string
-	Details  []core.Detail
+	// Routes 按对外模型 ID 提供路由；非空时优先于单端点 Endpoint。
+	Routes  map[string]Route
+	Account string
+	Details []core.Detail
+}
+
+// secrets 返回快照中出现的全部凭据值，供状态与错误文本统一脱敏。
+func (s *Snapshot) secrets() []string {
+	var out []string
+	add := func(key string) {
+		if key == "" {
+			return
+		}
+		for _, existing := range out {
+			if existing == key {
+				return
+			}
+		}
+		out = append(out, key)
+	}
+	add(s.Endpoint.APIKey)
+	ids := make([]string, 0, len(s.Routes))
+	for id := range s.Routes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		add(s.Routes[id].Endpoint.APIKey)
+	}
+	return out
+}
+
+// routeFor 返回对外模型 ID 对应的端点与上游模型 ID；没有多站点路由表时沿用单端点。
+func (s *Snapshot) routeFor(modelID string) (Endpoint, string, error) {
+	if len(s.Routes) == 0 {
+		return s.Endpoint, modelID, nil
+	}
+	route, ok := s.Routes[modelID]
+	if !ok {
+		return Endpoint{}, "", &core.Error{Code: core.CodeNotFound, Message: fmt.Sprintf("model not found in local configuration: %s", modelID)}
+	}
+	return route.Endpoint, route.UpstreamModel, nil
 }
 
 // Source 读取和管理一个本地应用的模型配置，并负责解释其状态错误。
@@ -233,16 +280,17 @@ func (p *Provider) reload(ctx context.Context) (*Snapshot, error) {
 		return nil, err
 	}
 	snap, err := p.source.Load(ctx)
+	snapSecrets := snap.secrets()
 	if err != nil {
 		// A canceled caller must not turn an otherwise healthy status into degraded.
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		return nil, p.recordLoadError(err, snap.Details, snap.Endpoint.APIKey)
+		return nil, p.recordLoadError(err, snap.Details, snapSecrets...)
 	}
 	if err := validateSnapshot(snap); err != nil {
-		message := sanitizeKeys(err.Error(), p.currentAPIKey(), snap.Endpoint.APIKey)
-		p.recordFailure(core.StateDegraded, message, snap.Details, snap.Endpoint.APIKey)
+		message := sanitizeKeys(err.Error(), append(p.currentSecrets(), snapSecrets...)...)
+		p.recordFailure(core.StateDegraded, message, snap.Details, snapSecrets...)
 		return nil, &core.Error{Code: core.CodeUnsupported, Message: message, Cause: err}
 	}
 	p.mu.Lock()
@@ -252,18 +300,18 @@ func (p *Provider) reload(ctx context.Context) (*Snapshot, error) {
 	}
 	copySnap := snap
 	copySnap.Models = cloneModels(snap.Models)
-	cleanDetails := sanitizeDetails(snap.Details, snap.Endpoint.APIKey)
+	cleanDetails := sanitizeDetails(snap.Details, snapSecrets...)
 	copySnap.Details = cleanDetails
 	p.snapshot = &copySnap
 	p.state = core.StateReady
 	p.message = ""
-	p.account = sanitizeText(snap.Account, snap.Endpoint.APIKey)
+	p.account = sanitizeText(snap.Account, snapSecrets...)
 	p.details = append([]core.Detail(nil), cleanDetails...)
 	p.mu.Unlock()
 	return &copySnap, nil
 }
 
-func (p *Provider) recordLoadError(err error, fallbackDetails []core.Detail, newSecret string) error {
+func (p *Provider) recordLoadError(err error, fallbackDetails []core.Detail, newSecrets ...string) error {
 	state := core.StateDegraded
 	message := err.Error()
 	details := fallbackDetails
@@ -279,8 +327,8 @@ func (p *Provider) recordLoadError(err error, fallbackDetails []core.Detail, new
 			details = le.Details
 		}
 	}
-	message = sanitizeKeys(message, p.currentAPIKey(), newSecret)
-	p.recordFailure(state, message, details, newSecret)
+	message = sanitizeKeys(message, append(p.currentSecrets(), newSecrets...)...)
+	p.recordFailure(state, message, details, newSecrets...)
 	code := core.CodeUpstreamUnavailable
 	if le != nil && le.Code != "" {
 		code = le.Code
@@ -299,7 +347,7 @@ func (p *Provider) recordLoadError(err error, fallbackDetails []core.Detail, new
 	return &core.Error{Code: code, Message: message, Cause: cause}
 }
 
-func (p *Provider) recordFailure(state core.State, message string, details []core.Detail, newSecret string) {
+func (p *Provider) recordFailure(state core.State, message string, details []core.Detail, newSecrets ...string) {
 	if state == "" {
 		state = core.StateDegraded
 	}
@@ -311,45 +359,46 @@ func (p *Provider) recordFailure(state core.State, message string, details []cor
 		p.mu.Unlock()
 		return
 	}
-	secret := ""
+	secrets := append([]string(nil), newSecrets...)
 	if p.snapshot != nil {
-		secret = p.snapshot.Endpoint.APIKey
+		secrets = append(secrets, p.snapshot.secrets()...)
 	}
-	message = sanitizeKeys(message, secret, newSecret)
+	message = sanitizeKeys(message, secrets...)
 	p.snapshot = nil
 	p.state = state
 	p.message = truncateText(message)
 	p.account = ""
-	p.details = append([]core.Detail(nil), sanitizeDetails(details, secret, newSecret)...)
+	p.details = append([]core.Detail(nil), sanitizeDetails(details, secrets...)...)
 	p.mu.Unlock()
 }
 
-func (p *Provider) currentAPIKey() string {
+func (p *Provider) currentSecrets() []string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	if p.snapshot == nil {
-		return ""
+		return nil
 	}
-	return p.snapshot.Endpoint.APIKey
+	return p.snapshot.secrets()
 }
 
-func validateSnapshot(snap Snapshot) error {
-	switch snap.Endpoint.Protocol {
+func validateEndpoint(endpoint Endpoint) error {
+	switch endpoint.Protocol {
 	case ProtocolOpenAIChat, ProtocolAnthropic, ProtocolResponses:
 	default:
-		return fmt.Errorf("unsupported upstream protocol %q", snap.Endpoint.Protocol)
+		return fmt.Errorf("unsupported upstream protocol %q", endpoint.Protocol)
 	}
-	if strings.TrimSpace(snap.Endpoint.BaseURL) == "" {
+	if strings.TrimSpace(endpoint.BaseURL) == "" {
 		return errors.New("upstream base URL is empty")
 	}
-	if _, err := upstreamURL(snap.Endpoint.Protocol, snap.Endpoint.BaseURL); err != nil {
+	if _, err := upstreamURL(endpoint.Protocol, endpoint.BaseURL); err != nil {
 		return err
 	}
-	if len(snap.Models) == 0 {
-		return errors.New("local configuration has no chat models")
-	}
-	seen := make(map[string]bool, len(snap.Models))
-	for _, m := range snap.Models {
+	return nil
+}
+
+func validateModelIDs(models []core.Model) error {
+	seen := make(map[string]bool, len(models))
+	for _, m := range models {
 		if strings.TrimSpace(m.ID) == "" {
 			return errors.New("local configuration contains a model with an empty id")
 		}
@@ -357,6 +406,39 @@ func validateSnapshot(snap Snapshot) error {
 			return fmt.Errorf("local configuration contains duplicate model %q", m.ID)
 		}
 		seen[m.ID] = true
+	}
+	return nil
+}
+
+func validateSnapshot(snap Snapshot) error {
+	if len(snap.Models) == 0 {
+		return errors.New("local configuration has no chat models")
+	}
+	if len(snap.Routes) == 0 {
+		if err := validateEndpoint(snap.Endpoint); err != nil {
+			return err
+		}
+		return validateModelIDs(snap.Models)
+	}
+	if err := validateModelIDs(snap.Models); err != nil {
+		return err
+	}
+	seen := make(map[string]bool, len(snap.Models))
+	for _, m := range snap.Models {
+		seen[m.ID] = true
+		route, ok := snap.Routes[m.ID]
+		if !ok {
+			return fmt.Errorf("local configuration has no route for model %q", m.ID)
+		}
+		if strings.TrimSpace(route.UpstreamModel) == "" {
+			return fmt.Errorf("local configuration has an empty upstream model for %q", m.ID)
+		}
+		if err := validateEndpoint(route.Endpoint); err != nil {
+			return fmt.Errorf("model %q: %w", m.ID, err)
+		}
+	}
+	if len(snap.Routes) != len(seen) {
+		return errors.New("local configuration has routes for unknown models")
 	}
 	return nil
 }
@@ -379,7 +461,11 @@ func (p *Provider) Chat(ctx context.Context, req core.ChatRequest, emit core.Eve
 			return err
 		}
 	}
-	endpoint := snap.Endpoint
+	endpoint, upstreamModel, err := snap.routeFor(req.Model)
+	if err != nil {
+		return err
+	}
+	req.Model = upstreamModel
 	target, err := upstreamURL(endpoint.Protocol, endpoint.BaseURL)
 	if err != nil {
 		return &core.Error{Code: core.CodeInvalidRequest, Message: err.Error(), Cause: err}
@@ -421,17 +507,17 @@ func (p *Provider) Chat(ctx context.Context, req core.ChatRequest, emit core.Eve
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return upstreamRequestError(endpoint, err)
+		return upstreamRequestError(endpoint, err, snap.secrets()...)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return upstreamHTTPError(endpoint, response)
+		return upstreamHTTPError(endpoint, response, snap.secrets()...)
 	}
 	mediaType, _, mediaErr := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if mediaErr != nil || !strings.EqualFold(mediaType, "text/event-stream") {
 		return &core.Error{
 			Code:    core.CodeUpstreamUnavailable,
-			Message: sanitizeText(fmt.Sprintf("%s upstream returned Content-Type %q instead of text/event-stream", endpoint.Protocol, response.Header.Get("Content-Type")), endpoint.APIKey),
+			Message: sanitizeText(fmt.Sprintf("%s upstream returned Content-Type %q instead of text/event-stream", endpoint.Protocol, response.Header.Get("Content-Type")), snap.secrets()...),
 		}
 	}
 	var emitErr error
@@ -449,7 +535,7 @@ func (p *Provider) Chat(ctx context.Context, req core.ChatRequest, emit core.Eve
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return normalizeDecodeError(err, endpoint)
+		return normalizeDecodeError(err, endpoint, snap.secrets()...)
 	}
 	if emitErr != nil {
 		return emitErr
@@ -457,22 +543,22 @@ func (p *Provider) Chat(ctx context.Context, req core.ChatRequest, emit core.Eve
 	return nil
 }
 
-func normalizeDecodeError(err error, endpoint Endpoint) error {
+func normalizeDecodeError(err error, endpoint Endpoint, secrets ...string) error {
 	var ce *core.Error
 	if errors.As(err, &ce) {
 		clean := *ce
-		clean.Message = sanitizeText(ce.Message, endpoint.APIKey)
+		clean.Message = sanitizeText(ce.Message, secrets...)
 		clean.Cause = ce
 		return &clean
 	}
 	return &core.Error{
 		Code:    core.CodeUpstreamUnavailable,
-		Message: sanitizeText(string(endpoint.Protocol)+" upstream stream failed: "+err.Error(), endpoint.APIKey),
+		Message: sanitizeText(string(endpoint.Protocol)+" upstream stream failed: "+err.Error(), secrets...),
 		Cause:   err,
 	}
 }
 
-func upstreamRequestError(endpoint Endpoint, err error) error {
+func upstreamRequestError(endpoint Endpoint, err error, secrets ...string) error {
 	root := err
 	for root != nil {
 		var urlErr *url.Error
@@ -488,7 +574,7 @@ func upstreamRequestError(endpoint Endpoint, err error) error {
 	}
 	return &core.Error{
 		Code:    core.CodeUpstreamUnavailable,
-		Message: sanitizeText(string(endpoint.Protocol)+" upstream request failed: "+message, endpoint.APIKey),
+		Message: sanitizeText(string(endpoint.Protocol)+" upstream request failed: "+message, secrets...),
 		Cause:   err,
 	}
 }
@@ -531,13 +617,13 @@ func upstreamURL(protocol Protocol, base string) (string, error) {
 	return u.String(), nil
 }
 
-func upstreamHTTPError(endpoint Endpoint, response *http.Response) error {
+func upstreamHTTPError(endpoint Endpoint, response *http.Response, secrets ...string) error {
 	data, _ := io.ReadAll(io.LimitReader(response.Body, maxUpstreamBodyBytes))
 	message := extractErrorMessage(data)
 	if message == "" {
 		message = http.StatusText(response.StatusCode)
 	}
-	message = sanitizeText(message, endpoint.APIKey)
+	message = sanitizeText(message, secrets...)
 	return &core.Error{
 		Code:    httpStatusErrorCode(response.StatusCode),
 		Message: fmt.Sprintf("%s upstream returned HTTP %d: %s", endpoint.Protocol, response.StatusCode, message),
@@ -588,8 +674,8 @@ func sanitizeDetails(details []core.Detail, secrets ...string) []core.Detail {
 	return out
 }
 
-func sanitizeText(s, secret string) string {
-	return sanitizeKeys(s, secret)
+func sanitizeText(s string, secrets ...string) string {
+	return sanitizeKeys(s, secrets...)
 }
 
 func sanitizeKeys(s string, secrets ...string) string {

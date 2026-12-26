@@ -697,3 +697,196 @@ func TestProviderConcurrentWarmAndModels(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func multiRouteSnapshot(baseA, baseB string) Snapshot {
+	return Snapshot{
+		Models: []core.Model{
+			{ID: "site-a-shared-model", Name: "site-a-shared-model", Capabilities: core.ModelCapabilities{Tools: true}},
+			{ID: "site-b-shared-model", Name: "site-b-shared-model", Capabilities: core.ModelCapabilities{Images: true}},
+		},
+		Routes: map[string]Route{
+			"site-a-shared-model": {
+				Endpoint:      Endpoint{Protocol: ProtocolOpenAIChat, BaseURL: baseA, APIKey: "secret-a-key"},
+				UpstreamModel: "shared-model-a",
+			},
+			"site-b-shared-model": {
+				Endpoint:      Endpoint{Protocol: ProtocolOpenAIChat, BaseURL: baseB, APIKey: "secret-b-key"},
+				UpstreamModel: "shared-model-b",
+			},
+		},
+		Account: "site-a, site-b",
+		Details: []core.Detail{{Label: "站点", Value: "site-a, site-b"}},
+	}
+}
+
+func TestProviderRoutesEachModelToItsSiteEndpoint(t *testing.T) {
+	type call struct {
+		site, auth, model string
+	}
+	var mu sync.Mutex
+	var calls []call
+	handler := func(site string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read %s body: %v", site, err)
+				return
+			}
+			var decoded struct {
+				Model string `json:"model"`
+			}
+			if err := json.Unmarshal(body, &decoded); err != nil {
+				t.Errorf("decode %s body: %v", site, err)
+			}
+			mu.Lock()
+			calls = append(calls, call{site: site, auth: r.Header.Get("Authorization"), model: decoded.Model})
+			mu.Unlock()
+			streamBody(w, "data: {\"id\":\"c1\",\"model\":\""+decoded.Model+"\",\"choices\":[{\"delta\":{\"content\":\""+site+"\"}}]}\n\n"+
+				"data: {\"id\":\"c1\",\"model\":\""+decoded.Model+"\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"+
+				"data: [DONE]\n\n", "")
+		}
+	}
+	srvA := httptest.NewServer(handler("a"))
+	defer srvA.Close()
+	srvB := httptest.NewServer(handler("b"))
+	defer srvB.Close()
+
+	p := New(core.Meta{ID: "dsh"}, nil, &testSource{snap: multiRouteSnapshot(srvA.URL, srvB.URL)})
+	if err := p.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := p.Status(context.Background()); st.State != core.StateReady || st.Account != "site-a, site-b" {
+		t.Fatalf("status = %#v", st)
+	}
+	cat, err := p.Models(context.Background())
+	if err != nil || len(cat.Models) != 2 || cat.Models[0].ID != "site-a-shared-model" || cat.Models[1].ID != "site-b-shared-model" {
+		t.Fatalf("catalog = %#v, err=%v", cat, err)
+	}
+
+	cases := []struct {
+		model     string
+		wantSite  string
+		wantAuth  string
+		wantModel string
+		wantCalls int
+	}{
+		{"site-a-shared-model", "a", "Bearer secret-a-key", "shared-model-a", 1},
+		{"site-b-shared-model", "b", "Bearer secret-b-key", "shared-model-b", 2},
+	}
+	for _, tc := range cases {
+		var text strings.Builder
+		err := p.Chat(context.Background(), core.ChatRequest{Model: tc.model}, func(e core.StreamEvent) error {
+			if e.Kind == core.EventTextDelta {
+				text.WriteString(e.Text)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("chat %s: %v", tc.model, err)
+		}
+		if text.String() != tc.wantSite {
+			t.Fatalf("chat %s text = %q, want %q", tc.model, text.String(), tc.wantSite)
+		}
+		mu.Lock()
+		gotCalls := append([]call(nil), calls...)
+		mu.Unlock()
+		if len(gotCalls) != tc.wantCalls {
+			t.Fatalf("chat %s calls = %#v, want %d", tc.model, gotCalls, tc.wantCalls)
+		}
+		last := gotCalls[len(gotCalls)-1]
+		if last.site != tc.wantSite || last.auth != tc.wantAuth || last.model != tc.wantModel {
+			t.Fatalf("chat %s routed to %#v, want site=%s auth=%s model=%s", tc.model, last, tc.wantSite, tc.wantAuth, tc.wantModel)
+		}
+	}
+
+	before := len(calls)
+	err = p.Chat(context.Background(), core.ChatRequest{Model: "site-a-missing"}, func(core.StreamEvent) error { return nil })
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != core.CodeNotFound {
+		t.Fatalf("unknown model error = %#v", err)
+	}
+	if len(calls) != before {
+		t.Fatalf("unknown model dispatched an upstream request: %#v", calls)
+	}
+}
+
+func TestProviderSanitizesEveryRouteSecret(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"bad secret-a-key and secret-b-key"}}`)
+	}))
+	defer srv.Close()
+	snap := multiRouteSnapshot(srv.URL, srv.URL)
+	snap.Details = append(snap.Details, core.Detail{Label: "调试", Value: "raw secret-a-key raw secret-b-key"})
+	p := New(core.Meta{ID: "dsh"}, srv.Client(), &testSource{snap: snap})
+	if err := p.Warm(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range []core.Status{p.Status(context.Background())} {
+		all := st.Message
+		for _, d := range st.Details {
+			all += d.Label + d.Value
+		}
+		for _, secret := range []string{"secret-a-key", "secret-b-key"} {
+			if strings.Contains(all, secret) {
+				t.Fatalf("status leaked %q: %#v", secret, st)
+			}
+		}
+	}
+	err := p.Chat(context.Background(), core.ChatRequest{Model: "site-b-shared-model"}, func(core.StreamEvent) error { return nil })
+	if err == nil {
+		t.Fatal("expected upstream error")
+	}
+	for _, secret := range []string{"secret-a-key", "secret-b-key"} {
+		if strings.Contains(err.Error(), secret) || strings.Contains(p.Status(context.Background()).Message, secret) {
+			t.Fatalf("error/status leaked %q: %v / %#v", secret, err, p.Status(context.Background()))
+		}
+	}
+}
+
+func TestProviderRejectsInvalidRoutes(t *testing.T) {
+	validEndpoint := Endpoint{Protocol: ProtocolOpenAIChat, BaseURL: "http://127.0.0.1:1", APIKey: "k"}
+	base := func() Snapshot {
+		return Snapshot{
+			Models: []core.Model{{ID: "site-a-m1"}},
+			Routes: map[string]Route{
+				"site-a-m1": {Endpoint: validEndpoint, UpstreamModel: "m1"},
+			},
+		}
+	}
+	cases := map[string]func(*Snapshot){
+		"missing route": func(s *Snapshot) { delete(s.Routes, "site-a-m1") },
+		"extra route": func(s *Snapshot) {
+			s.Routes["site-b-extra"] = Route{Endpoint: validEndpoint, UpstreamModel: "extra"}
+		},
+		"empty upstream model": func(s *Snapshot) {
+			s.Routes["site-a-m1"] = Route{Endpoint: validEndpoint}
+		},
+		"invalid endpoint URL": func(s *Snapshot) {
+			ep := validEndpoint
+			ep.BaseURL = "not-a-url"
+			s.Routes["site-a-m1"] = Route{Endpoint: ep, UpstreamModel: "m1"}
+		},
+		"unsupported endpoint protocol": func(s *Snapshot) {
+			ep := validEndpoint
+			ep.Protocol = "unknown"
+			s.Routes["site-a-m1"] = Route{Endpoint: ep, UpstreamModel: "m1"}
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			snap := base()
+			mutate(&snap)
+			p := New(core.Meta{ID: "dsh"}, nil, &testSource{snap: snap})
+			err := p.Warm(context.Background())
+			var ce *core.Error
+			if !errors.As(err, &ce) || ce.Code != core.CodeUnsupported {
+				t.Fatalf("Warm error = %#v", err)
+			}
+			if st := p.Status(context.Background()); st.State != core.StateDegraded || st.Message == "" {
+				t.Fatalf("status = %#v", st)
+			}
+		})
+	}
+}

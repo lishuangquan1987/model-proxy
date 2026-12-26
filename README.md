@@ -2,7 +2,7 @@
 
 把本机已登录应用的模型，暴露成 **OpenAI / Anthropic 兼容**接口，供其他 Agent 使用。
 
-> 当前处于**实现阶段**：M1+M2 数据面（OpenAI/Anthropic 协议、WorkBuddy provider、Gin 服务与消耗统计）和软件更新基础设施（签名更新源、更新 API、发布流水线）已实现；M3 桌面主窗口/设置页/应用内更新接线已落地并经两轮独立审查合并（Provider 启停等其余管理端点待后续增量）。已发布 `v0.1.0`、`v0.2.0`、`v0.2.1`、`v0.2.2`、`v0.2.3`、`v0.2.4`；Windows 安装版已完成 v0.2.2→v0.2.3 的自动检查→镜像下载→Ed25519 验签→替换→重启与失败回滚 E2E，以及 v0.2.2→v0.2.4 的真实更新窗口按钮链路和托盘/设置/主题交互验证（开源 Pillow+Win32 系统输入，非 CUA；详见 [软件更新](docs/design/updates.md) §12/§13）。真实 Claude Code 多轮工具调用通过；默认 adaptive thinking 未映射、非空 thinking signature 往返未验证（见 [核心接口](docs/design/interfaces.md) §8），协议兼容问题本轮按要求未继续验证。**本地智能体 provider（`dsh`、`claude-code`、`codex`）已实现并通过当前本机配置的真实模型列表、流式/非流式与工具调用 E2E；该分支功能尚未发布为安装版**，见 [本地智能体 provider](docs/design/providers/local-agents.md)。2026-12-26 增量：新配置默认监听 `0.0.0.0`，全新配置首次以非回环地址启动自动生成访问令牌（设置页可复制）；Provider 详情新增按需“模型”只读列表。这两项也未发布为安装版。
+> 当前处于**实现阶段**：M1+M2 数据面（OpenAI/Anthropic 协议、WorkBuddy provider、Gin 服务与消耗统计）和软件更新基础设施（签名更新源、更新 API、发布流水线）已实现；M3 桌面主窗口/设置页/应用内更新接线已落地并经两轮独立审查合并（Provider 启停等其余管理端点待后续增量）。已发布 `v0.1.0`、`v0.2.0`、`v0.2.1`、`v0.2.2`、`v0.2.3`、`v0.2.4`；Windows 安装版已完成 v0.2.2→v0.2.3 的自动检查→镜像下载→Ed25519 验签→替换→重启与失败回滚 E2E，以及 v0.2.2→v0.2.4 的真实更新窗口按钮链路和托盘/设置/主题交互验证（开源 Pillow+Win32 系统输入，非 CUA；详见 [软件更新](docs/design/updates.md) §12/§13）。真实 Claude Code 多轮工具调用通过；默认 adaptive thinking 未映射、非空 thinking signature 往返未验证（见 [核心接口](docs/design/interfaces.md) §8），协议兼容问题本轮按要求未继续验证。**本地智能体 provider（`dsh`、`claude-code`、`codex`）已实现并通过当前本机配置的真实模型列表、流式/非流式与工具调用 E2E；该分支功能尚未发布为安装版**，见 [本地智能体 provider](docs/design/providers/local-agents.md)。2026-12-26 增量：新配置默认监听 `0.0.0.0`，全新配置首次以非回环地址启动自动生成访问令牌（设置页可复制）；Provider 详情新增按需“模型”只读列表。这两项也未发布为安装版。`dsh` provider 已支持多站点，配置多个站点时模型以 `<站点>-<模型>` 显示和调用（单站点保持原名），同样未发布为安装版。
 
 ## 它解决什么问题
 
