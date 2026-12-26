@@ -354,6 +354,7 @@ func (a *App) providerPage(t *mgo.Theme) {
 		mgo.Column().Style(style.Width(style.Fill), style.Padding(t.Space(6)), style.Gap(t.Space(4))).Children(func() {
 			mgo.Dynamic(func() {
 				_ = a.stateRev.Get()
+				_ = a.providerID.Get()
 				p, ok := a.findProvider()
 				if !ok {
 					if !a.stateLoaded && a.stateErr != "" {
@@ -382,7 +383,7 @@ func (a *App) providerPage(t *mgo.Theme) {
 				ant.Tabs(a.providerTab, []ant.TabItem{ant.Tab("概览"), ant.Tab("模型"), ant.Tab("接入")},
 					ant.TabsSize(ant.Small), ant.TabsOnChange(func(tab int) {
 						if tab == 1 {
-							a.loadProviderModels(p.ID)
+							a.loadProviderModels(a.providerID.Peek())
 						}
 					}))
 				mgo.DynamicOn(a.providerTab.Get, func(tab int) {

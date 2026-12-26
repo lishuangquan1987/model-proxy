@@ -12,6 +12,8 @@ import (
 	"time"
 
 	mgo "github.com/egoist/mygo/ui"
+
+	"github.com/lishuangquan/model-proxy/internal/core"
 )
 
 const testProviderModelsJSON = `{
@@ -304,4 +306,43 @@ func TestProviderModelsLeavingPageInvalidatesInFlight(t *testing.T) {
 		t.Fatalf("late response survived leaving provider page: for=%q loaded=%v loading=%v models=%+v",
 			a.modelsFor, a.modelsLoaded, a.modelsLoading, a.modelsData.Models)
 	}
+}
+
+func TestProviderModelsTabUsesCurrentProviderAfterSwitch(t *testing.T) {
+	requested := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/providers/workbuddy/models":
+			requested <- "workbuddy"
+			_, _ = w.Write([]byte(testProviderModelsJSON))
+		case "/api/providers/dsh/models":
+			requested <- "dsh"
+			_, _ = w.Write([]byte(`{"models":[{"id":"dsh-model","name":"DSH Model"}],"source":"live","fetchedAt":"2026-12-26T03:00:00Z"}`))
+		}
+	}))
+	defer srv.Close()
+
+	a := newTestUI(t)
+	a.state.Providers = append(a.state.Providers, providerState{
+		ID: "dsh", Enabled: true, Status: core.Status{State: core.StateReady},
+	})
+	a.client = newAPIClient(srv.URL, func() string { return "" })
+	a.ctx = context.Background()
+	tt, pending := newModelsTester(t, a)
+	a.openProvider("workbuddy")
+	tt.Frame()
+	a.openProvider("dsh")
+	tt.Frame()
+	if err := tt.Click("模型"); err != nil {
+		t.Fatalf("click models tab after provider switch: %v", err)
+	}
+	drainQueuedUI(t, tt, pending)
+	if len(requested) == 0 {
+		t.Fatal("model tab did not request any provider")
+	}
+	if got := <-requested; got != "dsh" {
+		t.Fatalf("model tab requested %q after switch, want dsh", got)
+	}
+	containsAll(t, tt.Texts(), "模型列表（1）", "dsh-model", "DSH Model")
 }
