@@ -35,6 +35,16 @@ type providerModelCapabilities struct {
 	Efforts   []string `json:"efforts"`
 }
 
+func (a *App) resetProviderModels() {
+	a.modelsGen++
+	a.modelsFor = ""
+	a.modelsLoaded = false
+	a.modelsLoading = false
+	a.modelsErr = ""
+	a.modelsData = providerModelsView{}
+	a.modelsRev.Set(a.modelsRev.Peek() + 1)
+}
+
 func (a *App) requestProviderModels(id string) {
 	if a.ctx == nil || id == "" {
 		return

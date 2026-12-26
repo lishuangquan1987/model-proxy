@@ -263,6 +263,9 @@ func (a *App) refreshState() {
 
 // navigate 切换主页面；统计/日志进入时拉取最新数据（状态由 2s 轮询刷新）。
 func (a *App) navigate(page string) {
+	if page != pageProvider && a.page.Peek() == pageProvider {
+		a.resetProviderModels()
+	}
 	a.page.Set(page)
 	switch page {
 	case pageUsage:
@@ -273,13 +276,7 @@ func (a *App) navigate(page string) {
 }
 
 func (a *App) openProvider(id string) {
-	a.modelsGen++
-	a.modelsFor = ""
-	a.modelsLoaded = false
-	a.modelsLoading = false
-	a.modelsErr = ""
-	a.modelsData = providerModelsView{}
-	a.modelsRev.Set(a.modelsRev.Peek() + 1)
+	a.resetProviderModels()
 	a.providerID.Set(id)
 	a.providerTab.Set(0)
 	a.page.Set(pageProvider)
