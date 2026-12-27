@@ -652,7 +652,7 @@ git diff --check
 
 ## 19. 第九轮续作交接（2026-12-27：新增 DeepSeek TUI / Qwen Code / OpenCode provider；全盘代码审查）
 
-> 状态：三个新 provider 已实现、文档已同步；新增 provider 的独立审查初轮提出 5 个 P2，已逐项修复并经原审查者只读复核**通过**。全盘代码审查初轮（7 个只读域）+ 原审查者两轮复核已完成：首轮修复发现 3 项 P1 回归（thinking 预算、TTFB、Windows usage 回滚）及多项 P2，均已修复并再次定向/全仓验证；7 位原审查者复核最终**全部通过，无未关闭的属实 P0/P1**（详见 §19.6、§19.7、§19.8、§19.9）。残余 P2 作为已知边界留档；提交/推送状态以本节最终记录和 `git log -1` 为准。
+> 状态：三个新 provider 已实现、文档已同步；新增 provider 的独立审查初轮提出 5 个 P2，已逐项修复并经原审查者只读复核**通过**。全盘代码审查初轮（7 个只读域）+ 原审查者两轮复核已完成：首轮修复发现 3 项 P1 回归（thinking 预算、TTFB、Windows usage 回滚）及多项 P2，均已修复并再次定向/全仓验证；7 位原审查者复核最终**全部通过，无未关闭的属实 P0/P1**（详见 §19.6、§19.7、§19.8、§19.9）。残余 P2 作为已知边界留档。本批代码与文档提交 **`fcb5a47`** 已成功推送 `origin/main`；本段状态补记随后作为 docs 提交追加推送，最终 HEAD 以 `git log -1` 为准。
 
 ### 19.1 设计与实现范围
 
@@ -747,3 +747,10 @@ git diff --check
   - `review-usage-updates-tokens`：**通过**，Windows usage 回滚 P1 已在真实 Windows 用生产打开函数验证关闭，无新 P0/P1。
   - `review-ui-cmd`：**通过**，3 项 P2 修复有效（含真实不可取消 handler 集成验证），无新 P0/P1。
 - 非阻断建议/残余边界（不要求本轮）：`CountInput` 对历史 `PartThinking.Thinking.Data` 未计（输出已计，`usage.md` 标明输出估算口径）；`EventRedactedThinking` 首 token 分支只有 overlay 验证、仓库缺独立用例；空 redacted 非流式 sink 未直接单测；wire 参数范围、64 KiB 400 窗口与 localagent 未知模型零上游调用缺独立测试；`gateway.Service.Chat → wire` 的 AllowedEfforts 端到端测试缺；上述均已留档，不影响本轮无 P0/P1 结论。
+
+### 19.10 提交与推送（2026-12-27）
+
+- 提交 `fcb5a47`（`fix: resolve full-code review findings across gateway and providers`，47 files changed）：包含首轮全盘审查修复、第二轮复核修复、设计文档及本节交接记录。
+- `git push origin main` 成功：`bb92302..fcb5a47  main -> main`；本地 HEAD 与 `origin/main` 均为 `fcb5a47568b1e431ccb9759805094a7e343fe760`。
+- 本段状态补记随后以独立 docs 提交追加并再次推送；不以补记提交本身作为本轮已复核的产品代码变更。
+- 用户本轮开始时 5678 实例 PID 18176 在 E2E 后已不在监听（非本会话停止/重启）；未发布安装版，未做真实桌面窗口 E2E。
