@@ -28,7 +28,7 @@
 - `/v1/responses`、embeddings、rerank（通过后续协议/可选接口扩展）；
 - 代替用户登录本地客户端（用户需先在本机登录一次）；
 - WorkBuddy 国际版（v1 只接入 WorkBuddy 国内版，国际版后续再支持）。
-- 不启动 DSH / Claude Code / Codex CLI，不借用它们的本地工具、文件访问或会话；不读取 OAuth / 订阅登录态。
+- 不启动 DSH / Claude Code / Codex / DeepSeek TUI / Qwen Code / OpenCode CLI，不借用它们的本地工具、文件访问或会话；不读取 OAuth / 订阅登录态。
 
 ## 2. 形态与技术栈
 
@@ -44,8 +44,12 @@
 │                     ├─ /workbuddy/v1/*      数据面           │
 │                     ├─ /dsh/v1/*            本地智能体       │
 │                     ├─ /claude-code/v1/*    本地智能体       │
-│                     └─ /codex/v1/*          本地智能体       │
-│  Provider 注册表：workbuddy、dsh、claude-code、codex         │
+│                     ├─ /codex/v1/*          本地智能体       │
+│                     ├─ /deepseek/v1/*       本地智能体       │
+│                     ├─ /qwen/v1/*           本地智能体       │
+│                     └─ /opencode/v1/*       本地智能体       │
+│  Provider 注册表：workbuddy、dsh、claude-code、codex、       │
+│                   deepseek、qwen、opencode                  │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -86,8 +90,8 @@ http://127.0.0.1:5678/{provider}/v1/*         标准协议入口
 
 客户端配置：
 
-- OpenAI SDK：`base_url = http://127.0.0.1:5678/{provider}/v1`（例如 `workbuddy`、`dsh`、`codex`）
-- Anthropic SDK / Claude Code：`ANTHROPIC_BASE_URL = http://127.0.0.1:5678/{provider}`（例如 `workbuddy`、`claude-code`）
+- OpenAI SDK：`base_url = http://127.0.0.1:5678/{provider}/v1`（例如 `workbuddy`、`dsh`、`codex`、`deepseek`、`qwen`、`opencode`）
+- Anthropic SDK / Claude Code：`ANTHROPIC_BASE_URL = http://127.0.0.1:5678/{provider}`（例如 `workbuddy`、`claude-code`、`opencode`）
 - 客户端凭据：新配置首次启动会生成 `server.apiKey`，`api_key` / `ANTHROPIC_AUTH_TOKEN` 填该网关访问令牌（在设置页“复制访问令牌”）；仅显式回环监听、`server.apiKey` 为空且该 provider 未配置专属 `apiKey` 时才可填任意非空占位符（如 `sk-local`）。若为某 provider 单独配置了 `apiKey`，该 provider 数据面使用其专属 key（覆盖网关令牌）。
 
 v1 暂不支持 OpenAI `/v1/responses` 入站；以后作为新的 protocol 适配器加入，已有 provider 无需改动。注意上游适配是另一层：`codex` 当前使用 Responses 作为**上游**协议，经标准 OpenAI Chat Completions 或 Anthropic Messages 入站调用。
@@ -95,7 +99,7 @@ v1 暂不支持 OpenAI `/v1/responses` 入站；以后作为新的 protocol 适�
 ## 4. 访问控制与“免 Key”
 
 - 新配置默认监听 `0.0.0.0`（本机所有 IP）。全新数据目录首次以非回环地址启动时，运行时用 `crypto/rand` 生成 32 字节随机访问令牌，并在监听 bind 成功后原子写入 `server.apiKey`；设置页可“复制访问令牌”。已有配置中显式保存的 host 不改写，已有非回环空令牌配置仍拒绝启动，已有 loopback + 空令牌仍**不校验客户端 key**，实现“免 key”。很多 SDK 强制要求 `api_key` 非空，传入任何非空字符串都会被接受。详见本轮 [设计规格](../superpowers/specs/2026-12-26-default-lan-and-model-list-design.md)。
-- WorkBuddy 上游使用**本机登录态（token）**，由代理读取和刷新；`dsh`、`claude-code`、`codex` 使用它们各自配置中显式声明的 API 凭据（细节见 [本地智能体 provider](providers/local-agents.md)）。它们都只在进程内使用，不返回给客户端，也不写进日志或 Model Proxy 配置。
+- WorkBuddy 上游使用**本机登录态（token）**，由代理读取和刷新；`dsh`、`claude-code`、`codex`、`deepseek`、`qwen`、`opencode` 使用它们各自配置中显式声明的 API 凭据（细节见 [本地智能体 provider](providers/local-agents.md)）。它们都只在进程内使用，不返回给客户端，也不写进日志或 Model Proxy 配置。
 - `server.apiKey` 全局生效（可按 provider 可选覆盖）。`host` 非回环且 `apiKey` 为空时，**拒绝保存配置/启动**（A21）；只有全新配置首次非回环启动会自动生成一次令牌，后续任何已有配置都不自动补发。配置令牌后，校验覆盖 `/api/*`、`/healthz`、`/{provider}/v1/*`（控制台静态资源可放行），同时接受 `Authorization: Bearer <key>` 与 `x-api-key`。回环无鉴权时校验 `Host` 头仅允许 `localhost` / `127.0.0.1` / `[::1]` 防 DNS rebinding。
 - `/api/*`、`/healthz`、`/{provider}/v1/*` 及逃生口 `/v1/*` 均校验 `server.apiKey`；`providers.<id>.apiKey` 仅覆盖该 provider 的数据面（主端口与逃生口），不作用于 `/api/*` 与 `/healthz`。`server.apiKey` 非空时不再校验 `Host` 头（A21/A26）。
 - “免 key”不等于“免登录”：用户仍需在本机客户端登录一次；代理不会代替完成登录。
@@ -113,7 +117,7 @@ Gin 路由（薄）
                                   gateway service
                                   （provider 查找、模型别名/白名单、鉴权、能力校验、日志、错误映射）
                                     ↓ 只依赖 core.Provider
-                                  provider 实现（workbuddy、dsh、claude-code、codex）
+                                  provider 实现（workbuddy、dsh、claude-code、codex、deepseek、qwen、opencode）
 ```
 
 核心约束：
@@ -121,7 +125,7 @@ Gin 路由（薄）
 - `core` 不 import Gin、MyGo、`http.ResponseWriter` 或任何 provider 细节。
 - protocol 适配器不直接调用 provider，只调用 `core.Service`。
 - provider 不接触 HTTP 请求/响应对象，不负责对外协议格式。
-- 共享的 `wire/openai` 负责 `ChatRequest ⇄ OpenAI JSON`、`OpenAI SSE ⇄ StreamEvent`。`protocol/openai` 和 OpenAI 方言的上游 provider（如 WorkBuddy、DSH）复用它，不重复实现 SSE 解析。`wire/anthropic` 与 `wire/responses` 是上游 Messages / Responses 方言的独立编解码层，供 `claude-code`、`codex` 使用。
+- 共享的 `wire/openai` 负责 `ChatRequest ⇄ OpenAI JSON`、`OpenAI SSE ⇄ StreamEvent`。`protocol/openai` 和 OpenAI 方言的上游 provider（如 WorkBuddy、DSH、DeepSeek TUI、`qwen`/`opencode` 的 chat 路由）复用它，不重复实现 SSE 解析。`wire/anthropic` 与 `wire/responses` 是上游 Messages / Responses 方言的独立编解码层，供 `claude-code`、`codex`、`qwen`、`opencode` 的相应协议路由使用。
 
 | 层 | 职责 | 不负责 |
 | --- | --- | --- |
@@ -194,6 +198,9 @@ POST /workbuddy/v1/messages
     "dsh": { "enabled": true },
     "claude-code": { "enabled": true },
     "codex": { "enabled": true },
+    "deepseek": { "enabled": true },
+    "qwen": { "enabled": true },
+    "opencode": { "enabled": true },
     "manual": {
       "enabled": true,
       "type": "openai-completions",
@@ -223,7 +230,7 @@ POST /workbuddy/v1/messages
 - `aliases` 解决 Agent 硬编码 Claude 模型名的问题；按 provider 生效，在 service 层解析，日志同时记录请求模型与解析结果；响应 `model` 字段回显客户端请求模型名（含别名）。
 - `usage.retentionDays` 控制消耗记录与请求日志的保留天数，默认 90；`usage.enabled` 可关闭记录；`usage.debugDetails` 默认 false（见 `usage.md`）。
 - `providers.<id>` 是各 provider 自己的配置块（由 provider 解析），公共层只解释 `enabled`/`port`/`apiKey`/`candidate` 等通用字段；`Plugin.New` 收到的 `raw` 为去掉 `enabled` 后的该块。
-- 本地智能体 provider 可分别用 `providers.dsh.home/profile`、`providers.claude-code.configDir`、`providers.codex.home` 覆盖本地配置位置；这些字段不保存凭据。配置读取路径、上游协议、模型能力与范围限制见 [本地智能体 provider](providers/local-agents.md)。默认配置中四个内置 provider 均启用，旧配置加载时会补齐缺失项。
+- 本地智能体 provider 可分别用 `providers.dsh.home/profile`、`providers.claude-code.configDir`、`providers.codex.home`、`providers.deepseek.home/configPath`、`providers.qwen.configDir`、`providers.opencode.configPath/configDir/authFile` 覆盖本地配置位置；这些字段不保存凭据。配置读取路径、上游协议、模型能力与范围限制见 [本地智能体 provider](providers/local-agents.md)。默认配置中全部内置 provider（`workbuddy` 与六个本地智能体 provider）均启用，旧配置加载时会补齐缺失项。
 - `providers.<id>` 中非内置且带 `type` 的配置块声明一个上游 provider 实例：`type` 通过 `providers.Driver` 接口选择实现（`openai-completions`、`anthropic-messages`、`responses`；由 `internal/providers/compatible` 提供），`config` 是该实现的配置块（`baseURL`、`apiKey`、`auth`、`models`）；每个实例拥有自己的 `/<id>/v1/*` 入口与裸模型 ID。不是固定的 `custom` provider，详见 [配置声明型上游 provider](providers/configured.md)。阶段一仅支持配置文件，应用内管理 API/表单为下一增量。
 - 凭据（token、refresh token）只存于数据目录的私有缓存文件（POSIX 0600 文件 + 0700 目录；Windows 以 NTFS ACL 限制仅当前用户与 SYSTEM）或来自本机客户端；不写入主配置，不出现在管理 API 响应中。**例外**：用户手动填写并保存在 `config.json` 的 `providers.<id>.config.apiKey` 属于用户主动管理的上游配置，原子写文件权限 0600；`GET /api/config` 与任何管理响应一律脱敏为 `"****"`，数据面错误/状态/日志/用量不包含。
 - **配置热生效矩阵**（A22）：`models.*`、`server.apiKey`、`usage.*` 即时生效；`providers.<id>` 凭据相关字段重建该 provider（在途流按 10s 宽限）；`server.host/port` 的目标设计是先 bind 新地址成功再切换并关旧监听（失败保留旧端口）——**当前 M3 实现只持久化，运行中不重绑、保存时不 bind，需重启生效**（`/api/state` 始终报告实际绑定地址，见 [ui.md](ui.md) §6 注）；`ui.theme` 写入配置并由桌面 UI 立即应用；`ui.autoCheckUpdates` 是保留字段，实际自动检查偏好由 MyGo updater 插件的 `updater.json` 维护（见 [updates.md](updates.md) §9）；`data-dir` 仅启动读取；不监听外部手工改文件。**阶段一现状**：`PUT /api/config` 只应用 `server`、`usage`、`ui.theme`；`providers.*`（含配置声明型实例的 `config`）与 `models.*` 的写端点尚未实现，修改 `config.json` 后需重启；`Deps.CurrentConfig` 只是为后续热更新预留的读取接缝。上列 `providers.<id>` 凭据相关字段重建、别名编辑即时生效属于目标设计，不能视为已交付。
@@ -262,7 +269,7 @@ POST /workbuddy/v1/messages
 - **统计**：时间范围（今日 / 7 天 / 30 天 / 自定义）、按日趋势图（`ant.ChartPlot` 自绘输入/输出堆叠柱状图）、按 provider 与模型的排行表、本地计数口径（`heuristic-v1`）说明、导出 CSV；不计算金额。
 - **日志**：实时请求流水（SSE 推送，时间、provider、协议、请求模型/实际模型、输入输出 token、首字耗时、总耗时、状态、错误摘要）。默认只记录元数据，不记录 prompt 内容；调试明细默认关闭，开启后仅在内存环形缓冲保留最近 100 条脱敏摘要。
 - **设置**：端口、监听地址、访问令牌、数据目录、模型别名与启停、主题、软件更新、开机自启/托盘；`＋` 打开「发现的应用」抽屉/页。
-- **本地发现**：按 Kind 列出本机已安装的候选（例如 WorkBuddy 国内版），显示版本、状态与探测路径；`ready` 可一键启用，`needs_login` 提示先登录，仅发现未支持的显示“接入开发中”。发现本身不改变运行状态。当前 `dsh` / `claude-code` / `codex` 作为直接读取显式配置的 provider 默认登记，不属于这套自动发现的候选。
+- **本地发现**：按 Kind 列出本机已安装的候选（例如 WorkBuddy 国内版），显示版本、状态与探测路径；`ready` 可一键启用，`needs_login` 提示先登录，仅发现未支持的显示“接入开发中”。发现本身不改变运行状态。当前 `dsh` / `claude-code` / `codex` / `deepseek` / `qwen` / `opencode` 作为直接读取显式配置的 provider 默认登记，不属于这套自动发现的候选。
 - **Provider 详情页**：页签为概览 / 模型 / 接入 / 设置；展示 `Meta`、`Status`、`Details`；按钮根据可选接口 `Refresher`、`Diagnoser`、`Configurable` 动态出现。诊断信息包含凭据文件路径、格式（明文/加密）、Electron 路径等，不包含 token。
 
 > **M3 本轮落地状态（2026-12-25）**：主窗口壳（侧栏导航、网关状态、Provider 状态列表）、概览、统计（数字表）、日志（最近 200 条）、设置页（网关/用量/外观/数据目录/应用更新/关于）、Provider 只读概览与接入片段、主题切换、单实例（headless 也持锁但不聚焦）、托盘与关窗隐藏、退出优雅关闭、`setupUpdater()` 与 `UpdatesCard()` 接线已实现；Gateway 状态用实际绑定地址，轮询失败时侧栏显示连接失败；配置写入串行化。`ui.md` 中 Provider 启停与 10s draining 状态机、`/api/providers*` 管理端点、发现重新扫描、模型表/启停/别名、测试连通、Provider 配置表单、日志 SSE/debug、趋势图与 CSV 导出按钮尚未实现，属于后续 M3 增量，不能视为已交付。`ui.autoCheckUpdates` 为保留字段（实际偏好由 updater 插件维护），设置页更新卡片在开发构建下禁用自动检查/检查按钮。**2026-12-26 追加**：Provider 只读“模型”页签与 `GET /api/providers/{id}/models` 已落地；设置页可复制首次生成的网关访问令牌；默认监听改为 `0.0.0.0`。其余列表/开关/管理端点仍未实现。
@@ -287,7 +294,11 @@ internal/providers/workbuddy/ WorkBuddy 实现（v1 仅国内版）
 internal/providers/dsh/        DeepSeek Harness 配置读取与 provider
 internal/providers/claudecode/ Claude Code 配置读取与 provider
 internal/providers/codex/     Codex 配置读取与 provider
+internal/providers/deepseek/  DeepSeek TUI 配置读取与 provider
+internal/providers/qwen/      Qwen Code 配置读取与 provider
+internal/providers/opencode/  OpenCode 配置读取与 provider
 internal/providers/compatible/ 配置声明型上游的协议 Driver 实现（OpenAI/Anthropic/Responses）
+internal/jsonc/               JSONC 注释/尾逗号清理（Qwen/OpenCode 配置读取）
 internal/server/              Gin 路由、中间件、管理 API
 internal/ui/                  MyGo + mygo-antdesign 界面
 internal/store/               配置、日志、本地状态存取
@@ -322,6 +333,8 @@ docs/design/                  本目录
 **WorkBuddy 渠道校验护栏（2026-12-26）**：WorkBuddy CN 上游会对聊天正文中 `system`/`assistant` 等角色的长文本返回 `400 / code 11128`（“Illegal API invocation from an unapproved channel”）。`providers/workbuddy` 现在发送前把 `system`/`developer` 指令原样搬入首条 `user` 消息并留下中性 `system` 占位句；若仍命中 400/11128（且尚未发出任何流式事件），只重试一次，对仍被检查的文本加可见 ` · ` 分隔并拆开已实测短语，普通 `user` 文本、工具声明、`tool_calls` 参数与 `tool_result` 不改写。非渠道 400 不重试，重试仍失败按既有错误映射返回。详见 [WorkBuddy Provider](providers/workbuddy.md) §1。
 
 **配置声明型上游 provider（2026-12-26，阶段一）**：不新增固定的 `custom` provider；在 `internal/providers` 增加 `Driver` 接口与 `ResolveDynamic`，配置 `providers.<实例ID>.type` 选择一个实现、`config` 提供该实现的配置块（`baseURL`、`apiKey`、`auth`、`models`）。`internal/providers/compatible` 以三个独立 Driver 实现 `openai-completions` / `anthropic-messages` / `responses`；`setupRuntime` 把内置插件与解析出的动态实例合并为 provider 列表，每个实例自动获得 `/<实例ID>/v1/models`、`chat/completions`、`messages`、`messages/count_tokens` 标准入口与裸模型 ID，数据面/用量/鉴权逻辑复用既有实现。`GET /api/config` 递归脱敏 `providers.<id>` 下任意嵌套 `apiKey`（含 `config.apiKey`）。阶段一由配置文件声明、重启生效，应用内管理 API/桌面表单与热更新为下一阶段。详见 [配置声明型上游 provider](providers/configured.md)。
+
+**更多本地智能体 provider（2026-12-27）**：新增 `deepseek`（DeepSeek TUI）、`qwen`（Qwen Code）、`opencode`（OpenCode），均默认启用。`deepseek` 读取 `~/.deepseek/config.toml` 的顶层与 `[providers.<provider>]` 显式 API 字段；`qwen` 读取 `~/.qwen/settings.json`（JSONC）的 `modelProviders` / `providerProtocol` / 每模型 `wireApi`（OpenAI Responses 的显式 `wireApi` 可覆盖基础协议），凭据按 进程 env → `.qwen/.env` → settings env 解析；`opencode` 读取 `~/.config/opencode/opencode.json(c)` 的 `provider`，按 `npm` 适配 OpenAI Chat / OpenAI Responses / Anthropic Messages，API Key 支持 `{env:NAME}` 与 auth.json 的 `api` 条目（忽略 OAuth）。`qwen` 与 `opencode` 在多组/多 provider 时对外模型 ID 与显示名加 `<providerID>-` 前缀，通过 `localagent.Routes` 按模型保留原 ID/协议/端点/密钥；任一组不支持或缺少配置即整体失败关闭。新增共享 `internal/jsonc` 严格清理注释/尾逗号（未闭合块注释报错、注释替换为空白避免 token 合并）。范围与限制见 [本地智能体 provider](providers/local-agents.md) 与 [设计规格](../superpowers/specs/2026-12-27-more-local-agent-providers-design.md)。
 
 ## 12. 风险与边界
 

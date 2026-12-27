@@ -459,7 +459,7 @@ plugins := []providers.Plugin{
 
 不需要改：Gin 路由（`/{id}/v1/...` 自动可用）、OpenAI/Anthropic 转换、日志与鉴权中间件、模型启停/别名、UI 页面（由 `Meta`/`Status`/`Models`/`Detail`/`Configurable` 通用渲染）。本地发现的规则见 [本地应用发现](discovery.md)。
 
-`dsh`、`claude-code`、`codex` 不提供独立的 `discovery.Detector`：它们是直接读取各自当前显式配置的本地模型来源 provider，默认配置即启用。它们共用 `internal/providers/localagent` 的状态/快照/刷新/脱敏/上游调度运行时，具体配置与范围见 [本地智能体 provider](providers/local-agents.md)。对应的两个新增上游协议层也遵循同一 `wire` 边界：`internal/wire/anthropic`（Anthropic Messages 请求与 SSE）和 `internal/wire/responses`（OpenAI Responses 请求与 SSE），只供 provider 调用，不新增对外入站协议。
+`dsh`、`claude-code`、`codex`、`deepseek`、`qwen`、`opencode` 不提供独立的 `discovery.Detector`：它们是直接读取各自当前显式配置的本地模型来源 provider，默认配置即启用。它们共用 `internal/providers/localagent` 的状态/快照/刷新/脱敏/上游调度运行时，具体配置与范围见 [本地智能体 provider](providers/local-agents.md)。对应的两个新增上游协议层也遵循同一 `wire` 边界：`internal/wire/anthropic`（Anthropic Messages 请求与 SSE）和 `internal/wire/responses`（OpenAI Responses 请求与 SSE），只供 provider 调用，不新增对外入站协议。
 
 ## 7. 消耗统计的边界
 

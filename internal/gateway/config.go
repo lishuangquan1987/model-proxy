@@ -72,6 +72,9 @@ func DefaultConfig() Config {
 			"dsh":         json.RawMessage(defaultEnabledProviderConfig),
 			"claude-code": json.RawMessage(defaultEnabledProviderConfig),
 			"codex":       json.RawMessage(defaultEnabledProviderConfig),
+			"deepseek":    json.RawMessage(defaultEnabledProviderConfig),
+			"qwen":        json.RawMessage(defaultEnabledProviderConfig),
+			"opencode":    json.RawMessage(defaultEnabledProviderConfig),
 		},
 		Models: map[string]ModelPolicy{},
 	}

@@ -226,6 +226,9 @@ func isolateLocalAgentConfig(t *testing.T) {
 	t.Setenv("DSH_PROFILE", "")
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(t.TempDir(), "missing-claude"))
 	t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "missing-codex"))
+	t.Setenv("DEEPSEEK_CONFIG_PATH", filepath.Join(t.TempDir(), "missing-deepseek", "config.toml"))
+	t.Setenv("QWEN_HOME", filepath.Join(t.TempDir(), "missing-qwen"))
+	t.Setenv("OPENCODE_CONFIG", filepath.Join(t.TempDir(), "missing-opencode", "opencode.json"))
 }
 
 func writeMainTestAuth(t *testing.T, path, uid string) {

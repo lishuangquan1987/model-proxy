@@ -649,3 +649,47 @@ git diff --check
 2. **热生效**：现在 `Deps.CurrentConfig` 为后续预留；需要管理写端点原子更新 `ConfigStore` 的 `providers.<id>.config` 并触发该 provider 刷新/重建（draining 契约按既有目标设计），以及旧运行中实例更新后的状态/目录验证；阶段一仍重启生效。
 3. **更强的上游配置**（后续按需）：自动发现上游 `/models`、自定义请求头、代理/TLS、OAuth、余额查询等本阶段非目标；Claude Code/Codex 的既有兼容边界不在本次范围。
 4. **发布**：未 bump 版本/打 tag/发布安装版；当前只提交代码和设计/计划文档。
+
+## 19. 第九轮续作交接（2026-12-27：新增 DeepSeek TUI / Qwen Code / OpenCode provider；全盘代码审查）
+
+> 状态：三个新 provider 已实现、文档已同步；新增 provider 的独立审查初轮提出 5 个 P2，已逐项修复并经原审查者只读复核**通过**；全盘代码审查已并行启动（goal 保持 active，未完成）。
+
+### 19.1 设计与实现范围
+
+- 规格：`docs/superpowers/specs/2026-12-27-more-local-agent-providers-design.md`；计划：`docs/superpowers/plans/2026-12-27-more-local-agent-providers-and-review.md`（`f877306` 提交，后随实现校正了 Qwen 协议/凭据细节）。
+- 新增 `internal/jsonc`：共享 JSONC 清理；未闭合块注释返回错误，注释替换为空白以保持 token 边界，移除注释后的尾逗号，保留字符串内容与 BOM 处理。
+- 新增三个本地模型来源 provider（均默认启用，均只读本机显式 API 配置，不启动 CLI、不借用 OAuth）：
+  - `deepseek`（DeepSeek TUI）：`~/.deepseek/config.toml`（`configPath`/`DEEPSEEK_CONFIG_PATH`/`home` 覆盖），顶层与 `[providers.<provider>]` 的 `api_key`/`base_url`/`model`（带默认回退）；OpenAI Chat + Bearer；模型来自 provider 表 `model`/`default_text_model`、顶层 `default_text_model`、顶层 `model` 去重；能力保守 `Tools=true`。
+  - `qwen`（Qwen Code）：`configDir`/`QWEN_HOME`/`~/.qwen` 下 `settings.json`（JSONC）+ `.env`；`modelProviders` + `providerProtocol` + 每模型 `wireApi`；`openai`/`openai-responses`（后者 `wireApi` 可覆盖）→ OpenAI Chat / Responses，`anthropic` 固定 Anthropic Messages；非 OpenAI/Anthropic 类型 fail-closed degraded。凭据与 Qwen Code 一致：进程 env > `<configDir>/.env`（dotenv 引号/行内注释）> settings `env`（最低）；多组前 `<providerID>-` 前缀 + 每模型 `Routes`。
+  - `opencode`（OpenCode）：`configPath`/`OPENCODE_CONFIG`/`configDir` 下 `opencode.jsonc`→`opencode.json`（JSONC）；`provider.<id>.npm` 精确映射 `@ai-sdk/openai-compatible`→Chat、`@ai-sdk/openai`→Responses、`@ai-sdk/anthropic`→Anthropic，其他/缺失 npm → degraded；`options.baseURL` 必填绝对 http(s) 且禁止 userinfo；`options.apiKey` 字面量或 `{env:NAME}` 替换，未设则回退 auth.json 的 `type=="api"` 条目（`authFile` > `XDG_DATA_HOME` > `~/.local/share/opencode` > Windows `%LOCALAPPDATA%`），忽略 OAuth；多 provider 前缀 + 每模型 `Routes`；models 为空/无 provider → needs_login，空 models provider 跳过。
+- 注册：`cmd/model-proxy/main.go` plugins 追加 `deepseek`、`qwen`、`opencode`；`gateway.DefaultConfig().Providers` 新增三者 `{"enabled":true}`（现有默认共 7 个内置 provider：workbuddy + 六个本地智能体 provider）；`internal/ui/shell.go` `providerName` 补 `dsh`/`claude-code`/`deepseek`/`qwen`/`opencode` 展示名。
+- 非目标（未实现）：Gemini/Vertex 原生协议、OAuth/订阅登录态、自动探测上游 `/models`、应用内表单/管理 API 变化、读取项目级 overlay 或 `--settings`。阶段仍为配置驱动 + `SetConfig` 只改路径字段。
+
+### 19.2 文档
+
+- 更新 `docs/design/providers/local-agents.md`（六 provider 入口表、DeepSeek/Qwen/OpenCode 完整行为/状态/Details/范围、验证范围）。
+- 更新 `README.md`、`docs/design/design.md`（架构图/默认 schema/目录/增量 §11）、`docs/design/interfaces.md`、`docs/design/discovery.md`；`docs/design/providers/configured.md` 无需改动。
+
+### 19.3 验证与真实 E2E（不打印凭据）
+
+- 全仓验证（修复独立审查 5 个 P2 后重跑）：`gofmt -l .` 无输出，`go vet ./...` 通过，`go test ./... -count=1 -timeout 10m` 全仓 PASS（具体耗时见本轮日志/最终提交记录）；`git diff --check` 无输出。
+- 新增单测：`internal/jsonc`（注释/尾逗号/BOM/EOF/未闭合块注释/token 边界）；`deepseek`（表/顶层回退、模型合并、路径优先级、needs_login/degraded、OpenAI Chat httptest 集成）；`qwen`（JSONC、单/多组命名与每模型路由、三协议、`providerProtocol`/`wireApi` 覆盖、env/.env/settings 优先级、dotenv、错误/脱敏、Chat/Anthropic httptest 调用）；`opencode`（JSONC、三 npm 协议、前缀/路由、`{env:}`、auth.json API/OAuth/候选优先级、Windows 兜底条件测试、错误/脱敏、三协议 httptest 调用）。
+- 运行时测试 `TestSetupRuntimeRoutesAdditionalLocalAgentProvidersToTheirUpstreams`：`/deepseek/v1/chat/completions`→OpenAI Chat 上游；`/qwen/v1/chat/completions`（`wireApi=responses`）→`/responses`；`/opencode/v1/messages`→Anthropic 上游；校验 Bearer/x-api-key、原始模型 ID、响应文本、`/api/state` 含三 provider 且无合成 key；`TestSetupRuntimeLocalAgentsMissingConfig` 扩展三者 needs_login 检查；`isolateLocalAgentConfig` 同时隔离 `DEEPSEEK_CONFIG_PATH`/`QWEN_HOME`/`OPENCODE_CONFIG`，保证测试不读真实配置。
+- 真实隔离 E2E（临时 exe `%TEMP%\mp-moreproviders-e2e\model-proxy-e2e.exe`、临时 dataDir、`127.0.0.1:5894`，已停止并确认 5894 无监听；未读取/打印 key）：`/api/state` 中 `deepseek` ready（本机 `~/.deepseek/config.toml`，1 个模型 `deepseek-v4-flash`，Account `https://token.sensenova.cn`）；`qwen` needs_login（本机 settings 无 `modelProviders`）；`opencode` needs_login（本机 `opencode.jsonc` 无 provider，真实 JSONC 解析成功）。`/api/providers/deepseek/models` 与 `/deepseek/v1/models` 200 暴露该模型。经 `/deepseek/v1/chat/completions` 发起小请求时，上游返回 HTTP 400 `ResourcePoolNoMatchingBinding`，代理按错误映射返回 HTTP 400 `invalid_request`；该聊天失败是上游资源池/绑定错误，不是模型目录或代理崩溃。E2E 结束后临时实例已停止；本轮开始时见过的用户 5678 实例（PID 18176）在 E2E 完成后已不在监听，未由本会话停止或重启，需用户自行重启加载新代码。
+
+### 19.4 独立审查（新增 provider）
+
+- `review-more-local-providers`（未参与实现、只读）初判：无 P0/P1，5 个 P2 + 1 条文档建议 + 1 项产品兼容性风险（Qwen 官方凭据优先级与实现相反）：
+  1. JSONC 未闭合块注释静默成功、块注释删除不保留 token 边界 → 已改为 `Strip` 返回 error，注释以空白替换，调用方落 degraded，补正/负测试。
+  2. Qwen `openai-responses` 带显式 `wireApi` 被误判 degraded → 仅 Anthropic 禁止 wireApi；`openai-responses` 缺省 Responses，显式 `chat-completions`/`responses` 覆盖；补 5 组测试与文档。
+  3. Qwen `.env` 行内注释/引号解析错误 → 按 dotenv 处理引号、转义、行内注释、BOM；并对照 Qwen 官方文档将优先级改为 **进程 env > `.env` > settings env**（原实现/规格相反），更新测试与文档。
+  4. OpenCode `loadAuthKeys` 无锁读 `s.authFile`（与 `SetConfig` 并发为数据竞争）→ `authPathCandidates` 加锁并返回显式标志，移除无锁读取。
+  5. 缺 `HANDOFF.md` §19 → 本节补上。
+  - 建议：`docs/design/discovery.md` 仍只列旧三个直接配置 provider → 已更新为六个。
+- 复核：原审查者只读复核确认上述 P2 与 discovery 建议**全部关闭**、未发现修复引入的新问题，最终**通过**（仅重跑相关包与运行时两项测试，未重跑全仓；全仓由主智能体修复后重跑通过）。非阻断边界：自写 dotenv 解析覆盖 `KEY=VALUE`/export/单双引号/转义/行内注释/BOM，并非 dotenv@17 的完整实现（反引号值、冒号赋值、多行值等未支持）；文档只承诺上述常规写法。
+
+### 19.5 未完成（下一步）
+
+1. 新增 provider 复核通过后提交并推送本次代码/文档（网络失败需重试并最终确认 `HEAD=origin/main`、`git status` clean）。
+2. 全盘代码审查（7 个只读代理并行分域：core/gateway/server、入站协议、上游 wire、WorkBuddy、其他本地 provider、usage/updates/tokens、ui/cmd）→ 主智能体逐条核实 → 修复属实问题 → 全仓测试 → 再次独立审查/复审，直到无属实发现；结果继续追加在本节下方与后续交接。
+3. 未发布安装版；用户实例 5678 需用户重启以加载新代码（本会话未替其重启）。

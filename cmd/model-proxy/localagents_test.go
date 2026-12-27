@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,6 +30,7 @@ func writeMainTestFile(t *testing.T, path, content string) {
 }
 
 func TestSetupRuntimeExposesLocalAgentModelLists(t *testing.T) {
+	isolateLocalAgentConfig(t)
 	t.Setenv("WORKBUDDY_AUTH_FILE", filepath.Join(t.TempDir(), "missing-workbuddy.json"))
 	t.Setenv("WORKBUDDY_ELECTRON_BIN", "")
 
@@ -107,12 +110,9 @@ experimental_bearer_token = "synthetic-codex-token"
 }
 
 func TestSetupRuntimeLocalAgentsMissingConfig(t *testing.T) {
+	isolateLocalAgentConfig(t)
 	t.Setenv("WORKBUDDY_AUTH_FILE", filepath.Join(t.TempDir(), "missing-workbuddy.json"))
 	t.Setenv("WORKBUDDY_ELECTRON_BIN", "")
-	t.Setenv("DSH_HOME", filepath.Join(t.TempDir(), "missing-dsh"))
-	t.Setenv("DSH_PROFILE", "")
-	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(t.TempDir(), "missing-claude"))
-	t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "missing-codex"))
 
 	portListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -133,7 +133,7 @@ func TestSetupRuntimeLocalAgentsMissingConfig(t *testing.T) {
 		closeProviders(rt.prov)
 	}()
 
-	for _, id := range []string{"dsh", "claude-code", "codex"} {
+	for _, id := range []string{"dsh", "claude-code", "codex", "deepseek", "qwen", "opencode"} {
 		deadline := time.Now().Add(2 * time.Second)
 		for {
 			st, err := rt.svc.Status(context.Background(), id)
@@ -155,12 +155,9 @@ func TestSetupRuntimeLocalAgentsMissingConfig(t *testing.T) {
 }
 
 func TestSetupRuntimeExposesConfigDeclaredProviders(t *testing.T) {
+	isolateLocalAgentConfig(t)
 	t.Setenv("WORKBUDDY_AUTH_FILE", filepath.Join(t.TempDir(), "missing-workbuddy.json"))
 	t.Setenv("WORKBUDDY_ELECTRON_BIN", "")
-	t.Setenv("DSH_HOME", filepath.Join(t.TempDir(), "missing-dsh"))
-	t.Setenv("DSH_PROFILE", "")
-	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(t.TempDir(), "missing-claude"))
-	t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "missing-codex"))
 
 	type upstreamCall struct {
 		path        string
@@ -305,5 +302,165 @@ func TestSetupRuntimeRejectsInvalidConfigDeclaredProviders(t *testing.T) {
 				t.Fatalf("setupRuntime error = %v, want containing %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestSetupRuntimeRoutesAdditionalLocalAgentProvidersToTheirUpstreams(t *testing.T) {
+	isolateLocalAgentConfig(t)
+	t.Setenv("WORKBUDDY_AUTH_FILE", filepath.Join(t.TempDir(), "missing-workbuddy.json"))
+	t.Setenv("WORKBUDDY_ELECTRON_BIN", "")
+
+	type upstreamCall struct {
+		auth    string
+		xAPIKey string
+		model   string
+	}
+	var mu sync.Mutex
+	calls := make(map[string]upstreamCall)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var sent struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &sent)
+		mu.Lock()
+		calls[r.URL.Path] = upstreamCall{auth: r.Header.Get("Authorization"), xAPIKey: r.Header.Get("x-api-key"), model: sent.Model}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch r.URL.Path {
+		case "/ds/v1/chat/completions":
+			_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"model\":\"ds-up\",\"choices\":[{\"delta\":{\"content\":\"from-ds\"}}]}\n\n"+
+				"data: {\"id\":\"c1\",\"model\":\"ds-up\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"+
+				"data: [DONE]\n\n")
+		case "/qwen/responses":
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"qwen-up\"}}\n\n"+
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"from-qwen\"}\n\n"+
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n")
+		case "/oc/v1/messages":
+			_, _ = io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-up\"}}\n\n"+
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"from-oc\"}}\n\n"+
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"+
+				"data: {\"type\":\"message_stop\"}\n\n")
+		default:
+			t.Errorf("unexpected upstream path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	deepseekPath := filepath.Join(t.TempDir(), "config.toml")
+	writeMainTestFile(t, deepseekPath, fmt.Sprintf(`
+api_key = "ds-upstream-secret"
+base_url = "%s/ds/v1"
+default_text_model = "ds-up"
+provider = "openai"
+`, upstream.URL))
+	t.Setenv("DEEPSEEK_CONFIG_PATH", deepseekPath)
+
+	qwenDir := t.TempDir()
+	writeMainTestFile(t, filepath.Join(qwenDir, "settings.json"), fmt.Sprintf(`{
+  "env": {"QWEN_RUNTIME_KEY": "qwen-upstream-secret"},
+  "modelProviders": {
+    "openai": [{"id": "qwen-up", "wireApi": "responses", "baseUrl": "%s/qwen", "envKey": "QWEN_RUNTIME_KEY"}]
+  }
+}`, upstream.URL))
+	t.Setenv("QWEN_HOME", qwenDir)
+
+	openCodePath := filepath.Join(t.TempDir(), "opencode.json")
+	writeMainTestFile(t, openCodePath, fmt.Sprintf(`{
+  "provider": {
+    "gateway": {
+      "npm": "@ai-sdk/anthropic",
+      "options": {"baseURL": "%s/oc/v1", "apiKey": "oc-upstream-secret"},
+      "models": {"claude-up": {"name": "Claude Up", "limit": {"context": 200000, "output": 8192}}}
+    }
+  }
+}`, upstream.URL))
+	t.Setenv("OPENCODE_CONFIG", openCodePath)
+
+	portListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := portListener.Addr().(*net.TCPAddr).Port
+	if err := portListener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := setupRuntime(cliOptions{dataDir: t.TempDir(), host: "127.0.0.1", port: port, headless: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		rt.warmCancel()
+		rt.warmWG.Wait()
+		_ = rt.ln.Close()
+		closeProviders(rt.prov)
+	}()
+
+	for _, id := range []string{"deepseek", "qwen", "opencode"} {
+		waitMainTestStatus(t, rt, id, core.StateReady, id)
+	}
+
+	serve := func(method, path, body string) *httptest.ResponseRecorder {
+		var reader io.Reader
+		if body != "" {
+			reader = bytes.NewBufferString(body)
+		}
+		req := httptest.NewRequest(method, "http://"+rt.addr+path, reader)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		rt.srv.Handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	state := serve(http.MethodGet, "/api/state", "")
+	if state.Code != http.StatusOK {
+		t.Fatalf("/api/state = %d %s", state.Code, state.Body.String())
+	}
+	for _, want := range []string{`"id":"deepseek"`, `"id":"qwen"`, `"id":"opencode"`} {
+		if !strings.Contains(state.Body.String(), want) {
+			t.Fatalf("/api/state missing %s: %s", want, state.Body.String())
+		}
+	}
+	for _, secret := range []string{"ds-upstream-secret", "qwen-upstream-secret", "oc-upstream-secret"} {
+		if strings.Contains(state.Body.String(), secret) {
+			t.Fatalf("/api/state leaked %q: %s", secret, state.Body.String())
+		}
+	}
+	for path, model := range map[string]string{
+		"/deepseek/v1/models": "ds-up",
+		"/qwen/v1/models":     "qwen-up",
+		"/opencode/v1/models": "claude-up",
+	} {
+		got := serve(http.MethodGet, path, "")
+		if got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"id":"`+model+`"`) {
+			t.Fatalf("%s = %d %s", path, got.Code, got.Body.String())
+		}
+	}
+
+	chatBody := func(model string) string {
+		return `{"model":"` + model + `","stream":false,"messages":[{"role":"user","content":"hi"}]}`
+	}
+	cases := []struct{ path, body, wantText, upstreamPath, wantAuth, wantXAPIKey, wantModel string }{
+		{"/deepseek/v1/chat/completions", chatBody("ds-up"), "from-ds", "/ds/v1/chat/completions", "Bearer ds-upstream-secret", "", "ds-up"},
+		{"/qwen/v1/chat/completions", chatBody("qwen-up"), "from-qwen", "/qwen/responses", "Bearer qwen-upstream-secret", "", "qwen-up"},
+		{"/opencode/v1/messages", `{"model":"claude-up","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`, "from-oc", "/oc/v1/messages", "", "oc-upstream-secret", "claude-up"},
+	}
+	for _, tc := range cases {
+		rec := serve(http.MethodPost, tc.path, tc.body)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), tc.wantText) {
+			t.Fatalf("%s = %d %s", tc.path, rec.Code, rec.Body.String())
+		}
+		mu.Lock()
+		got, ok := calls[tc.upstreamPath]
+		mu.Unlock()
+		if !ok {
+			t.Fatalf("%s did not reach upstream %s", tc.path, tc.upstreamPath)
+		}
+		if got.auth != tc.wantAuth || got.xAPIKey != tc.wantXAPIKey || got.model != tc.wantModel {
+			t.Fatalf("%s upstream call = %#v", tc.path, got)
+		}
 	}
 }

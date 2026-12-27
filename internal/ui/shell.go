@@ -20,10 +20,20 @@ func providerName(id string) string {
 	switch id {
 	case "workbuddy":
 		return "WorkBuddy"
+	case "dsh":
+		return "DeepSeek Harness"
+	case "claude-code":
+		return "Claude Code"
 	case "coder":
 		return "Coder"
 	case "codex":
 		return "Codex"
+	case "deepseek":
+		return "DeepSeek TUI"
+	case "qwen":
+		return "Qwen Code"
+	case "opencode":
+		return "OpenCode"
 	default:
 		return id
 	}
