@@ -754,3 +754,45 @@ git diff --check
 - `git push origin main` 成功：`bb92302..fcb5a47  main -> main`；本地 HEAD 与 `origin/main` 均为 `fcb5a47568b1e431ccb9759805094a7e343fe760`。
 - 本段状态补记随后以独立 docs 提交追加并再次推送；不以补记提交本身作为本轮已复核的产品代码变更。
 - 用户本轮开始时 5678 实例 PID 18176 在 E2E 后已不在监听（非本会话停止/重启）；未发布安装版，未做真实桌面窗口 E2E。
+
+## 20. 第十轮续作交接（2026-12-27：桌面自定义上游 Provider 管理与通配监听多 IP 展示）
+
+> 状态：已完成并经独立只读审查复核通过。实现提交 **`c9ee1c3`**（`feat(ui): manage custom providers and show local access IPs`，19 files, +2876/-102）已推送 `origin/main`；本段交接记录随后以独立 docs 提交追加推送，最终 HEAD 以 `git log -1` 为准。未发布安装版；未重启用户 5678 实例，未读取真实 API Key。
+
+### 20.1 目标与交付
+
+- 用户要求：不再手改 `config.json`，在桌面 UI 中新增/编辑/删除自定义上游 Provider（上游 URL、API Key、协议、模型），保存即时生效并持久化；监听 `0.0.0.0` 时 Provider 接入页不再只显示 `127.0.0.1`，改列本机所有可用 IP。
+- 后端新增 `internal/provideradmin.Manager`：校验 ID/类型/URL/模型 → `providers.Driver.New` + `Models(ctx)` 验证完整配置 → `ConfigStore.Update` 原子写盘 → 构造新实例表并 `Service.SetProviders`；内置 Provider 只读保护；删除同时移除 `models.<id>` 策略；保留未知顶层/config 字段并在写回前清理已知字段的大小写变体。API Key 读取脱敏 `****`，编辑留空/`""`/`****` 保留，`__clear__` 清空；创建时无旧值，`****`/`__clear__` 均按空 Key。
+- 服务端新增 `POST /api/providers`、`GET /api/providers/{id}/definition`、`PUT /api/providers/{id}`、`DELETE /api/providers/{id}`（受 `/api/*` 网关令牌保护，请求体上限 1 MiB，超限 413）。数据面/管理模型路由改为动态参数路由但先按当前注册表检查，未知 ID 仍走 `unknown route` 404；`/api/state` 对动态实例带 `custom:true`。修复启动时已加载的自定义实例删除后仍出现在状态/旧清单的问题。
+- 热替换/删除旧实例退出路由表后由 `providerRetireGrace=10s` 定时器延迟 `Close`，与设计“在途请求 10s 宽限”一致；管理操作持锁到 `SetProviders` 完成，路由/状态不再观察配置已改但 Service 未替换的中间窗口；退出经 `Manager.Snapshot()` 覆盖运行中新增实例。
+- 桌面 UI：概览工具栏与左栏新增“添加 Provider”，表单含 ID（创建后只读）、协议三选一、启用开关、上游 URL、API Key、鉴权方式、可增删模型（ID/名称/上下文/最大输出/图片/工具/推理/推理档位）；自定义详情右上角“编辑配置”，编辑页确认后“删除 Provider”。API Key 不回显，留空保留，可勾选清除（与输入新 Key 冲突时校验拒绝）；存在异步 generation/表单身份守卫；保存中禁用并拦截取消/删除/增删模型/页面/Provider 切换。推理档位与“支持推理”一致：仅手工配置 `efforts` 时回填自动显示勾选；UI 填档位但未勾选会校验报错。
+- 多 IP 展示：`internal/ui/access_urls.go` 在监听 `0.0.0.0` 时枚举本机非回环/非链路本地/非多播的 IPv4 单播地址；`::` 时含 IPv4+IPv6；逐地址列出 OpenAI/Anthropic base URL 与 Claude Code 环境变量复制片段；仅无可用非回环地址才回退 `127.0.0.1`/`::1`；具体监听地址保持单条。
+- 同步更新 `README.md`、`docs/design/{api.md,design.md,ui.md,providers/configured.md}` 与 `internal/providers/compatible` 的过时“应用内管理为后续增量”文案。
+
+### 20.2 验证
+
+- 最终验证（所有审查修复落地后）：`gofmt -l .` 无输出；`git diff --check` 无输出；`go vet ./...` 通过；`go test ./... -count=1 -timeout 15m` 全仓 PASS（汇总：cmd 123.195s、provideradmin 3.962s、server 58.578s、ui 50.498s、compatible 9.118s、updates 122.964s、workbuddy 238.676s、localagent 79.509s，其余包全部 ok）。
+- 过程记录：一次全仓运行唯一失败为既有 `internal/updates` 的 `TestOpenResumesAfterTruncatedResponse`（并行负载下的时序性失败，本轮未改该模块）；单独运行该用例与 `go test ./internal/updates -count=1 -timeout 240s` 均 PASS，最终全仓再次运行该包也 PASS（122.964s）。
+- 新增/扩展测试：`internal/provideradmin`（生命周期、脱敏/密钥语义、非法定义/内置保护、未知字段与大小写规范写回、10s 宽限退休）；`internal/server`（动态路由生命周期、鉴权、超限 413、未知 provider 不触达 service、启动时自定义实例删除/状态/路由移除）；`internal/ui`（表单校验与密钥语义、创建/编辑交互与 payload、读取错误、通配监听 0.0.0.0/:: 枚举与详情页断言）；`cmd/model-proxy`（真实 `setupRuntime` 创建动态 Provider → 目录/聊天 → 配置持久化 → 快照关闭；上游用 httptest 与合成凭据）。
+
+### 20.3 独立审查与修复
+
+- 审查者 `review-provider-admin`（未参与实现、只读、只给目标/范围/验证结果，不传实现过程）。初轮结论：无 P0/P1，3 个 P2 + 3 组 P3，均经主智能体核实属实后修复：
+  1. **P2-1 大小写配置无法读取/更新**：启动 `DecodeDefinition` 接受 `TYPE`/`CONFIG` 等大小写变体，但 `Definition`/`Update` 只用小写键解码；改为 EqualFold 取 type，补全大写手工配置的 Definition/Update/规范写回/密钥保留测试。
+  2. **P2-2 旧实例立即 Close 与 10s 宽限不符、存在可见性窗口**：改为 `retireProvider` 定时关闭，加宽限测试；管理读方法加 `Manager.mu` 并在变更全程持锁到 Service 替换完成，修复 `DELETE` 内部改用 `isCustomLocked` 防自锁；文档同步。复核者另用临时 overlay 验证替换后宽限内旧实例 Models 仍成功、过期后报错而新实例仍可用。
+  3. **P2-3 reasoning/efforts 语义不一致**：`compatible` 以非空 efforts 推导支持推理；UI fill 体现生效值，`definition` 拒绝“有档位未勾推理”并要求勾选或清空；新增正向/反向测试。
+  4. **P3 待改进**：保存中按钮禁用与切页守卫；`/api/state` 只取一次 DynamicIDs + 一次 cfg.Get（构建 customSet），移除逐 Provider `IsCustom` 全配置克隆；请求体超限统一 413；修正 API 文档过期“其余端点仍未实现”措辞、未实现端点说明与 10s 宽限文案。
+- 原审查者只读复核结论：**通过，无新 P0/P1/P2**；P2-1/2/3、P3-1/2/3 均关闭（P3-2 主问题关闭），另确认约定复核验证通过。未重跑全仓由主智能体在复核后执行并 PASS。
+
+### 20.4 残余边界（非阻断，如实留档）
+
+- `/api/state` 的 DynamicIDs 与 cfg.Get 不是同一把锁下快照：并发 Delete 时单次 2s 轮询可能短暂带一条刚删的条目，下一次消失。
+- 退休实例只由 timer 管理，`Manager.Snapshot()` 不含 retired；若替换/删除后 10s 内正常退出，旧实例不在 shutdown 路径显式 Close，等 timer 或进程退出（本地模型 Close 仅清内存，无功能影响）。
+- 保存中守卫暂无专门自动化 UI 测试（按钮禁用与路径拦截由代码复核覆盖）。
+- 数据面 `known()` 每个请求仍 DynamicIDs 一次（全配置克隆）且管理写期间会短暂等 `Manager.mu`；属当前原子可见性的取舍。
+- 内置 Provider 的启停/配置重建与模型别名/禁用写端点仍未实现（本轮仅配置声明型上游新增/编辑/删除/在表单内启停）；未发布安装版，未做真实桌面窗口 CUA/E2E；`-race` 未跑。
+
+### 20.5 提交与推送
+
+- 实现提交 `c9ee1c36a891dd51bd213df14edc80127a0279d1` 成功推送 `44a0cfc..c9ee1c3  main -> main`（初次及连续重试遇到 GitHub 443 连接超时，网络恢复后重试成功；本地 HEAD 与 `origin/main` 一致）。
+- 本段交接记录随后以独立 docs 提交追加并再次推送，不以补记提交作为产品代码变更。
