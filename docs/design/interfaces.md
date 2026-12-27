@@ -398,7 +398,7 @@ type Service interface {
 	CountTokens(ctx context.Context, providerID string, req ChatRequest) (int, error) // 与输入统计同公式，含预检
 	CountOutput(events []StreamEvent) int                                            // heuristic-v1 输出计数
 	CounterName() string                                                            // 如 heuristic-v1
-	RecordParseError(ctx context.Context, providerID, protocol string, err error)    // 协议层 JSON 解析失败时记 0 token 的一条 UsageRecord
+	RecordParseError(ctx context.Context, providerID, protocol, requestedModel string, err error) // 协议层 JSON 解析失败时记 0 token 的一条 UsageRecord
 }
 ```
 
@@ -406,8 +406,9 @@ type Service interface {
 
 ```go
 // 协议适配器的形态（以 http.Handler 为例，不限定路由框架）。
-func NewMessagesHandler(svc core.Service) http.Handler
-func NewChatCompletionsHandler(svc core.Service) http.Handler
+func NewMessagesHandler(svc core.Service, providerID string) http.Handler
+func NewCountTokensHandler(svc core.Service, providerID string) http.Handler
+func NewChatCompletionsHandler(svc core.Service, providerID string) http.Handler
 ```
 
 协议适配器负责：解析本协议请求为 `ChatRequest`、把 `StreamEvent` 编码为本协议 SSE/JSON、把 `core.Error` 映射为本协议错误体。它不解析模型别名，也不读任何凭据。

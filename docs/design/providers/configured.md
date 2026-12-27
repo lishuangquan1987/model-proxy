@@ -29,7 +29,9 @@ providers.<id>.config          ──► Driver.New(id, deps, config)（core.Pro
   按实例 ID 排序返回 `DynamicInstance{ID, Driver, Config}`。非内置但没有 `type` 的旧未知配置块被
   忽略；非法实例 ID、未知 type 或类型字段非法会让启动返回可读错误（fail-fast）。
 - 实例 ID 来自 `providers` 的键（`[A-Za-z0-9][A-Za-z0-9._-]{0,62}`，保留内置 ID 与 `api`/`healthz`/
-  `assets`/`static`/`v1` 等保留路径）；`setupRuntime` 装配管理器和通用参数路由
+  `assets`/`static`/`v1` 等保留路径）；启动解析、`POST /api/providers` 与 `PUT` 统一拒绝保留路径 ID，
+  也拒绝与内置 Provider 仅大小写不同的 ID（如 `WorkBuddy`）；配置里已知字段的大小写变体在读取时精确小写
+  优先、多个非小写变体并存时报歧义错误，写回前清理同名大小写变体。`setupRuntime` 装配管理器和通用参数路由
   `/api/providers/:id/models`、`/:provider/v1/*`，`/api/state`、模型管理 API、鉴权、数据面路由与用量
   统计自动覆盖新增/删除的实例，无需改协议层、网关或 UI 页面代码。
 - `providers.Deps.CurrentConfig` 是可选回调：动态实例注入读取当前 `providers.<id>.config` 的回调，
@@ -115,7 +117,9 @@ providers.<id>.config          ──► Driver.New(id, deps, config)（core.Pro
    时编辑表单会自动显示为支持推理（与 `compatible` 的生效语义一致）。保存后立即生效、持久化，重启仍保留。自定义 Provider 的详情页
   右上角有“编辑配置”，编辑页可“删除 Provider”（需确认）。内置 Provider 仍为只读展示。
 - **管理 API**（受 `/api/*` 鉴权）：
-  - `GET /api/providers/{id}/definition`：返回脱敏定义 `{id,type,enabled,config,hasApiKey}`；
+  - `providers.<id>.config.apiKey` 为非空时，`/api/state` 的 Provider 项额外返回非敏感布尔标记 `hasRouteAPIKey:true`
+  （不返回密钥），界面接入片段据此选择占位符，随每次轮询反映会话内的新增/编辑/删除。
+- `GET /api/providers/{id}/definition`：返回脱敏定义 `{id,type,enabled,config,hasApiKey}`（`hasApiKey` 始终输出 true/false）；
     `config.apiKey` 非空固定为 `"****"`，只对配置声明型实例可用，内置返回 `unsupported`。
   - `POST /api/providers`：请求体为 `{id,type,enabled,config:{baseURL,apiKey,auth,models}}`；成功 201
     `{"id":...}`。ID 必须合法且不与内置/已有 Provider 冲突。
@@ -133,7 +137,8 @@ providers.<id>.config          ──► Driver.New(id, deps, config)（core.Pro
   `providers.Driver` 构造实例并 `Models(ctx)` 验证完整配置后才原子写 `config.json`。写盘失败会关闭
   新实例并保留旧配置/旧实例。写盘成功后整体替换实例表；旧实例退出路由后保留 10s 宽限期再关闭
   （在途请求可继续，保存/删除后的新请求立即使用新实例或 404）；未知的上游配置字段在编辑时尽量保留
-  （顶层/配置 map 合并；已知字段写回前清理同名大小写变体）。
+  （顶层/配置 map 合并，`models[]` 元素上未建模的扩展字段按模型 id 保留；已删除模型不保留；已知字段
+  写回前清理同名大小写变体）。管理器还校验上游 API Key 不含空白或控制字符（与 `server.apiKey` 一致）。
 - **退出**：`appRuntime` 通过管理器的当前实例快照关闭 Provider，启动后新建的实例也会被回收。
 
 ## 调用
@@ -156,7 +161,8 @@ Anthropic count_tokens:              POST /yofc/v1/messages/count_tokens
 
 ## 凭据、脱敏与存储
 
-- 手填上游 Key 保存在 `config.json` 的 `providers.<id>.config.apiKey`（本应用原子写 chmod 0600），
+- 手填上游 Key 保存在 `config.json` 的 `providers.<id>.config.apiKey`（本应用原子写 chmod 0600；Windows 上
+  继承数据目录 ACL，`chmod` 不改变 NTFS DACL，建议数据目录位于仅当前用户可访问的位置），
   属于用户主动管理的上游配置。既有本地 agent 的登录态/凭据仍只留在各自文件与进程内存。
 - `GET /api/config` 返回副本时，对 `providers.<id>` 内任意嵌套对象/数组中的 `apiKey`（大小写不敏感）
   的非空字符串统一替换为 `"****"`；空字符串保持 `""`，缺省保持缺省；真实内存/磁盘值不变。这覆盖顶层

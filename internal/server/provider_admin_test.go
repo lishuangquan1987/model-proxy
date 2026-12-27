@@ -102,10 +102,14 @@ func TestProviderAdminLifecycleAndDynamicRoutes(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("state status = %d: %s", w.Code, w.Body.String())
 	}
+	if strings.Contains(w.Body.String(), "secret-one") {
+		t.Fatalf("state leaked provider config apiKey: %s", w.Body.String())
+	}
 	var state struct {
 		Providers []struct {
-			ID     string `json:"id"`
-			Custom bool   `json:"custom"`
+			ID             string `json:"id"`
+			Custom         bool   `json:"custom"`
+			HasRouteAPIKey bool   `json:"hasRouteAPIKey"`
 		} `json:"providers"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &state); err != nil {
@@ -113,8 +117,14 @@ func TestProviderAdminLifecycleAndDynamicRoutes(t *testing.T) {
 	}
 	foundCustom := false
 	for _, p := range state.Providers {
-		if p.ID == "local" && p.Custom {
-			foundCustom = true
+		if p.ID == "local" {
+			if p.Custom {
+				foundCustom = true
+			}
+			// 只配置了 config.apiKey（上游凭据）的自定义实例没有专属数据面 apiKey。
+			if p.HasRouteAPIKey {
+				t.Fatalf("provider with only config.apiKey reported hasRouteAPIKey=true: %s", w.Body.String())
+			}
 		}
 	}
 	if !foundCustom {
@@ -249,6 +259,53 @@ func TestProviderAdminDeletesProviderLoadedAtStartup(t *testing.T) {
 	assertAPIError(t, w, http.StatusNotFound, "not_found")
 	if strings.Contains(w.Body.String(), `"legacy"`) {
 		t.Fatalf("deleted preloaded provider still advertised by models API: %s", w.Body.String())
+	}
+}
+
+// 专属数据面 apiKey 只在 /api/state 以非敏感标记 hasRouteAPIKey 暴露；不返回密钥本身。
+func TestStateReportsHasRouteAPIKey(t *testing.T) {
+	env, _ := newProviderAdminTestEnv(t)
+	if err := env.cfg.Update(func(c *gateway.Config) error {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(c.Providers["workbuddy"], &raw); err != nil {
+			return err
+		}
+		raw["apiKey"] = json.RawMessage(`"route-key-synthetic"`)
+		encoded, err := json.Marshal(raw)
+		if err != nil {
+			return err
+		}
+		c.Providers["workbuddy"] = encoded
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w := serve(env.router, http.MethodGet, "/api/state", "", "", nil)
+	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "route-key-synthetic") {
+		t.Fatalf("state after route key: status=%d body=%s", w.Code, w.Body.String())
+	}
+	var state struct {
+		Providers []struct {
+			ID             string `json:"id"`
+			HasRouteAPIKey bool   `json:"hasRouteAPIKey"`
+		} `json:"providers"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &state); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, p := range state.Providers {
+		if p.ID == "workbuddy" {
+			found = true
+			if !p.HasRouteAPIKey {
+				t.Fatalf("hasRouteAPIKey not reported after setting route key: %s", w.Body.String())
+			}
+		} else if p.HasRouteAPIKey {
+			t.Fatalf("unexpected hasRouteAPIKey on %s: %s", p.ID, w.Body.String())
+		}
+	}
+	if !found {
+		t.Fatalf("workbuddy missing from state: %s", w.Body.String())
 	}
 }
 

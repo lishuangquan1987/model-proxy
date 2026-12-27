@@ -35,11 +35,17 @@ func Strip(data []byte) ([]byte, error) {
 		}
 		if c == '/' && i+1 < len(data) && data[i+1] == '/' {
 			i += 2
-			for i < len(data) && data[i] != '\n' {
+			for i < len(data) && data[i] != '\n' && data[i] != '\r' {
 				i++
 			}
 			if i < len(data) {
-				out = append(out, '\n')
+				if data[i] == '\r' && i+1 < len(data) && data[i+1] == '\n' {
+					// Keep CRLF as a line break for the outer loop's i++.
+					i++
+					out = append(out, '\r', '\n')
+					continue
+				}
+				out = append(out, data[i])
 			}
 			continue
 		}

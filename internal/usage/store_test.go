@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const testDateLayout = "2006-01-02"
@@ -499,6 +500,52 @@ func TestConcurrentAppendReadFilterAggregate(t *testing.T) {
 	reloadedSum := reloaded.Aggregate(Filter{})
 	if reloadedSum.Total.TotalTokens != 3*wantRecords || reloadedSum.Total.Requests != wantRecords {
 		t.Fatalf("reloaded aggregate totals: got %+v", reloadedSum.Total)
+	}
+}
+
+func TestReloadSkipsZeroTimeAndEmptyRecordsAsCorrupt(t *testing.T) {
+	useTestLocalZone(t, 8*60*60)
+	now := time.Date(2026, 4, 10, 12, 0, 0, 0, time.Local)
+	dataDir := t.TempDir()
+	valid := UsageRecord{ID: "v1", Time: now, Status: "ok"}
+	body := strings.Join([]string{
+		"{}",
+		"null",
+		`{"id":"no-time","status":"ok"}`,
+		strings.TrimSuffix(recordLine(t, valid), "\n"),
+	}, "\n")
+	writeFile(t, usageFilePath(dataDir, "2026-04-10"), body)
+	s := newTestStore(t, dataDir, 90, now)
+	if got := recordIDs(s.Records()); !reflect.DeepEqual(got, []string{"v1"}) {
+		t.Fatalf("records = %v, want [v1]", got)
+	}
+	if got := s.Skipped(); got != 3 {
+		t.Fatalf("Skipped = %d, want 3", got)
+	}
+}
+
+func TestAppendSanitizesInvalidUTF8ErrorSummary(t *testing.T) {
+	useTestLocalZone(t, 8*60*60)
+	now := time.Date(2026, 4, 10, 12, 0, 0, 0, time.Local)
+	dataDir := t.TempDir()
+	s := newTestStore(t, dataDir, 90, now)
+	if err := s.Append(UsageRecord{ID: "bad-utf8", Time: now, Status: "error", ErrorSummary: "upstream error: \xff\xfe bad bytes"}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	recs := s.Records()
+	if len(recs) != 1 || !utf8.ValidString(recs[0].ErrorSummary) || !strings.Contains(recs[0].ErrorSummary, "bad bytes") {
+		t.Fatalf("in-memory summary = %q", recs[0].ErrorSummary)
+	}
+	csv, err := s.ExportCSV(Filter{})
+	if err != nil {
+		t.Fatalf("ExportCSV: %v", err)
+	}
+	if !utf8.ValidString(csv) {
+		t.Fatalf("CSV contains invalid UTF-8: %q", csv)
+	}
+	reloaded := newTestStore(t, dataDir, 90, now)
+	if got := reloaded.Records(); len(got) != 1 || got[0].ErrorSummary != recs[0].ErrorSummary {
+		t.Fatalf("reloaded summary = %q, want %q", got[0].ErrorSummary, recs[0].ErrorSummary)
 	}
 }
 

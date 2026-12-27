@@ -21,6 +21,17 @@ func ValidListenHost(raw string) bool {
 	if host == "" {
 		return false
 	}
+	if pre, zone, ok := strings.Cut(host, "%"); ok {
+		// IPv6 zone 只允许接口名/数字等非分隔符字符；空白、斜杠或冒号会让 net.Listen 在
+		// 启动时失败，而保存时又通过了校验。
+		if pre == "" || zone == "" || strings.ContainsAny(zone, " \t\r\n/\\:[]%") {
+			return false
+		}
+		if _, err := netip.ParseAddr(host); err != nil {
+			return false
+		}
+		return true
+	}
 	if _, err := netip.ParseAddr(host); err == nil {
 		return true
 	}

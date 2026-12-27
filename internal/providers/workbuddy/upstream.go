@@ -86,11 +86,11 @@ func errorSummaryForStatus(status int) (core.ErrorCode, string) {
 	}
 }
 
-func mapHTTPError(status int, body []byte, retryAfter string) *core.Error {
+func mapHTTPError(status int, body []byte, retryAfter string, secrets ...string) *core.Error {
 	code, prefix := errorSummaryForStatus(status)
-	summary := strings.TrimSpace(sanitizeSummary(string(body)))
+	summary := strings.TrimSpace(sanitizeSummary(string(body), secrets...))
 	suffix := ""
-	if ra := strings.TrimSpace(sanitizeSummary(retryAfter)); ra != "" {
+	if ra := strings.TrimSpace(sanitizeSummary(retryAfter, secrets...)); ra != "" {
 		suffix = " (retry-after: " + truncateSummaryBytes(ra, 40) + ")"
 	}
 	budget := maxErrorSummaryByteCount - len(prefix) - len(suffix)
@@ -118,7 +118,14 @@ var (
 	redactPathPattern          = regexp.MustCompile(`(?i)\b[A-Za-z]:[\\/][^\s"']*|\\\\[^\s"']+|/(?:Users|home|root|tmp|var|etc|opt|private|mnt|Volumes|Applications|Library)\b(?:/[^\s"']*)?`)
 )
 
-func sanitizeSummary(s string) string {
+func sanitizeSummary(s string, secrets ...string) string {
+	// 上游错误正文可能原样回显当前凭据（未带 Bearer/字段名等标记），先按本轮实际使用的
+	// access/refresh token 精确替换，再做通用模式脱敏。
+	for _, secret := range secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "***")
+		}
+	}
 	s = redactBearerPattern.ReplaceAllString(s, "Bearer ***")
 	s = redactJSONSecretPattern.ReplaceAllString(s, `${1}***${3}`)
 	s = redactAPIKeyHeaderPattern.ReplaceAllString(s, `${1}***`)
@@ -429,7 +436,7 @@ func (p *Provider) Chat(ctx context.Context, req core.ChatRequest, emit core.Eve
 				continue
 			}
 		}
-		return mapHTTPError(resp.StatusCode, b, retryAfter)
+		return mapHTTPError(resp.StatusCode, b, retryAfter, a.AccessToken, a.RefreshToken)
 	}
 	defer resp.Body.Close()
 	var emitErr error

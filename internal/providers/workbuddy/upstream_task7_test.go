@@ -822,6 +822,16 @@ func TestTask7ChatUpstreamHTTPErrorMappingAndSanitization(t *testing.T) {
 	if len(ce.Message) > maxErrorSummaryByteCount || !utf8.ValidString(ce.Message) || !strings.Contains(ce.Message, "retry-after: 30") {
 		t.Fatalf("unicode truncation/retry-after: len=%d valid=%v msg=%q", len(ce.Message), utf8.ValidString(ce.Message), ce.Message)
 	}
+
+	// 上游正文可能原样回显当前凭据但没有任何标记；错误摘要必须按实际 token 精确脱敏。
+	bare := mapHTTPError(http.StatusUnauthorized, []byte(`{"message":"invalid token ACCESS-TOKEN-SYNTHETIC-REVIEW-123"}`), "",
+		"ACCESS-TOKEN-SYNTHETIC-REVIEW-123", "REFRESH-TOKEN-SYNTHETIC-REVIEW-456")
+	if strings.Contains(bare.Message, "ACCESS-TOKEN-SYNTHETIC-REVIEW-123") || strings.Contains(bare.Message, "REFRESH-TOKEN-SYNTHETIC-REVIEW-456") {
+		t.Fatalf("bare token leaked in error summary: %q", bare.Message)
+	}
+	if !strings.Contains(bare.Message, "invalid token") {
+		t.Fatalf("non-secret context removed from error summary: %q", bare.Message)
+	}
 }
 
 func TestTask7ChatReadsOnlyFourKiBErrorBody(t *testing.T) {

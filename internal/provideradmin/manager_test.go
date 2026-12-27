@@ -202,11 +202,14 @@ func TestManagerRejectsInvalidDefinitionsAndBuiltinEdits(t *testing.T) {
 		def  Definition
 	}{
 		{"builtin collision", validDefinition("workbuddy")},
+		{"builtin case variant collision", validDefinition("WorkBuddy")},
 		{"invalid id", validDefinition("bad/id")},
 		{"reserved id", validDefinition("api")},
 		{"unknown protocol", func() Definition { d := validDefinition("x1"); d.Type = "gemini"; return d }()},
 		{"empty base URL", func() Definition { d := validDefinition("x2"); d.Config.BaseURL = ""; return d }()},
 		{"bad base URL", func() Definition { d := validDefinition("x3"); d.Config.BaseURL = "ftp://x"; return d }()},
+		{"api key with newline", func() Definition { d := validDefinition("x6"); d.Config.APIKey = "sk-bad\nvalue"; return d }()},
+		{"api key with inner space", func() Definition { d := validDefinition("x7"); d.Config.APIKey = "sk bad"; return d }()},
 		{"no models", func() Definition { d := validDefinition("x4"); d.Config.Models = nil; return d }()},
 		{"duplicate model id", func() Definition {
 			d := validDefinition("x5")
@@ -366,6 +369,58 @@ func TestManagerReadsAndUpdatesCaseVariantDefinition(t *testing.T) {
 	}
 	if !strings.Contains(raw, `"apiKey":"old-secret"`) {
 		t.Fatalf("blank update key did not preserve original key in canonical field: %s", raw)
+	}
+}
+
+func TestDefinitionAlwaysIncludesHasAPIKeyFalse(t *testing.T) {
+	m, _, _, _ := testManager(t)
+	def := validDefinition("nokey")
+	def.Config.APIKey = ""
+	if _, err := m.Create(context.Background(), def); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.Definition("nokey")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"hasApiKey":false`) {
+		t.Fatalf("definition without key must still carry hasApiKey:false: %s", raw)
+	}
+}
+
+func TestEncodeDefinitionKeepsUnknownModelFields(t *testing.T) {
+	def := validDefinition("manual")
+	def.Config.APIKey = ""
+	existing := json.RawMessage(`{
+		"type": "openai-completions", "enabled": true,
+		"config": {
+			"baseURL": "https://old.example.test/v1",
+			"models": [{"id": "m1", "name": "Old", "vendorExtra": {"keep": 1}, "vendorFlag": "keep-me"}],
+			"extra": "keep"
+		}
+	}`)
+	raw, err := encodeDefinition(def, existing)
+	if err != nil {
+		t.Fatalf("encodeDefinition: %v", err)
+	}
+	if !strings.Contains(string(raw), `"vendorExtra"`) || !strings.Contains(string(raw), `"vendorFlag":"keep-me"`) {
+		t.Fatalf("unknown model fields were dropped: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"extra":"keep"`) {
+		t.Fatalf("config-level unknown field was dropped: %s", raw)
+	}
+	// 模型 ID 删除后，其扩展字段不再保留。
+	def.Config.Models = []ModelSpec{{ID: "m2", Name: "New"}}
+	raw, err = encodeDefinition(def, existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "vendorExtra") || strings.Contains(string(raw), "Old") {
+		t.Fatalf("deleted/replaced model extras survived: %s", raw)
 	}
 }
 

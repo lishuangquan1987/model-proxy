@@ -56,6 +56,22 @@ func TestStripLineCommentAtEOFAndEmpty(t *testing.T) {
 	}
 }
 
+func TestStripLineCommentTerminatedByCarriageReturn(t *testing.T) {
+	for _, in := range []string{"//c\r{\"a\":1}", "{\r\n\"a\":1, //c\r\"b\":2\r\n}"} {
+		out := mustStrip(t, []byte(in))
+		var got map[string]any
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatalf("Strip(%q) = %q, decode: %v", in, out, err)
+		}
+		if in == "//c\r{\"a\":1}" && got["a"].(float64) != 1 {
+			t.Fatalf("CR-terminated comment swallowed following content: %q -> %#v", out, got)
+		}
+		if in != "//c\r{\"a\":1}" && (got["a"].(float64) != 1 || got["b"].(float64) != 2) {
+			t.Fatalf("CRLF comment swallowed following field: %q -> %#v", out, got)
+		}
+	}
+}
+
 func TestStripRejectsUnterminatedBlockComment(t *testing.T) {
 	for _, in := range []string{`{"a":1} /* trailing`, `/*`, `{"a":1} /*/`} {
 		out, err := Strip([]byte(in))

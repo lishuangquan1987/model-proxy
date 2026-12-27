@@ -1120,6 +1120,9 @@ func parseThinking(raw json.RawMessage) (*core.Reasoning, error) {
 		if err := json.Unmarshal(body.BudgetTokens, &budget); err != nil {
 			return nil, errors.New("thinking.budget_tokens must be an integer")
 		}
+		if budget < 0 {
+			return nil, errors.New("thinking.budget_tokens must not be negative")
+		}
 	}
 	if thinkingType == "enabled" && budget > 0 {
 		return &core.Reasoning{BudgetTokens: budget}, nil

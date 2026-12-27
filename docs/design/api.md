@@ -5,9 +5,10 @@
 ## 1. 通用约定
 
 - 前缀 `/api`，JSON 请求与响应，UTF-8。
-- 统一错误体：`{"error":{"code":"...","message":"..."}}`，`code` 对齐 `core.ErrorCode`（见 [核心接口](interfaces.md) 第 5.1 节）；HTTP 状态码与 `core.Code` 映射一致。
+- 统一错误体：`{"error":{"code":"...","message":"..."}}`，`code` 对齐 `core.ErrorCode`（见 [核心接口](interfaces.md) 第 5.1 节）；HTTP 状态码与 `core.Code` 映射一致。非 `core.Error` 的 500 对外只返回固定文案 `internal server error`，不把本机路径等底层细节回显给客户端。
 - 鉴权：`server.apiKey` 非空时，`/api/*`、`/healthz`、`/{provider}/v1/*` 及逃生口 `/v1/*` 均校验 `Authorization: Bearer <key>` 或 `x-api-key`；`server.apiKey` 非空时不再校验 `Host` 头。`providers.<id>.apiKey` 仅覆盖该 provider 的数据面，不作用于 `/api/*` 与 `/healthz`。`server.apiKey` 为空且仅监听回环时免鉴权，但校验 `Host` 头仅允许 `localhost` / `127.0.0.1` / `[::1]` 防 DNS rebinding；无 `Origin` 或 `Origin` 与回环 `Host:port` 同源才通过，跨站 Origin 返回 403。非回环且 `server.apiKey` 为空时拒绝保存配置/启动。新配置默认 `server.host = 0.0.0.0`；全新 `config.json` 首次以非回环地址启动时会自动生成随机 `server.apiKey`（bind 成功后原子保存，随后每次启动复用）；已有显式配置不改写、已有非回环空令牌配置不自动补发。
-- `apiKey` 响应固定脱敏为 `"****"`（未设置返回 `""`）；`providers.<id>` 内任意嵌套对象/数组中的 `apiKey`（包括配置声明型实例的 `config.apiKey`）同样脱敏，空字符串保持 `""`、缺省保持缺省，真实值不回显。脱敏按 JSON token 流处理，重复的 `apiKey` 键和大小写变体都会逐个遮盖。PUT 中字段缺省、`""` 或 `"****"` 均表示不改（整份配置回写安全），`"__clear__"` 表示清空。`server.host` 只接受单个主机名或 IP（不能带端口、协议、路径、空白），`server.apiKey` 非空值不能含空白或控制字符；桌面设置页使用同一约束。
+- 鉴权先于请求体限制；尾斜杠不再做 301 自动重定向（避免受保护路径绕过鉴权中间件）。`server.shutdownGraceMs` 合法范围为 1–3600000ms。
+- `apiKey` 响应固定脱敏为 `"****"`（未设置返回 `""`）；`providers.<id>` 内任意嵌套对象/数组中的 `apiKey`（包括配置声明型实例的 `config.apiKey`）同样脱敏，空字符串保持 `""`、缺省保持缺省，真实值不回显。脱敏按 JSON token 流处理，重复的 `apiKey` 键和大小写变体都会逐个遮盖。PUT 中字段缺省、`""` 或 `"****"` 均表示不改（整份配置回写安全），`"__clear__"` 表示清空。`server.host` 只接受单个主机名或 IP（不能带端口、协议、路径、空白），`server.apiKey` 非空值不能含空白或控制字符；桌面设置页使用同一约束，且不接受 `__clear__`/`****` 作为新令牌。
 - 配置写入统一原子落盘：临时文件 + fsync + `os.Rename` + 进程内串行锁。
 
 ## 2. 端点清单
@@ -31,7 +32,7 @@
 | GET | `/api/providers/{id}/config` | — | `{"fields":[core.ConfigField],"values":{...}}` |
 | PATCH | `/api/providers/{id}/config` | provider 配置字段 JSON（仅 `Readonly=false`） | 调 `core.Configurable.SetConfig()`，原子落盘并重建 provider（10s 宽限），返回最新配置视图 |
 | POST | `/api/discovery/scan` | — | 重新并行扫描（每个 Detector 2s 超时），返回 `[]ProviderView` |
-| GET | `/api/logs` | `limit=200&offset=0&provider=&status=&protocol=&model=` | `{"items":[UsageRecord],"total":int}` |
+| GET | `/api/logs` | `limit=200&offset=0&provider=&status=&protocol=&model=`（缺省/非法 limit 回落 200，超过 1000 收敛为 1000；offset 缺省/非法/负数按 0） | `{"items":[UsageRecord],"total":int}`（total 为过滤后、分页前总数，与 items 同一快照） |
 | GET | `/api/logs/stream` | 同上筛选参数 | SSE `event: log` + `data: <UsageRecord JSON>` 实时推送新日志行（HTTP，非 WebSocket） |
 | GET | `/api/logs/debug` | — | `{"items":[...]}`，读取 `usage.debugDetails` 内存环形缓冲（最近 100 条脱敏摘要，不落盘） |
 | GET | `/api/usage` | `range=today\|7d\|30d&from=&to=&groupBy=day\|provider\|model\|protocol\|counter` | `UsageSummaryView`（见 [Token 消耗统计](usage.md) 第 5 节） |
@@ -42,6 +43,8 @@
 | GET | `/healthz` | — | `200 {"status":"ok","version":"<semver>","time":"<RFC3339>"}`，仅进程存活即 200，鉴权策略同上 |
 
 2026-12-27 实现注记：`/api/state` 的 Provider 项对配置声明型实例多一个 `"custom":true` 标记（内置实例省略）；
+配置了专属数据面 `providers.<id>.apiKey` 的实例另带 `"hasRouteAPIKey":true`（只回传布尔标记，不含密钥；
+不含 `config.apiKey`，那是上游凭据）。两个字段随每次轮询反映当前配置，界面接入片段据此选择占位符。
 数据面与管理模型路由改为 `/:provider/v1/*`、`/api/providers/:id/models` 动态参数路由，但会先按已注册
 Provider 列表检查，未知 ID 仍返回与 `NoRoute` 相同的 404 `unknown route`（`providers` 列出当前可用 ID）。
 `POST /api/providers` 与 `PUT /api/providers/{id}` 请求体上限 1 MiB，超限返回 413 `invalid_request`
@@ -84,7 +87,8 @@ type ProviderView struct {
 	Candidates  []discovery.Candidate `json:"candidates"`  // 含 Paths，不含 token
 	Status      core.Status           `json:"status"`
 	Stopping    bool                  `json:"stopping"`
-	Custom      bool                  `json:"custom,omitempty"` // 配置声明型 Provider（可从界面编辑/删除）
+	Custom      bool                  `json:"custom,omitempty"`       // 配置声明型 Provider（可从界面编辑/删除）
+	HasRouteAPIKey bool               `json:"hasRouteAPIKey,omitempty"` // 非敏感标记：已配置专属数据面 apiKey
 }
 
 type ProviderModelsView struct {

@@ -203,6 +203,12 @@ func warmProviders(ctx context.Context, providers map[string]core.Provider) *syn
 				if err == nil {
 					delay = providerWarmPollInterval
 				} else {
+					// 已退休/关闭的实例（如动态 Provider 被替换或删除）报 provider_disabled：
+					// 退出 worker，避免永久每 30s 唤醒一个不会再被使用的旧实例。
+					var ce *core.Error
+					if errors.As(err, &ce) && ce.Code == core.CodeProviderDisabled {
+						return
+					}
 					slog.Debug("provider warmup failed", "provider", id)
 				}
 				timer := time.NewTimer(delay)
@@ -243,6 +249,9 @@ func setupRuntime(opts cliOptions) (*appRuntime, error) {
 	overrideHost, overridePort := "", 0
 	if opts.host != "" {
 		overrideHost = server.NormalizeHost(opts.host)
+		if !gateway.ValidListenHost(overrideHost) {
+			return nil, fmt.Errorf("invalid --host %q: must be a single hostname or IP address", opts.host)
+		}
 	}
 	if opts.port != 0 {
 		if opts.port < 1 || opts.port > 65535 {

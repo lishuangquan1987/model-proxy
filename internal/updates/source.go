@@ -29,6 +29,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/egoist/mygo/netproxy"
 )
 
 const (
@@ -191,10 +193,12 @@ func (s *Source) manifestURL() (string, error) {
 
 // httpClient 返回本次请求使用的客户端副本。默认不设总超时（由请求上下文与
 // 响应头计时器控制），并拒绝非 HTTPS 重定向，避免镜像把请求降级成明文。
+// 未传入 Client 时使用 MyGo 的 netproxy（Windows 读系统代理 / PAC，并支持环境变量），
+// 与 MyGo updater 自身的网络行为一致；文档承诺支持系统代理。
 func (s *Source) httpClient() *http.Client {
 	base := s.Client
 	if base == nil {
-		base = http.DefaultClient
+		base = &http.Client{Transport: netproxy.Transport()}
 	}
 	c := *base
 	if c.CheckRedirect == nil {
@@ -563,8 +567,13 @@ func (s *Source) probeSpeed(ctx context.Context, u string) float64 {
 	}
 	rest, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, limit-int64(need)))
 	n := int64(need) + rest
+	// Windows 上 time.Now 粒度较粗，小样本 probe 可能得到 0 耗时；此时不能丢弃镜像，
+	// 按最小正耗时估算（高吞吐），避免候选镜像被误排除。
 	elapsed := time.Since(started).Seconds()
-	if n <= 0 || elapsed <= 0 {
+	if elapsed <= 0 {
+		elapsed = 1e-9
+	}
+	if n <= 0 {
 		return 0
 	}
 	return float64(n) / elapsed

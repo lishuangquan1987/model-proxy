@@ -796,3 +796,50 @@ git diff --check
 
 - 实现提交 `c9ee1c36a891dd51bd213df14edc80127a0279d1` 成功推送 `44a0cfc..c9ee1c3  main -> main`（初次及连续重试遇到 GitHub 443 连接超时，网络恢复后重试成功；本地 HEAD 与 `origin/main` 一致）。
 - 本段交接记录随后以独立 docs 提交追加并再次推送，不以补记提交作为产品代码变更。
+
+## 21. 第十一轮续作交接（2026-12-27/28：多智能体全仓审查与修复）
+
+> 状态：按用户目标“启用多智能体对项目代码进行审核（bug/代码质量/功能与文档一致性），审计属实问题并修改，再复审直至无问题”完成第一轮并行审查与修复。16 个独立只读审查者覆盖 5 大领域（provideradmin/server、ui、core/gateway、协议/wire/providers、usage/updates/CLI）；因单次范围过大曾出现上下文耗尽，后续拆分为极小范围重派并全部产出结论。所有发现由主智能体逐条核实代码/复现后修复（无 P0/P1，实锤 P2/P3 见 §21.2），最终全仓验证通过。第二轮独立复审待进行（见 §21.4）。
+
+### 21.1 审查组织
+- 任务板与独立只读子智能体：review-admin（provideradmin/server 管理面）、review-ui1/3/4（UI 表单与多 IP / 主界面与信号 / 客户端与设置）、review-core1/3（core/gateway、server 非管理面）、review-cmd2（cmd 运行时/CLI/shutdown）、review-protocol1（入站协议/上游 wire）、review-providers1（providers 配置/状态/重试/关闭/脱敏）、review-aux1/2（usage/tokens/jsonc/discovery、updates/UI 更新/CLI）。
+- 首次分组范围过大的 review-core、review-protocols、review-aux、review-ui 均上下文耗尽无产出，已拆为小范围（C1/C2a/C2b、D1/D2、E1/E2、B1/B2a/B2b）重派；结论均为“通过，无 P0/P1”。
+
+### 21.2 已核实并修复的问题（P2/P3）
+- **gateway 别名**：被禁用（`disabled`）的别名键此前仍可解析并出现在目录；`usableAliases` 现排除被禁用 alias key，`resolveModel`/`Catalog` 一致。补回归测试与文档（design.md 同步“真实 id 优先、不再报错拒绝”）。
+- **监听地址校验**：`ValidListenHost` 现拒绝 IPv6 zone 中含空白/斜杠/冒号等字符（如 `fe80::1%eth 0`）；`NormalizeHost` 只剥离一层成对方括号，`[[::1]]` 交给校验拒绝。补 `ui_test`/`server_test`。
+- **配置声明解析/管理**：
+  - `providers.DecodeDefinition`/`ResolveDynamic` 对大小写变体做确定性解析（精确小写优先，多个非小写变体并存报歧义错误），不再随 Go map 迭代随机命中；
+  - 保留路径 ID（`api`/`healthz`/`assets`/`static`/`v1`）与“与内置 Provider 仅大小写不同”的 ID（如 `WorkBuddy`）在启动解析、`POST`、`PUT` 统一拒绝；
+  - `hasApiKey` 始终输出 true/false（去掉 `omitempty`），与 api.md/configured.md 契约一致；
+  - 上游 API Key 在表单/管理器统一拒绝空白与控制字符（与 `server.apiKey` 一致）；
+  - `models[]` 元素上未建模的扩展字段在编辑时按模型 id 保留（已删除模型不保留），`encodeDefinition` 读取旧 `models` 时大小写变体确定性处理。
+- **数据面 SSE Flush**：`ginHandler` 改为传 `flushErrorWriter`（暴露 `FlushError` 并解包到底层 writer），修复 gin 的 `Flush()` 吞掉写错误导致 SSE/Flush 错误无法回传协议层的问题。
+- **server 其他**：关闭尾斜杠 301（避免受保护路径绕过鉴权中间件）；`shutdownGraceMs` 上限 3600000（防时间溢出为负）；非 `core.Error` 的 500 对外固定 `internal server error`（不回显本机路径）；`/api/logs` 总数与 items 改为同一把锁快照（`Store.FilteredWithTotal`）；`/api/state` 对配置了专属数据面 `apiKey` 的 Provider 返回非敏感标记 `hasRouteAPIKey:true`。
+- **WorkBuddy**：错误摘要按本轮实际 access/refresh token 精确脱敏（防错误正文原样回显无标记裸 token）；`Close` 取消生命周期 context 终止在途 `Refresh` 并阻止关闭后写 `lastErr`；新增 `close_refresh_test.go`。`mapHTTPError`/`sanitizeSummary` 支持传入 secrets。
+- **Provider URL 一致性**：`localagent.upstreamURL` 统一拒绝 URL userinfo；DSH/Claude Code/Codex 的 baseURL 校验同样拒绝 userinfo（与 compatible/opencode/deepseek 一致）；更新 `localagent` 测试（原 userinfo 网络错误脱敏场景改为“拒绝 + query secret 仍脱敏”）。
+- **UI**：
+  - `hasRouteAPIKey` 接入 `/api/state`，`providerHasOwnAPIKey` 优先用实时标记（修复会话内新建/删除/编辑后接入指引三态失真）；
+  - IPv6 监听地址用 `net.JoinHostPort` 展示（侧栏 + 概览），`formatCount` 正确处理 999950→1M 等进位；
+  - 概览 Provider 卡片非就绪且无 Message 时不再显示“状态正常”（按状态给出合适文案）；详情头部去除重复“已启用/已禁用”标签；
+  - 侧栏在未加载/错误时不再显示“尚未注册 Provider”；
+  - 设置页拒绝 `__clear__`/`****` 作为新令牌；调试明细提示如实说明“当前尚未实现环形缓冲与 /api/logs/debug”；用量卡提示“点击保存后生效”；
+  - 编辑表单有未保存修改（draft baseline 指纹）时拦截切页/打开其他 Provider/再次添加（显式“取消”可放弃草稿离开），补 Tester 点击回归测试。
+- **usage/jsonc**：
+  - `ErrorSummary` 入内存/落盘前统一清洗非法 UTF-8（`strings.ToValidUTF8` → U+FFFD），内存/CSV/重载一致；损坏行判定增加零 Time / 空 ID（`{}`/`null` 计为损坏）；
+  - 过期文件删除失败降级为 warn（不阻断启动/写入，过期文件排除在内存快照外）；
+  - JSONC 行注释同时识别 `\r` 作为结束（避免仅 CR 换行吞掉后续内容）。
+- **updates**：
+  - `probeSpeed` 在 `elapsed<=0`（Windows 粗粒度时钟的小样本）不再返回 0 丢弃镜像，改按最小正耗时估算；补测试；
+  - 默认更新 HTTP 客户端使用 MyGo `netproxy.Transport()`（Windows 系统代理/PAC 或环境变量），与 `updates.md` 承诺一致；补测试。
+- **cmd**：`--host` 启动前用 `gateway.ValidListenHost` 校验（非法值在 bind/落盘前拒绝，补回归测试）；`warmProviders` 对已关闭（`provider_disabled`）实例退出 worker，避免动态 Provider 替换/删除后永久空转。
+- **文档同步**：`docs/design/{api,design,interfaces,ui,usage,updates}.md` 与 `providers/configured.md`；修复 `interfaces.md` 过期的 `RecordParseError`/handler 签名；澄清 10s 宽限实际实现仅为“延迟 Close”，内置 Provider 启停/强制 cancel 状态机仍未实现；`debugDetails` 标注为尚未实现的保留字段；补充 Windows `chmod` 不改变 NTFS DACL 的说明与 `models[]` 保留语义。
+
+### 21.3 验证
+- 全仓：`gofmt`（LF 规范化后全部 Go 文件）、`go vet ./...`、`go test ./... -count=1 -timeout 15m` 全部通过（26 包 ok；cmd 4.1s、gateway 5.7s、workbuddy 6.4s、server 4.3s、ui 4.3s、updates 4.8s、usage 3.8s 等）。
+- 新增/扩展测试：`gateway` 禁用别名、`registry` 保留路径/大小写歧义、`provideradmin` hasApiKey false / 模型扩展字段保留 / 大写内置冲突 / API Key 空白、`protocol/anthropic` 负 budget 拒绝、`providers/*` userinfo 拒绝、`workbuddy` 裸 token 脱敏 + Close 取消 Refresh、`server` 尾斜杠鉴权/grace 上限/方括号 host/hasRouteAPIKey、`ui` 草稿守卫/IPv6 显示/进位/状态文案/令牌哨兵、`usage` UTF-8 清洗/损坏行、`jsonc` CR 结束、`updates` probeSpeed/netproxy、`cmd` --host 校验。
+- 未运行：`-race`（环境 cgo 限制，沿既有留档）；未做真实桌面 CUA/E2E、未发布安装版、未调用真实上游。
+
+### 21.4 第二轮复审（待进行）
+- 下一步：对修复后的区域启动新一轮无上下文独立只读审查（重点：gateway 别名语义、provideradmin 写回/大小写/保留 ID、workbuddy 生命周期、updates 代理/probeSpeed、UI 草稿与 hasRouteAPIKey、usage 代码路径、server flush/鉴权），逐条核实并处理；复审通过后提交推送。
+- 已知残留（未在本次修复，沿 HANDOFF §19.7/§19.8/§20.4 留档）：10s 宽限仍不主动 cancel 在途流、内置 Provider 启停/模型策略编辑未实现、退休实例不在 shutdown Snapshot、`/api/state` DynamicIDs 与 cfg.Get 非同锁、`usage.retentionDays` Store 写入窄并发窗、provider panic 记 ok/200、`-race` 不可用、真实 CUA/E2E 未做等。

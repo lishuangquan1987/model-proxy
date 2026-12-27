@@ -34,8 +34,13 @@ type Provider struct {
 	logger      *slog.Logger
 
 	mu            sync.RWMutex
+	closed        bool
 	refreshMu     sync.Mutex
 	refreshFlight *providerRefreshFlight
+	// lifecycleCtx/lifecycleCancel 由 Close 取消，用于终止本实例的后台刷新；保留
+	// context.WithoutCancel 的语义，使调用方断开不终止已在进行的 token 轮换。
+	lifecycleCtx    context.Context
+	lifecycleCancel context.CancelFunc
 }
 
 type lastErrKind uint8
@@ -49,6 +54,13 @@ const (
 type providerRefreshFlight struct {
 	done chan struct{}
 	err  error
+}
+
+// isClosed reports whether Close has shut the provider down.
+func (p *Provider) isClosed() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.closed
 }
 
 type providerConfig struct {
@@ -117,17 +129,20 @@ func New(deps providers.Deps, raw json.RawMessage) (core.Provider, error) {
 	// authFile/electronBin 只能经受 task 6 新增的 setConfig 入口修改。
 	auth.setConfig(cfg.AuthFile, cfg.ElectronBin)
 	catalog := &CatalogStore{client: client, cacheDir: deps.DataDir}
+	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
 	return &Provider{
-		meta:        core.Meta{ID: Kind.ID, Name: Kind.Name, Description: Kind.Description},
-		client:      client,
-		auth:        auth,
-		catalog:     catalog,
-		locator:     locator,
-		appVersion:  cfg.AppVersion,
-		cliVersion:  cfg.CLIVersion,
-		authFile:    cfg.AuthFile,
-		electronBin: cfg.ElectronBin,
-		logger:      logger,
+		meta:            core.Meta{ID: Kind.ID, Name: Kind.Name, Description: Kind.Description},
+		client:          client,
+		auth:            auth,
+		catalog:         catalog,
+		locator:         locator,
+		appVersion:      cfg.AppVersion,
+		cliVersion:      cfg.CLIVersion,
+		authFile:        cfg.AuthFile,
+		electronBin:     cfg.ElectronBin,
+		logger:          logger,
+		lifecycleCtx:    lifecycleCtx,
+		lifecycleCancel: lifecycleCancel,
 	}, nil
 }
 
@@ -364,13 +379,23 @@ func (p *Provider) refreshOnce(ctx context.Context) error {
 }
 
 func (p *Provider) runRefresh(flight *providerRefreshFlight, caller context.Context) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(caller), 15*time.Second)
+	// 调用方断开（如前端取消）不终止已在进行的 token 轮换；Close 会取消本实例生命周期，
+	// 使退休实例的后台刷新尽快结束、不再写缓存或更新状态。未初始化生命周期的测试/旧构造
+	// 仍保留原来的 WithoutCancel 语义。
+	base := context.WithoutCancel(caller)
+	if p.lifecycleCtx != nil {
+		base = p.lifecycleCtx
+	}
+	ctx, cancel := context.WithTimeout(base, 15*time.Second)
 	defer cancel()
 	err := p.refreshOnce(ctx)
-	if err != nil {
-		p.setLastErr(err.Error())
-	} else {
-		p.clearLastErr()
+	// 关闭后不再改写 lastErr：后台刷新属于已退休实例，其错误不应出现在新实例或界面状态里。
+	if !p.isClosed() {
+		if err != nil {
+			p.setLastErr(err.Error())
+		} else {
+			p.clearLastErr()
+		}
 	}
 	p.refreshMu.Lock()
 	flight.err = err
@@ -474,8 +499,15 @@ func (p *Provider) SetConfig(ctx context.Context, raw json.RawMessage) error {
 	return nil
 }
 
-// Close 幂等取消并等待 Provider 的在途 Electron 密钥查询，供运行时关闭和测试清理使用。
+// Close 幂等取消并等待 Provider 的在途 Electron 密钥查询与后台刷新，供运行时关闭和测试清理使用。
 func (p *Provider) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	cancel := p.lifecycleCancel
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if p.locator != nil {
 		p.locator.Close()
 	}

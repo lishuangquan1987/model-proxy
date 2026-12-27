@@ -354,6 +354,57 @@ func TestProviderEditCreateAndUpdateFlow(t *testing.T) {
 	}
 }
 
+// 编辑表单有未保存修改时不能静默切页/覆盖草稿；显式取消或保存后可以离开。
+func TestUnsavedProviderDraftBlocksNavigation(t *testing.T) {
+	a := newTestUI(t)
+	a.ctx = context.Background()
+	tt := mgo.NewTester(a.View, 1240, 1400)
+	defer tt.Close()
+	tt.Frame()
+
+	if err := tt.Click("添加 Provider"); err != nil {
+		t.Fatalf("click add provider: %v", err)
+	}
+	tt.Frame()
+	if a.providerEdit == nil || a.page.Peek() != pageProviderEdit {
+		t.Fatalf("create form not opened: page=%q edit=%v", a.page.Peek(), a.providerEdit)
+	}
+	// 未修改时可以自由离开（通过 UI 点击导航，确保在 UI 上下文内执行）。
+	if err := tt.Click("概览"); err != nil {
+		t.Fatalf("click overview: %v", err)
+	}
+	tt.Frame()
+	if a.page.Peek() != pageOverview || a.providerEdit != nil {
+		t.Fatalf("clean form should leave without block: page=%q edit=%v", a.page.Peek(), a.providerEdit)
+	}
+
+	// 修改草稿后：点击导航/添加 Provider/其他 Provider 都应被阻止，草稿保留。
+	if err := tt.Click("添加 Provider"); err != nil {
+		t.Fatalf("click add provider again: %v", err)
+	}
+	tt.Frame()
+	f := a.providerEdit
+	f.baseURL.Set("https://draft.example.test/v1")
+	a.bumpProviderEdit()
+	tt.Frame()
+	before := f.draftKey()
+	if err := tt.Click("概览"); err != nil {
+		t.Fatalf("click overview with draft: %v", err)
+	}
+	tt.Frame()
+	if a.providerEdit != f || a.page.Peek() != pageProviderEdit || f.draftKey() != before {
+		t.Fatalf("draft was replaced or navigation not blocked: page=%q sameForm=%v", a.page.Peek(), a.providerEdit == f)
+	}
+	// 显式取消可放弃草稿并离开。
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click cancel: %v", err)
+	}
+	tt.Frame()
+	if a.providerEdit != nil || a.page.Peek() != pageOverview {
+		t.Fatalf("cancel did not discard draft/leave edit page: page=%q edit=%v", a.page.Peek(), a.providerEdit)
+	}
+}
+
 func TestProviderEditPageShowsLoadError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

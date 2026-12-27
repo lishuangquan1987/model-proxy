@@ -615,7 +615,15 @@ func TestProviderEmitErrorWinsOverCancellation(t *testing.T) {
 }
 
 func TestProviderNetworkErrorDropsURLSecrets(t *testing.T) {
-	snap := testSnapshot("https://user:pa%24%24@example.test/v1?client_secret=clientvalue&x=anyvalue")
+	// URL 内嵌 userinfo 会在快照校验阶段被拒绝，不再进入网络请求；query 中的敏感参数仍被
+	// 发送到上游，网络错误摘要必须脱敏。
+	badSnap := testSnapshot("https://user:pa%24%24@example.test/v1?client_secret=clientvalue&x=anyvalue")
+	badProvider := New(core.Meta{ID: "x"}, &http.Client{}, &testSource{snap: badSnap})
+	if err := badProvider.Warm(context.Background()); err == nil || !strings.Contains(err.Error(), "user info") {
+		t.Fatalf("userinfo base URL should be rejected, got %v", err)
+	}
+
+	snap := testSnapshot("https://example.test/v1?client_secret=clientvalue&x=anyvalue")
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return nil, &url.Error{Op: "Post", URL: r.URL.String(), Err: errors.New("dial failed")}
 	})}
@@ -628,7 +636,7 @@ func TestProviderNetworkErrorDropsURLSecrets(t *testing.T) {
 	if !errors.As(err, &ce) || ce.Code != core.CodeUpstreamUnavailable {
 		t.Fatalf("error = %v", err)
 	}
-	for _, bad := range []string{"client_secret", "clientvalue", "anyvalue", "pa%24%24"} {
+	for _, bad := range []string{"client_secret", "clientvalue", "anyvalue"} {
 		if strings.Contains(ce.Message, bad) {
 			t.Fatalf("network error leaked %q: %s", bad, ce.Message)
 		}

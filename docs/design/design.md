@@ -226,13 +226,13 @@ POST /workbuddy/v1/messages
 
 - 未知字段忽略并打 warn 日志；原子写入 = 临时文件 + fsync + `os.Rename` + 进程内串行锁，写失败回滚内存态（A22）。
 - `candidate` 取值同 `discovery.Candidate.ID`；v1 仅 `cn`，为空时按 `Auth` 优先 + 凭据文件 mtime 自动选择（A17/A24）。
-- `models.<id>.disabled` 是**黑名单**（默认全暴露），UI 里能开关。别名单向「客户端名→上游 id」、只解析一跳、禁止链式与循环；保存配置时拒绝自引用/循环/与真实 id 冲突；别名目标必须在当前目录且未被禁用；目录外模型返回 404 `not_found`（A20）。
+- `models.<id>.disabled` 是**黑名单**（默认全暴露），UI 里能开关。别名单向「客户端名→上游 id」、只解析一跳、禁止链式与循环；保存配置时拒绝自引用/循环；与真实模型 id 同名的别名键在解析时被真实 id 覆盖（真实 id 优先，不再报错拒绝）；被禁用的别名键不再生效，别名目标必须在当前目录且未被禁用；目录外模型返回 404 `not_found`（A20）。
 - `aliases` 解决 Agent 硬编码 Claude 模型名的问题；按 provider 生效，在 service 层解析，日志同时记录请求模型与解析结果；响应 `model` 字段回显客户端请求模型名（含别名）。
-- `usage.retentionDays` 控制消耗记录与请求日志的保留天数，默认 90；`usage.enabled` 可关闭记录；`usage.debugDetails` 默认 false（见 `usage.md`）。
+- `usage.retentionDays` 控制消耗记录与请求日志的保留天数，默认 90；`usage.enabled` 可关闭记录；`usage.debugDetails` 默认 false（保留字段：当前版本的调试明细环形缓冲与 `/api/logs/debug` 尚未实现，见 `usage.md`）。`server.shutdownGraceMs` 取值范围 1–3600000（毫秒），超出返回 400。
 - `providers.<id>` 是各 provider 自己的配置块（由 provider 解析），公共层只解释 `enabled`/`port`/`apiKey`/`candidate` 等通用字段；`Plugin.New` 收到的 `raw` 为去掉 `enabled` 后的该块。
 - 本地智能体 provider 可分别用 `providers.dsh.home/profile`、`providers.claude-code.configDir`、`providers.codex.home`、`providers.deepseek.home/configPath`、`providers.qwen.configDir`、`providers.opencode.configPath/configDir/authFile` 覆盖本地配置位置；这些字段不保存凭据。配置读取路径、上游协议、模型能力与范围限制见 [本地智能体 provider](providers/local-agents.md)。默认配置中全部内置 provider（`workbuddy` 与六个本地智能体 provider）均启用，旧配置加载时会补齐缺失项。
 - `providers.<id>` 中非内置且带 `type` 的配置块声明一个上游 provider 实例：`type` 通过 `providers.Driver` 接口选择实现（`openai-completions`、`anthropic-messages`、`responses`；由 `internal/providers/compatible` 提供），`config` 是该实现的配置块（`baseURL`、`apiKey`、`auth`、`models`）；每个实例拥有自己的 `/<id>/v1/*` 入口与裸模型 ID。不是固定的 `custom` provider，详见 [配置声明型上游 provider](providers/configured.md)。2026-12-27 起可在桌面界面“添加 Provider”表单或 `/api/providers` 管理 API 中新增/编辑/删除，无需手工编辑 `config.json`；配置文件仍等价兼容。
-- 凭据（token、refresh token）只存于数据目录的私有缓存文件（POSIX 0600 文件 + 0700 目录；Windows 以 NTFS ACL 限制仅当前用户与 SYSTEM）或来自本机客户端；不写入主配置，不出现在管理 API 响应中。**例外**：用户手动填写并保存在 `config.json` 的 `providers.<id>.config.apiKey` 属于用户主动管理的上游配置，原子写文件权限 0600；`GET /api/config` 与任何管理响应一律脱敏为 `"****"`，数据面错误/状态/日志/用量不包含。
+- 凭据（token、refresh token）只存于数据目录的私有缓存文件（POSIX 0600 文件 + 0700 目录；Windows 以 NTFS ACL 限制仅当前用户与 SYSTEM）或来自本机客户端；不写入主配置，不出现在管理 API 响应中。**例外**：用户手动填写并保存在 `config.json` 的 `providers.<id>.config.apiKey` 属于用户主动管理的上游配置，原子写文件权限 0600（Windows 上 `chmod` 不改变 NTFS DACL，依赖数据目录继承的 ACL，建议置于仅当前用户可访问的位置）；`GET /api/config` 与任何管理响应一律脱敏为 `"****"`，数据面错误/状态/日志/用量不包含。上游错误摘要一律按本轮请求实际使用的凭据精确脱敏（包括 WorkBuddy 错误体中无标记回显的裸 token）。
 - **配置热生效矩阵**（A22）：`models.*`、`server.apiKey`、`usage.*` 即时生效；`providers.<id>` 凭据相关字段重建该 provider（在途流按 10s 宽限）；`server.host/port` 的目标设计是先 bind 新地址成功再切换并关旧监听（失败保留旧端口）——**当前 M3 实现只持久化，运行中不重绑、保存时不 bind，需重启生效**（`/api/state` 始终报告实际绑定地址，见 [ui.md](ui.md) §6 注）；`ui.theme` 写入配置并由桌面 UI 立即应用；`ui.autoCheckUpdates` 是保留字段，实际自动检查偏好由 MyGo updater 插件的 `updater.json` 维护（见 [updates.md](updates.md) §9）；`data-dir` 仅启动读取；不监听外部手工改文件。**当前实现**：`PUT /api/config` 只应用 `server`、`usage`、`ui.theme`；配置声明型 Provider 的创建/编辑/删除由 `/api/providers`（`internal/provideradmin`）原子写配置并即时重建或撤销运行时实例及数据面路由；内置 Provider 的启停/配置重建与 `models.*` 写端点尚未实现；`server.host/port` 保存后需重启。手工改 `config.json` 仍需重启。
 
 ## 8. 错误模型
@@ -263,13 +263,13 @@ POST /workbuddy/v1/messages
 
 布局参考 JetBrains Toolbox：左侧是全局导航 + Provider 列表（每项带启用开关），右侧显示当前选中项的详情。UI 通过 `/api/*` 获取通用数据渲染 provider，管理服务同进程直连 gateway/service；**新增 provider 不需要写 UI 代码**。完整布局、交互与验收见 [界面与交互设计](ui.md)。
 
-- **Provider 启停**：左栏与详情页各有一个开关；禁用瞬间进入 `stopping`（新请求立即 404 `provider_disabled`），进行中的请求最多等待 10 秒后取消并发送协议错误事件；启用状态持久化，重启后保持；不禁用发现，不删除凭据、缓存和历史统计。
+- **Provider 启停**：左栏与详情页各有一个开关；禁用瞬间进入 `stopping`（新请求立即 404 `provider_disabled`），进行中的请求最多等待 10 秒后取消并发送协议错误事件；启用状态持久化，重启后保持；不禁用发现，不删除凭据、缓存和历史统计。**当前实际实现**：内置 Provider 的启停/10s draining 状态机尚未实现；配置声明型 Provider 的编辑/删除会让旧实例在 10s 宽限期后被 `Close`（不主动 cancel 已开始的在途请求，宽限期内旧实例不再接收新请求）；真正的 10s 后强制 cancel 并回写协议错误事件属于后续目标，见 `ui.md` §8 与 `HANDOFF.md`。
 - **概览**：运行状态、监听地址/端口、各 provider 状态（就绪 / 未登录 / 降级）、模型数、今日请求与错误、今日 token 消耗、当前生效的模型映射。
 - **模型**：按 provider 分组的模型表（名称、id、上下文、最大输出、图片/工具/推理能力、来源 live/cache/fallback）、启停开关、别名映射、刷新目录、发送测试消息验证连通。
   2026-12-26：Provider 详情页的只读“模型”页签已接入（打开页签或手动刷新才调用 `GET /api/providers/{id}/models`，不参与 2s `/api/state` 轮询）；启停开关、别名映射编辑、发送测试消息仍未实现。
 - **接入**：一键复制 OpenAI/Anthropic base URL、curl 示例、Claude Code 环境变量、常见 Agent 配置片段。Provider 配置了专属 `apiKey` 时，片段使用 `<该 Provider 的专属 apiKey>` 占位符并说明它覆盖网关令牌（界面只接收“是否存在专属 key”的非敏感标记，不回显密钥）；否则 `server.apiKey` 非空时提示填网关访问令牌（不要用 `sk-local`）；仅显式回环且两者均无时可填任意非空占位符。2026-12-27 修正：监听 `0.0.0.0` 时列出本机所有可用 IPv4 单播地址（监听 `::` 时列出 IPv4 与 IPv6 单播地址），排除回环/链路本地，不用内部 `127.0.0.1` 冒充局域网地址；仅无可用非回环 IP 时回退回环。每个地址/对应 Claude Code 片段都可单独复制。
 - **统计**：时间范围（今日 / 7 天 / 30 天 / 自定义）、按日趋势图（`ant.ChartPlot` 自绘输入/输出堆叠柱状图）、按 provider 与模型的排行表、本地计数口径（`heuristic-v1`）说明、导出 CSV；不计算金额。
-- **日志**：实时请求流水（SSE 推送，时间、provider、协议、请求模型/实际模型、输入输出 token、首字耗时、总耗时、状态、错误摘要）。默认只记录元数据，不记录 prompt 内容；调试明细默认关闭，开启后仅在内存环形缓冲保留最近 100 条脱敏摘要。
+- **日志**：实时请求流水（SSE 推送，时间、provider、协议、请求模型/实际模型、输入输出 token、首字耗时、总耗时、状态、错误摘要）。默认只记录元数据，不记录 prompt 内容；`usage.debugDetails` 为保留字段，开启后仅在内存环形缓冲保留最近 100 条脱敏摘要（**当前尚未实现该环形缓冲与 `/api/logs/debug`，开关只持久化配置**）。
 - **设置**：端口、监听地址、访问令牌、数据目录、模型别名与启停、主题、软件更新、开机自启/托盘；`＋` 打开「发现的应用」抽屉/页。
 - **本地发现**：按 Kind 列出本机已安装的候选（例如 WorkBuddy 国内版），显示版本、状态与探测路径；`ready` 可一键启用，`needs_login` 提示先登录，仅发现未支持的显示“接入开发中”。发现本身不改变运行状态。当前 `dsh` / `claude-code` / `codex` / `deepseek` / `qwen` / `opencode` 作为直接读取显式配置的 provider 默认登记，不属于这套自动发现的候选。
 - **Provider 详情页**：页签为概览 / 模型 / 接入 / 设置；展示 `Meta`、`Status`、`Details`；按钮根据可选接口 `Refresher`、`Diagnoser`、`Configurable` 动态出现。诊断信息包含凭据文件路径、格式（明文/加密）、Electron 路径等，不包含 token。

@@ -163,6 +163,17 @@ func TestSourceMissingBadAndUnsupportedConfig(t *testing.T) {
 			t.Fatalf("error = %#v", err)
 		}
 	})
+	t.Run("base url with userinfo is rejected", func(t *testing.T) {
+		writeDSHConfig(t, strings.Replace(dshSuccessConfig, "https://router.example/v1", "https://user:pass@router.example/v1", 1))
+		_, err := (&source{}).Load(context.Background())
+		var le *localagent.LoadError
+		if !errors.As(err, &le) || le.State != core.StateDegraded || !strings.Contains(le.Message, "baseURL") {
+			t.Fatalf("error = %#v", err)
+		}
+		if strings.Contains(err.Error(), "pass") {
+			t.Fatalf("error leaked URL credentials: %v", err)
+		}
+	})
 	t.Run("no routes", func(t *testing.T) {
 		writeDSHConfig(t, "[]\n")
 		_, err := (&source{}).Load(context.Background())

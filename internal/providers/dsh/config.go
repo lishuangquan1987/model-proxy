@@ -449,6 +449,9 @@ func validateBaseURL(raw string) (string, error) {
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", errors.New("baseURL must be an absolute http(s) URL")
 	}
+	if u.User != nil {
+		return "", errors.New("baseURL must not contain user info; use an API key field instead")
+	}
 	return u.Scheme + "://" + u.Host, nil
 }
 

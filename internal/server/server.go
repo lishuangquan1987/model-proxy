@@ -94,6 +94,8 @@ func NewRouterWithAddressAndAdmin(cfg *gateway.ConfigStore, store *usage.Store, 
 	}
 
 	r := gin.New()
+	// 关闭尾斜杠自动重定向：gin 在中间件之前执行 301，会使带尾斜杠的受保护路径绕过鉴权。
+	r.RedirectTrailingSlash = false
 	// 鉴权先于请求体限制：未授权的请求不应触发读取大请求体。
 	r.Use(gin.Recovery(), authMiddleware(cfg), bodyLimitMiddleware())
 
@@ -171,10 +173,26 @@ func unknownRoute(c *gin.Context, providers []string) {
 }
 
 // ginHandler 把只依赖 net/http 的协议适配器接入 Gin 路由。
+// Gin 的 responseWriter 实现了 http.Flusher 但没有 FlushError 方法，ResponseController.Flush
+// 会直接调用 Flush 并返回 nil，丢失写失败。这里包装一层，让 sled/SSE 的 Flush 错误能回传。
 func ginHandler(h http.Handler) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		h.ServeHTTP(c.Writer, c.Request)
+		h.ServeHTTP(&flushErrorWriter{ResponseWriter: c.Writer}, c.Request)
 	}
+}
+
+// flushErrorWriter 暴露 FlushError，使 http.ResponseController.Flush 走错误分支。
+type flushErrorWriter struct {
+	gin.ResponseWriter
+}
+
+func (w *flushErrorWriter) FlushError() error {
+	// gin 的 responseWriter.Flush 直接调用底层 Flush 并忽略错误；解包到底层
+	// http.ResponseWriter 后，ResponseController 才能观察真实的写失败。
+	if u, ok := w.ResponseWriter.(interface{ Unwrap() http.ResponseWriter }); ok {
+		return http.NewResponseController(u.Unwrap()).Flush()
+	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func healthzHandler(c *gin.Context) {
@@ -223,6 +241,11 @@ func stateHandler(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service
 			}
 			if _, ok := dynamicSet[id]; ok {
 				view["custom"] = true
+			}
+			// 非敏感标记：该 Provider 是否配置了专属数据面 apiKey（不返回密钥本身）。
+			// 界面接入片段据此选择占位符；提供它可让会话内新建/编辑/删除后的指引即时准确。
+			if gateway.CommonOf(cfgNow.Providers[id]).APIKey != "" {
+				view["hasRouteAPIKey"] = true
 			}
 			views = append(views, view)
 		}
@@ -324,6 +347,9 @@ func configPutHandler(cfg *gateway.ConfigStore, store *usage.Store) gin.HandlerF
 					next.Server.Port = patch.Server.Port
 				}
 				if patch.Server.ShutdownGraceMs > 0 {
+					if patch.Server.ShutdownGraceMs > 3600000 {
+						return &core.Error{Code: core.CodeInvalidRequest, Message: "server.shutdownGraceMs must not exceed 3600000"}
+					}
 					next.Server.ShutdownGraceMs = patch.Server.ShutdownGraceMs
 				}
 				switch patch.Server.APIKey {
@@ -546,9 +572,8 @@ func logsHandler(store *usage.Store) gin.HandlerFunc {
 			Limit:    parseLogsLimit(c.Query("limit")),
 			Offset:   parseLogsOffset(c.Query("offset")),
 		}
-		// Aggregate 只看过滤条件、忽略 Limit/Offset，正好给出分页前的过滤总数。
-		total := store.Aggregate(f).Total.Requests
-		items := store.Filtered(f)
+		// 单次加锁取得过滤总数与当前页，避免并发 Append/Reload 夹在两次读取之间。
+		items, total := store.FilteredWithTotal(f)
 		c.JSON(http.StatusOK, gin.H{"items": items, "total": total})
 	}
 }
@@ -764,11 +789,8 @@ func protocolErrorType(code core.ErrorCode) string {
 func normalizeCoreError(err error) *core.Error {
 	var ce *core.Error
 	if !errors.As(err, &ce) || ce == nil {
-		message := ""
-		if err != nil {
-			message = err.Error()
-		}
-		return &core.Error{Code: core.CodeInternal, Message: message}
+		// 非 core.Error 的原始文本可能包含本机路径等内部细节，对外只给固定文案。
+		return &core.Error{Code: core.CodeInternal, Message: "internal server error"}
 	}
 	switch ce.Code {
 	case core.CodeInvalidRequest, core.CodeUnsupported, core.CodeNotFound, core.CodeProviderDisabled,
@@ -910,7 +932,16 @@ func IsLoopback(host string) bool {
 }
 
 // NormalizeHost 把配置/CLI 里的监听主机归一化为 net.JoinHostPort 可接受的形式：
-// 去掉 IPv6 方括号（"[::1]" → "::1"），避免拼出 "[[::1]]:5678" 这类非法地址。
+// 去掉一层成对的 IPv6 方括号（"[::1]" → "::1"），避免拼出 "[[::1]]:5678" 这类非法地址。
+// 只有最外层是成对方括号且内部不再含方括号时才剥离；"[[::1]]" 这类畸形输入保持原样，
+// 交由 ValidListenHost 拒绝。
 func NormalizeHost(host string) string {
-	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]")
+	host = strings.TrimSpace(host)
+	if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		inner := host[1 : len(host)-1]
+		if !strings.ContainsAny(inner, "[]") {
+			return inner
+		}
+	}
+	return host
 }

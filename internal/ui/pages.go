@@ -4,6 +4,7 @@ package ui
 
 import (
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -12,6 +13,7 @@ import (
 	mgo "github.com/egoist/mygo/ui"
 	"github.com/lishuangquan1987/mygo-antdesign/v2/ant"
 
+	"github.com/lishuangquan/model-proxy/internal/core"
 	"github.com/lishuangquan/model-proxy/internal/usage"
 )
 
@@ -34,6 +36,15 @@ func formatInt(n int) string {
 	return b.String()
 }
 
+// hostPort 把监听地址与端口拼成可展示/可复制的 host:port，IPv6 自动加方括号。
+func hostPort(host string, port int) string {
+	host = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(host), "["), "]")
+	if host == "" {
+		return strconv.Itoa(port)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
 // formatCount 把 token 等计数缩写成 K/M/B（保留 1 位小数）；小于 1000 时输出原值。
 func formatCount(v float64) string {
 	abs := v
@@ -44,9 +55,18 @@ func formatCount(v float64) string {
 	case abs >= 1e9:
 		return trimZero(strconv.FormatFloat(v/1e9, 'f', 1, 64)) + "B"
 	case abs >= 1e6:
-		return trimZero(strconv.FormatFloat(v/1e6, 'f', 1, 64)) + "M"
+		m := strconv.FormatFloat(v/1e6, 'f', 1, 64)
+		if m == "1000.0" || m == "-1000.0" {
+			return trimZero(strconv.FormatFloat(v/1e9, 'f', 1, 64)) + "B"
+		}
+		return trimZero(m) + "M"
 	case abs >= 1e3:
-		return trimZero(strconv.FormatFloat(v/1e3, 'f', 1, 64)) + "K"
+		// 四舍五入后到达下一档（如 999950 → 1000.0K）时提升到 M，避免出现 1000K/1000M。
+		k := strconv.FormatFloat(v/1e3, 'f', 1, 64)
+		if k == "1000.0" || k == "-1000.0" {
+			return trimZero(strconv.FormatFloat(v/1e6, 'f', 1, 64)) + "M"
+		}
+		return trimZero(k) + "K"
 	default:
 		return strconv.FormatInt(int64(v), 10)
 	}
@@ -103,7 +123,7 @@ func (a *App) overviewPage(t *mgo.Theme) {
 			}
 			ant.Descriptions([]ant.DescriptionItem{
 				{Label: "状态", Value: state},
-				{Label: "监听地址", Value: fmt.Sprintf("%s:%d", gw.Host, gw.Port)},
+				{Label: "监听地址", Value: hostPort(gw.Host, gw.Port)},
 				{Label: "控制面", Value: a.opts.BaseURL},
 				{Label: "计数口径", Value: counterName(a.state.Today.Counter)},
 			}, ant.DescriptionsColumns(2))
@@ -133,7 +153,13 @@ func (a *App) overviewPage(t *mgo.Theme) {
 					})
 					msg := p.Status.Message
 					if msg == "" {
-						msg = "状态正常"
+						if p.Enabled && p.Status.State == core.StateReady {
+							msg = "状态正常"
+						} else if p.Enabled {
+							msg = "暂无状态说明"
+						} else {
+							msg = "已禁用"
+						}
 					}
 					ant.Paragraph(msg)
 					ant.Button("查看详情", ant.OnClick(func() { a.openProvider(p.ID) }))
@@ -374,11 +400,6 @@ func (a *App) providerPage(t *mgo.Theme) {
 				mgo.Row().Style(style.Width(style.Fill), style.Gap(t.Space(2)), style.Align(style.Center)).Children(func() {
 					ant.Button("返回概览", ant.ButtonText(), ant.OnClick(func() { a.navigate(pageOverview) }))
 					ant.Title(providerName(p.ID), ant.H3)
-					if p.Enabled {
-						ant.Tag("已启用", ant.TagSuccess())
-					} else {
-						ant.Tag("已禁用")
-					}
 					providerStatusTag(p)
 					if p.Custom {
 						ant.Button("编辑配置", ant.ButtonText(), ant.OnClick(func() { a.startEditProvider(p.ID) }))

@@ -604,6 +604,11 @@ func upstreamURL(protocol Protocol, base string) (string, error) {
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return "", errors.New("upstream base URL must be an absolute http(s) URL")
 	}
+	// 凭据只能放 APIKey 字段；URL 内嵌 userinfo 会被 Go 自动编码为 Basic 并可能出现在
+	// 配置/日志里，按各协议驱动一致的 fail-closed 原则拒绝。
+	if u.User != nil {
+		return "", errors.New("upstream base URL must not contain user info")
+	}
 	path := strings.TrimRight(u.Path, "/")
 	switch protocol {
 	case ProtocolOpenAIChat:

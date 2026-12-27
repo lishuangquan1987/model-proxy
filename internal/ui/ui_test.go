@@ -56,7 +56,7 @@ func TestBuildGatewayPatch(t *testing.T) {
 			t.Fatalf("%s: expected validation error", tc.name)
 		}
 	}
-	for _, key := range []string{"   ", " token ", "a\tb", "a\nb"} {
+	for _, key := range []string{"   ", " token ", "a\tb", "a\nb", "__clear__", "****"} {
 		if _, err := buildGatewayPatch("127.0.0.1", 5678, key); err == nil {
 			t.Fatalf("unusable access token %q was accepted", key)
 		}
@@ -136,9 +136,24 @@ func TestFormatIntAndCount(t *testing.T) {
 	for in, want := range map[float64]string{
 		0: "0", 999: "999", 1000: "1K", 1500: "1.5K", 1000000: "1M",
 		2500000000: "2.5B", -1500: "-1.5K",
+		999950: "1M", 999999: "1M", 999999999: "1B",
 	} {
 		if got := formatCount(in); got != want {
 			t.Fatalf("formatCount(%v) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestHostPortFormatsIPv6(t *testing.T) {
+	for host, want := range map[string]string{
+		"127.0.0.1":    "127.0.0.1:5678",
+		"::1":          "[::1]:5678",
+		"[::1]":        "[::1]:5678",
+		"::":           "[::]:5678",
+		"fe80::1%eth0": "[fe80::1%eth0]:5678",
+	} {
+		if got := hostPort(host, 5678); got != want {
+			t.Fatalf("hostPort(%q) = %q, want %q", host, got, want)
 		}
 	}
 }

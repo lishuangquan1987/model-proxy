@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -126,7 +127,9 @@ func (s *Store) reloadLocked(now time.Time) error {
 	}
 	for _, path := range expired {
 		if err := os.Remove(path); err != nil {
-			return fmt.Errorf("remove expired %s: %w", filepath.Base(path), err)
+			// 过期文件删除失败（如 Windows 上被其他进程占用）不应阻断启动或新记录写入；
+			// 记录已被排除在内存快照之外，留待后续维护重试删除。
+			slog.Warn("remove expired usage file failed", "file", filepath.Base(path), "err", err)
 		}
 	}
 	s.records = records
@@ -154,7 +157,7 @@ func readUsageFile(path string) (records []UsageRecord, skipped int, err error) 
 		}
 		if text := strings.TrimSpace(string(line)); text != "" {
 			var r *UsageRecord
-			if decodeErr := json.Unmarshal([]byte(text), &r); decodeErr != nil || r == nil {
+			if decodeErr := json.Unmarshal([]byte(text), &r); decodeErr != nil || r == nil || r.Time.IsZero() || r.ID == "" {
 				skipped++
 			} else {
 				r.Time = r.Time.UTC()
@@ -190,6 +193,9 @@ func (s *Store) Append(r UsageRecord) error {
 	if r.Counter == "" {
 		r.Counter = "heuristic-v1"
 	}
+	// 上游错误正文可能带非法 UTF-8 字节（例如非 UTF-8 编码的 HTML）；在入内存与落盘
+	// 前统一替换为 U+FFFD，保证 CSV 的 UTF-8 承诺以及内存/重载后内容一致。
+	r.ErrorSummary = strings.ToValidUTF8(r.ErrorSummary, "\uFFFD")
 	encoded, err := json.Marshal(r)
 	if err != nil {
 		return fmt.Errorf("encode usage record: %w", err)
@@ -307,6 +313,41 @@ func (s *Store) matching(f Filter) []UsageRecord {
 // Filtered 返回符合过滤条件的明细，按时间倒序后应用 Offset/Limit。
 func (s *Store) Filtered(f Filter) []UsageRecord {
 	out := s.matching(f)
+	return pageRecords(out, f)
+}
+
+// FilteredWithTotal 在同一把锁内返回当前页明细与过滤后的总数，避免并发写入时
+// /api/logs 的 total 与 items 来自不同快照。
+func (s *Store) FilteredWithTotal(f Filter) ([]UsageRecord, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	matched := make([]UsageRecord, 0)
+	for _, r := range s.records {
+		day := r.Time.In(time.Local).Format(dateLayout)
+		if f.From != "" && day < f.From {
+			continue
+		}
+		if f.To != "" && day > f.To {
+			continue
+		}
+		if f.Provider != "" && r.Provider != f.Provider {
+			continue
+		}
+		if f.Model != "" && r.Model != f.Model {
+			continue
+		}
+		if f.Protocol != "" && r.Protocol != f.Protocol {
+			continue
+		}
+		if f.Status != "" && r.Status != f.Status {
+			continue
+		}
+		matched = append(matched, r)
+	}
+	return pageRecords(matched, f), len(matched)
+}
+
+func pageRecords(out []UsageRecord, f Filter) []UsageRecord {
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
 	if f.Offset > 0 {
 		if f.Offset >= len(out) {

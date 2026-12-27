@@ -2220,7 +2220,6 @@ func TestAnthropicParseRequestThinking(t *testing.T) {
 		{"empty object does not enable", `"thinking":{}`, 0, false},
 		{"enabled with zero budget does not enable", `"thinking":{"type":"enabled","budget_tokens":0}`, 0, false},
 		{"enabled with missing budget does not enable", `"thinking":{"type":"enabled"}`, 0, false},
-		{"enabled with negative budget does not enable", `"thinking":{"type":"enabled","budget_tokens":-5}`, 0, false},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -2241,6 +2240,13 @@ func TestAnthropicParseRequestThinking(t *testing.T) {
 				t.Fatalf("temperature = %v, want nil from parse", *req.Temperature)
 			}
 		})
+	}
+}
+
+func TestAnthropicRejectsNegativeThinkingBudget(t *testing.T) {
+	_, _, _, err := anthropicTestParse(t, anthropicBodyWithExtra(`"thinking":{"type":"enabled","budget_tokens":-5}`))
+	if err == nil || !strings.Contains(err.Error(), "budget_tokens") {
+		t.Fatalf("negative budget error = %v, want budget_tokens rejection", err)
 	}
 }
 

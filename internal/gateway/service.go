@@ -226,11 +226,12 @@ func stripUndeclaredEffort(req *core.ChatRequest, model core.Model) {
 	}
 }
 
-// usableAliases 过滤不能用的一跳别名：真实模型 id 优先，同名 alias key 不再生效，非法链式映射也被忽略。
-func usableAliases(policy ModelPolicy, realIDs map[string]bool) map[string]string {
+// usableAliases 过滤不能用的一跳别名：真实模型 id 优先，同名 alias key 不再生效，非法链式映射
+// 及被禁用的 alias key 也被忽略（disabled 是黑名单，禁用的名字不能再借别名解析）。
+func usableAliases(policy ModelPolicy, realIDs, disabled map[string]bool) map[string]string {
 	aliases := make(map[string]string, len(policy.Aliases))
 	for alias, target := range policy.Aliases {
-		if alias == "" || target == "" || alias == target || realIDs[alias] {
+		if alias == "" || target == "" || alias == target || realIDs[alias] || disabled[alias] {
 			continue
 		}
 		if _, chained := policy.Aliases[target]; chained {
@@ -255,7 +256,7 @@ func (s *Service) resolveModel(providerID, requested string, cat core.Catalog) (
 			available[m.ID] = true
 		}
 	}
-	aliases := usableAliases(policy, realIDs)
+	aliases := usableAliases(policy, realIDs, disabled)
 	target := requested
 	if alias, ok := aliases[requested]; ok {
 		target = alias // 只解析一跳：别名指向另一个别名时不会继续展开
@@ -531,7 +532,7 @@ func (s *Service) Catalog(ctx context.Context, providerID string) (core.Catalog,
 	for _, m := range cat.Models {
 		realIDs[m.ID] = true
 	}
-	aliasesByTarget := usableAliases(policy, realIDs)
+	aliasesByTarget := usableAliases(policy, realIDs, disabled)
 	out := cat
 	out.Models = nil
 	aliases := []core.Model{}

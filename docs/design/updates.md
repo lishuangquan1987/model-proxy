@@ -96,7 +96,7 @@ if mygo.Updater.Enabled() {
 - 开发构建和包管理器安装的版本不会后台自动更新（`Enabled()` 为 false）。
 - 更新密钥丢失后已安装用户无法再更新；私钥只能放在密码管理器和 CI Secrets。
 - 检查 GitHub Releases 受 API 限流（每地址每小时 60 次），默认每天一次足够；频繁手动检查时给界面提示。
-- 支持系统代理或 `HTTPS_PROXY`；更新请求只走 HTTPS。
+- 支持系统代理或 `HTTPS_PROXY`（自定义更新源默认使用 MyGo 的 `netproxy.Transport()`：Windows 读系统代理/PAC，并支持环境变量）；更新请求只走 HTTPS。
 - 可选加固：用 `mygo keygen -algorithm ml-dsa-65` 追加后量子公钥，并在配置里写 `publicKeys`，与 Ed25519 同时验签。
 
 ## 7. 镜像与多地址

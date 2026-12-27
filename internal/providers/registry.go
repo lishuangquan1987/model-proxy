@@ -83,11 +83,12 @@ func DecodeDefinition(raw json.RawMessage) (Definition, bool, error) {
 	if err := json.Unmarshal(trimmed, &fields); err != nil || fields == nil {
 		return Definition{}, false, nil
 	}
-	var typeRaw json.RawMessage
-	for key, value := range fields {
-		if strings.EqualFold(key, "type") {
-			typeRaw = value
-		}
+	typeRaw, hasType, err := foldField(fields, "type")
+	if err != nil {
+		return Definition{}, false, err
+	}
+	if !hasType {
+		return Definition{}, false, nil
 	}
 	trimmedType := bytes.TrimSpace(typeRaw)
 	if len(trimmedType) == 0 || bytes.Equal(trimmedType, []byte("null")) {
@@ -101,13 +102,11 @@ func DecodeDefinition(raw json.RawMessage) (Definition, bool, error) {
 	if typ == "" {
 		return Definition{}, false, nil
 	}
-	var configRaw json.RawMessage
-	for key, value := range fields {
-		if strings.EqualFold(key, "config") {
-			configRaw = value
-		}
+	configRaw, hasConfig, err := foldField(fields, "config")
+	if err != nil {
+		return Definition{}, false, err
 	}
-	if len(configRaw) == 0 {
+	if !hasConfig {
 		configRaw = json.RawMessage(`{}`)
 	}
 	return Definition{Type: typ, Config: append(json.RawMessage(nil), configRaw...)}, true, nil
@@ -115,12 +114,52 @@ func DecodeDefinition(raw json.RawMessage) (Definition, bool, error) {
 
 var instanceIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 
+// reservedInstanceIDs 是不能用作配置声明型 Provider ID 的保留路径段。
+var reservedInstanceIDs = map[string]struct{}{
+	"api": {}, "healthz": {}, "assets": {}, "static": {}, "v1": {},
+}
+
 // ValidInstanceID 约束配置声明的 provider ID 可用于 URL 路径段与同一实例空间。
 func ValidInstanceID(id string) bool { return instanceIDPattern.MatchString(id) }
 
+// ReservedInstanceID reports whether id 是保留路径段（大小写不敏感），不能用作 Provider ID。
+func ReservedInstanceID(id string) bool {
+	_, ok := reservedInstanceIDs[strings.ToLower(strings.TrimSpace(id))]
+	return ok
+}
+
+// foldField 从 JSON 对象字段中按大小写不敏感取键。精确小写键优先；若只有大小写变体且
+// 存在多个（例如 "type" 与 "TYPE" 同时出现），返回歧义错误而不是随机命中某个值。
+func foldField(fields map[string]json.RawMessage, name string) (json.RawMessage, bool, error) {
+	if value, ok := fields[name]; ok {
+		return value, true, nil
+	}
+	var foundKey string
+	var foundValue json.RawMessage
+	for key, value := range fields {
+		if !strings.EqualFold(key, name) {
+			continue
+		}
+		if foundKey != "" {
+			return nil, false, fmt.Errorf("ambiguous case-variant keys %q and %q", foundKey, key)
+		}
+		foundKey = key
+		foundValue = value
+	}
+	if foundKey == "" {
+		return nil, false, nil
+	}
+	return foundValue, true, nil
+}
+
 // ResolveDynamic 返回 providers 中非内置、带 type 的配置声明实例（按 ID 排序）。
-// 非内置但没有 type 的未知配置块被忽略；非法 ID、未知 type 或类型字段非法返回错误。
+// 非内置但没有 type 的未知配置块被忽略；非法 ID、保留路径 ID、与内置 Provider 仅大小写不同的 ID、
+// 未知 type 或类型字段非法返回错误。
 func ResolveDynamic(providersConfig map[string]json.RawMessage, builtinIDs map[string]struct{}, drivers map[string]Driver) ([]DynamicInstance, error) {
+	builtinFold := make(map[string]string, len(builtinIDs))
+	for id := range builtinIDs {
+		builtinFold[strings.ToLower(id)] = id
+	}
 	ids := make([]string, 0, len(providersConfig))
 	for id := range providersConfig {
 		if _, builtin := builtinIDs[id]; builtin {
@@ -140,6 +179,12 @@ func ResolveDynamic(providersConfig map[string]json.RawMessage, builtinIDs map[s
 		}
 		if !ValidInstanceID(id) {
 			return nil, fmt.Errorf("providers.%s: provider id must match [A-Za-z0-9][A-Za-z0-9._-]{0,62}", id)
+		}
+		if ReservedInstanceID(id) {
+			return nil, fmt.Errorf("providers.%s: provider id is a reserved path", id)
+		}
+		if builtin, ok := builtinFold[strings.ToLower(id)]; ok {
+			return nil, fmt.Errorf("providers.%s: provider id conflicts with builtin provider %q (ids are case-insensitive for builtins)", id, builtin)
 		}
 		driver, exists := drivers[def.Type]
 		if !exists {

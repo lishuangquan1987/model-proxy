@@ -103,6 +103,7 @@ func TestResolveDynamicRejectsInvalidDeclarations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	builtinIDs := map[string]struct{}{"workbuddy": {}, "dsh": {}}
 	cases := []struct {
 		name string
 		id   string
@@ -113,13 +114,33 @@ func TestResolveDynamicRejectsInvalidDeclarations(t *testing.T) {
 		{"invalid id slash", "bad/id", `{"enabled":true,"type":"openai-completions","config":{}}`, "provider id"},
 		{"invalid id space", "bad site", `{"enabled":true,"type":"openai-completions","config":{}}`, "provider id"},
 		{"non-string type", "site", `{"enabled":true,"type":42,"config":{}}`, "must be a string"},
+		{"reserved id api", "api", `{"enabled":true,"type":"openai-completions","config":{}}`, "reserved path"},
+		{"reserved id v1", "v1", `{"enabled":true,"type":"openai-completions","config":{}}`, "reserved path"},
+		{"builtin case variant", "WorkBuddy", `{"enabled":true,"type":"openai-completions","config":{}}`, "conflicts with builtin"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := ResolveDynamic(map[string]json.RawMessage{tc.id: json.RawMessage(tc.raw)}, nil, drivers)
+			_, err := ResolveDynamic(map[string]json.RawMessage{tc.id: json.RawMessage(tc.raw)}, builtinIDs, drivers)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want containing %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// 同键名的大小写变体（"type" 与 "TYPE" 或仅 "Type"/"TYPE"）不能随机命中；小写精确键优先，
+// 多个非小写变体同时出现时报歧义错误。
+func TestDecodeDefinitionCaseVariantDeterminism(t *testing.T) {
+	for i := 0; i < 200; i++ {
+		def, ok, err := DecodeDefinition(json.RawMessage(`{"type":"openai-completions","Type":"anthropic-messages","config":{"a":1},"Config":{"b":2}}`))
+		if err != nil || !ok || def.Type != "openai-completions" || string(def.Config) != `{"a":1}` {
+			t.Fatalf("iteration %d: def=%+v ok=%v err=%v", i, def, ok, err)
+		}
+	}
+	if _, _, err := DecodeDefinition(json.RawMessage(`{"TYPE":"openai-completions","Type":"anthropic-messages","config":{}}`)); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("ambiguous case variants error = %v", err)
+	}
+	if _, ok, err := DecodeDefinition(json.RawMessage(`{"TYPE":"openai-completions","CONFIG":{"baseURL":"https://a.example"}}`)); err != nil || !ok {
+		t.Fatalf("single case variant rejected: ok=%v err=%v", ok, err)
 	}
 }

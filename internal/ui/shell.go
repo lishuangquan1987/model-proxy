@@ -134,7 +134,7 @@ func (a *App) sidebar(t *mgo.Theme) {
 				label := "网关未运行"
 				if gw.Running && gw.State == "running" {
 					kind = ant.BadgeStatusSuccess
-					label = fmt.Sprintf("网关运行中 · %s:%d", gw.Host, gw.Port)
+					label = fmt.Sprintf("网关运行中 · %s", hostPort(gw.Host, gw.Port))
 				}
 				ant.BadgeStatus(kind, label)
 			default:
@@ -150,7 +150,13 @@ func (a *App) sidebar(t *mgo.Theme) {
 		mgo.Dynamic(func() {
 			_ = a.stateRev.Get()
 			if len(a.state.Providers) == 0 {
-				hint("尚未注册 Provider")
+				if a.stateErr != "" {
+					hint("无法读取 Provider 列表")
+				} else if !a.stateLoaded {
+					hint("正在读取 Provider 列表…")
+				} else {
+					hint("尚未注册 Provider")
+				}
 				return
 			}
 			for _, p := range a.state.Providers {

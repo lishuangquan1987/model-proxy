@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"path/filepath"
@@ -52,7 +53,7 @@ type Definition struct {
 	Type      string `json:"type"`
 	Enabled   bool   `json:"enabled"`
 	Config    Config `json:"config"`
-	HasAPIKey bool   `json:"hasApiKey,omitempty"`
+	HasAPIKey bool   `json:"hasApiKey"`
 }
 
 // Manager 持有内置 Provider 实例与动态实例的快照；每次变更后整体替换 Service 的实例表。
@@ -326,11 +327,14 @@ func (m *Manager) validateShape(def Definition, creating bool) error {
 		if !providers.ValidInstanceID(def.ID) {
 			return &core.Error{Code: core.CodeInvalidRequest, Message: "Provider ID 只能包含字母、数字、点、下划线和连字符，且以字母或数字开头（最长 63 字符）"}
 		}
-		if _, builtin := m.builtinIDs[def.ID]; builtin {
+		if m.isBuiltinFold(def.ID) {
 			return &core.Error{Code: core.CodeInvalidRequest, Message: "Provider ID 与内置 Provider 冲突: " + def.ID}
 		}
-		switch strings.ToLower(def.ID) {
-		case "api", "healthz", "assets", "static", "v1":
+		if providers.ReservedInstanceID(def.ID) {
+			return &core.Error{Code: core.CodeInvalidRequest, Message: "Provider ID 是保留路径: " + def.ID}
+		}
+	} else {
+		if providers.ReservedInstanceID(def.ID) {
 			return &core.Error{Code: core.CodeInvalidRequest, Message: "Provider ID 是保留路径: " + def.ID}
 		}
 	}
@@ -340,10 +344,27 @@ func (m *Manager) validateShape(def Definition, creating bool) error {
 	if def.Config.BaseURL == "" {
 		return &core.Error{Code: core.CodeInvalidRequest, Message: "上游 URL 不能为空"}
 	}
+	if !gateway.ValidAPIKey(def.Config.APIKey) {
+		return &core.Error{Code: core.CodeInvalidRequest, Message: "上游 API Key 不能包含空白或控制字符"}
+	}
 	if len(def.Config.Models) == 0 {
 		return &core.Error{Code: core.CodeInvalidRequest, Message: "至少需要添加一个模型"}
 	}
 	return nil
+}
+
+// isBuiltinFold 判断 id 是否与内置 Provider 仅大小写不同；Windows 文件系统与用户直觉下
+// 这类近重复 ID 会造成路由混淆（如 WorkBuddy 与 workbuddy）。
+func (m *Manager) isBuiltinFold(id string) bool {
+	if _, ok := m.builtinIDs[id]; ok {
+		return true
+	}
+	for builtin := range m.builtinIDs {
+		if strings.EqualFold(builtin, id) {
+			return true
+		}
+	}
+	return false
 }
 
 func createAPIKey(key string) string {
@@ -369,11 +390,12 @@ func decodeStoredDefinition(id string, raw json.RawMessage) (Definition, bool, e
 	if err != nil || !ok {
 		return Definition{}, ok, err
 	}
-	var typeRaw json.RawMessage
-	for key, value := range top {
-		if strings.EqualFold(key, "type") {
-			typeRaw = value
-		}
+	typeRaw, okType, err := foldTopField(top, "type")
+	if err != nil {
+		return Definition{}, false, err
+	}
+	if !okType {
+		return Definition{}, false, nil
 	}
 	var typ string
 	if err := json.Unmarshal(typeRaw, &typ); err != nil {
@@ -400,14 +422,19 @@ func splitStoredDefinition(raw json.RawMessage) (map[string]json.RawMessage, jso
 	if err := json.Unmarshal(raw, &top); err != nil || top == nil {
 		return nil, nil, false, nil
 	}
-	var typeRaw, configRaw json.RawMessage
-	for key, value := range top {
-		switch strings.ToLower(key) {
-		case "type":
-			typeRaw = value
-		case "config":
-			configRaw = value
-		}
+	typeRaw, okType, err := foldTopField(top, "type")
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if !okType {
+		return nil, nil, false, nil
+	}
+	configRaw, okCfg, err := foldTopField(top, "config")
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if !okCfg {
+		configRaw = json.RawMessage(`{}`)
 	}
 	if len(strings.TrimSpace(string(typeRaw))) == 0 || string(typeRaw) == "null" {
 		return nil, nil, false, nil
@@ -422,9 +449,33 @@ func splitStoredDefinition(raw json.RawMessage) (map[string]json.RawMessage, jso
 	return top, configRaw, true, nil
 }
 
+// foldTopField 按大小写不敏感取顶层字段；精确小写键优先，多个大小写变体同时存在时返回歧义错误。
+func foldTopField(top map[string]json.RawMessage, name string) (json.RawMessage, bool, error) {
+	if value, ok := top[name]; ok {
+		return value, true, nil
+	}
+	var foundKey string
+	var foundValue json.RawMessage
+	for key, value := range top {
+		if !strings.EqualFold(key, name) {
+			continue
+		}
+		if foundKey != "" {
+			return nil, false, fmt.Errorf("ambiguous case-variant keys %q and %q", foundKey, key)
+		}
+		foundKey = key
+		foundValue = value
+	}
+	if foundKey == "" {
+		return nil, false, nil
+	}
+	return foundValue, true, nil
+}
+
 func encodeDefinition(def Definition, existing json.RawMessage) (json.RawMessage, error) {
 	top := make(map[string]json.RawMessage)
 	cfgMap := make(map[string]json.RawMessage)
+	var oldModelsRaw json.RawMessage
 	if len(existing) > 0 {
 		if oldTop, oldCfg, ok, _ := splitStoredDefinition(existing); ok {
 			top = oldTop
@@ -439,9 +490,12 @@ func encodeDefinition(def Definition, existing json.RawMessage) (json.RawMessage
 			if err := json.Unmarshal(oldCfg, &cfgMap); err != nil {
 				cfgMap = make(map[string]json.RawMessage)
 			}
-			for key := range cfgMap {
+			for key, value := range cfgMap {
 				switch strings.ToLower(key) {
-				case "baseurl", "apikey", "auth", "models":
+				case "baseurl", "apikey", "auth":
+					delete(cfgMap, key)
+				case "models":
+					oldModelsRaw = value
 					delete(cfgMap, key)
 				}
 			}
@@ -464,6 +518,11 @@ func encodeDefinition(def Definition, existing json.RawMessage) (json.RawMessage
 	if def.Config.Auth == "" {
 		delete(cfgMap, "auth")
 	}
+	if len(oldModelsRaw) > 0 && cfgMap["models"] != nil {
+		if merged, err := mergeModelExtras(cfgMap["models"], oldModelsRaw); err == nil {
+			cfgMap["models"] = merged
+		}
+	}
 	configRaw, err := json.Marshal(cfgMap)
 	if err != nil {
 		return nil, err
@@ -476,6 +535,59 @@ func encodeDefinition(def Definition, existing json.RawMessage) (json.RawMessage
 	top["type"] = typeRaw
 	top["config"] = configRaw
 	return json.Marshal(top)
+}
+
+// mergeModelExtras 保留旧 models[] 元素上未被 ModelSpec 建模的扩展字段（按模型 id 匹配）。
+// 新值里的已知字段保持管理 API 写回的规范值；旧元素上的未知扩展字段按其原键名保留，
+// 与任何新键仅大小写冲突的未知字段不保留，避免出现看似重复的字段。
+func mergeModelExtras(newModels, oldModels json.RawMessage) (json.RawMessage, error) {
+	var newList, oldList []map[string]json.RawMessage
+	if err := json.Unmarshal(newModels, &newList); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(oldModels, &oldList); err != nil {
+		return nil, err
+	}
+	oldByID := make(map[string]map[string]json.RawMessage, len(oldList))
+	for _, m := range oldList {
+		var id string
+		if rawID, ok := m["id"]; ok {
+			if err := json.Unmarshal(rawID, &id); err == nil && id != "" {
+				oldByID[id] = m
+			}
+		}
+	}
+	known := map[string]struct{}{
+		"id": {}, "name": {}, "contextwindow": {}, "maxoutput": {},
+		"images": {}, "tools": {}, "reasoning": {}, "efforts": {},
+	}
+	for i := range newList {
+		var id string
+		if rawID, ok := newList[i]["id"]; ok {
+			_ = json.Unmarshal(rawID, &id)
+		}
+		old, ok := oldByID[id]
+		if !ok {
+			continue
+		}
+		for key, value := range old {
+			if _, isKnown := known[strings.ToLower(key)]; isKnown {
+				continue
+			}
+			conflict := false
+			for existing := range newList[i] {
+				if strings.EqualFold(existing, key) {
+					conflict = true
+					break
+				}
+			}
+			if conflict {
+				continue
+			}
+			newList[i][key] = value
+		}
+	}
+	return json.Marshal(newList)
 }
 
 func (m *Manager) buildAndValidate(ctx context.Context, def Definition, raw json.RawMessage) (core.Provider, error) {

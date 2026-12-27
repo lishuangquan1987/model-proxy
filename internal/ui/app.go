@@ -60,6 +60,8 @@ type providerState struct {
 	Enabled bool        `json:"enabled"`
 	Status  core.Status `json:"status"`
 	Custom  bool        `json:"custom,omitempty"`
+	// HasRouteAPIKey 表示该 Provider 配置了专属数据面 apiKey（只回传布尔标记，不含密钥）。
+	HasRouteAPIKey bool `json:"hasRouteAPIKey,omitempty"`
 }
 
 type todayMetrics struct {
@@ -265,6 +267,14 @@ func postWindowUpdate(w windowUpdater, fn func()) {
 }
 
 func (a *App) providerHasOwnAPIKey(id string) bool {
+	// 优先使用 /api/state 随配置变化刷新回来的非敏感标记；启动快照仅在状态尚未加载时兜底。
+	if a.stateLoaded {
+		for _, p := range a.state.Providers {
+			if p.ID == id {
+				return p.HasRouteAPIKey
+			}
+		}
+	}
 	return a.opts.ProviderAPIKeys[id]
 }
 
@@ -300,6 +310,9 @@ func (a *App) navigate(page string) {
 	if page != pageProviderEdit && a.blockProviderEditWhileSaving() {
 		return
 	}
+	if page != pageProviderEdit && a.blockUnsavedProviderEdit() {
+		return
+	}
 	if page != pageProviderEdit {
 		a.clearProviderEdit()
 	}
@@ -317,6 +330,9 @@ func (a *App) navigate(page string) {
 
 func (a *App) openProvider(id string) {
 	if a.blockProviderEditWhileSaving() {
+		return
+	}
+	if a.blockUnsavedProviderEdit() {
 		return
 	}
 	a.clearProviderEdit()

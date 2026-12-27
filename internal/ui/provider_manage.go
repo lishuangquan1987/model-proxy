@@ -95,6 +95,8 @@ type providerEditForm struct {
 	loadErr    string
 	saving     bool
 	hasAPIKey  bool
+	// baseline 是表单载入/创建时的草稿指纹；当前指纹不同即表示有未保存修改。
+	baseline string
 
 	id       *mgo.Signal[string]
 	protocol *mgo.Signal[string]
@@ -121,7 +123,25 @@ func newProviderEditForm(creating bool) *providerEditForm {
 	if creating {
 		f.models = []*providerModelEdit{newProviderModelEdit()}
 	}
+	f.baseline = f.draftKey()
 	return f
+}
+
+// draftKey 把表单当前可见值拼成指纹，用于判断是否有未保存修改。
+func (f *providerEditForm) draftKey() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%q|%q|%q|%t|%q|%q|%t|", f.id.Peek(), f.protocol.Peek(), f.auth.Peek(),
+		f.enabled.Peek(), f.baseURL.Peek(), f.apiKey.Peek(), f.clearKey.Peek())
+	for _, m := range f.models {
+		fmt.Fprintf(&b, "%q|%q|%g|%g|%t|%t|%t|%q;", m.id.Peek(), m.name.Peek(), m.context.Peek(),
+			m.maxOutput.Peek(), m.images.Peek(), m.tools.Peek(), m.reasoning.Peek(), m.efforts.Peek())
+	}
+	return b.String()
+}
+
+// hasDraft 报告表单是否在载入/创建后发生过未保存修改。
+func (f *providerEditForm) hasDraft() bool {
+	return f.draftKey() != f.baseline
 }
 
 func (f *providerEditForm) fill(def providerDefinitionPayload) {
@@ -154,6 +174,7 @@ func (f *providerEditForm) fill(def providerDefinitionPayload) {
 	if len(f.models) == 0 {
 		f.models = append(f.models, newProviderModelEdit())
 	}
+	f.baseline = f.draftKey()
 }
 
 func protocolLabel(typ string) string {
@@ -329,6 +350,17 @@ func (a *App) blockProviderEditWhileSaving() bool {
 	return true
 }
 
+// blockUnsavedProviderEdit 阻止在编辑表单有未保存修改时静默离开或覆盖草稿；
+// 取消编辑会先 clearProviderEdit（providerEdit 置空）再离开，所以不受此拦截。
+func (a *App) blockUnsavedProviderEdit() bool {
+	f := a.providerEdit
+	if f == nil || f.loading || f.loadErr != "" || !f.hasDraft() {
+		return false
+	}
+	ant.Message("有未保存的修改：请先保存，或点击“取消”放弃修改", ant.MessageType(ant.StatusWarning), ant.MessageDuration(3000*time.Millisecond))
+	return true
+}
+
 func (a *App) clearProviderEdit() {
 	if a.providerEdit == nil {
 		return
@@ -350,6 +382,9 @@ func (a *App) startCreateProvider() {
 	if a.blockProviderEditWhileSaving() {
 		return
 	}
+	if a.blockUnsavedProviderEdit() {
+		return
+	}
 	if a.ctx == nil {
 		ant.Message("控制面尚未就绪，请稍后重试", ant.MessageType(ant.StatusWarning))
 		return
@@ -361,6 +396,9 @@ func (a *App) startEditProvider(id string) {
 	if a.blockProviderEditWhileSaving() {
 		return
 	}
+	if a.blockUnsavedProviderEdit() {
+		return
+	}
 	if a.ctx == nil {
 		ant.Message("控制面尚未就绪，请稍后重试", ant.MessageType(ant.StatusWarning))
 		return
@@ -368,6 +406,7 @@ func (a *App) startEditProvider(id string) {
 	f := newProviderEditForm(false)
 	f.originalID = id
 	f.id.Set(id)
+	f.baseline = f.draftKey()
 	f.loading = true
 	a.beginProviderEdit(f)
 	gen := a.providerEditGen
@@ -419,11 +458,15 @@ func (a *App) cancelProviderEdit() {
 	if a.blockProviderEditWhileSaving() {
 		return
 	}
-	if f.creating {
+	// 显式取消先清除表单（含草稿基线），再离开编辑页/返回详情；否则会被未保存草稿守卫拦下。
+	id := f.originalID
+	creating := f.creating
+	a.clearProviderEdit()
+	if creating {
 		a.navigate(pageOverview)
 		return
 	}
-	a.openProvider(f.originalID)
+	a.openProvider(id)
 }
 
 func (a *App) saveProvider() {

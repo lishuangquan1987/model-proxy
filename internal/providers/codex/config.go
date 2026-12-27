@@ -335,7 +335,7 @@ func expandUserPath(path string) string {
 
 func endpointHost(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return ""
 	}
 	return u.Scheme + "://" + u.Host

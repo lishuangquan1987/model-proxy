@@ -154,6 +154,7 @@ func TestProviderAccessUsesProviderKeyWhenConfigured(t *testing.T) {
 		a := newTestUI(t)
 		a.config.Server.APIKey = serverKey
 		a.opts.ProviderAPIKeys = map[string]bool{"workbuddy": true}
+		a.state.Providers[0].HasRouteAPIKey = true
 		a.opts.Token = func() string { return "super-secret-token-value" }
 
 		tt := mgo.NewTester(a.View, 1240, 1400)
@@ -273,6 +274,54 @@ func TestThemeRevAppliesNewTheme(t *testing.T) {
 	after := tt.Image().RGBAAt(1200, 780)
 	if after.R > 60 {
 		t.Fatalf("dark theme not applied after rebuild: before=%v after=%v", before, after)
+	}
+}
+
+// 概览卡片对非就绪状态不回退成“状态正常”；未登录且无 Message 时显示标签与说明，不误导。
+func TestOverviewCardDoesNotClaimNormalForNonReadyProvider(t *testing.T) {
+	a := newTestUI(t)
+	a.state.Providers = []providerState{{
+		ID: "workbuddy", Enabled: true,
+		Status: core.Status{State: core.StateNeedsLogin},
+	}}
+	tt := mgo.NewTester(a.View, 1240, 1400)
+	defer tt.Close()
+	tt.Frame()
+	joined := strings.Join(tt.Texts(), " | ")
+	containsAll(t, tt.Texts(), "未登录")
+	if strings.Contains(joined, "状态正常") {
+		t.Fatalf("overview claims 状态正常 for needs_login provider: %s", joined)
+	}
+}
+
+// IPv6 监听地址在侧栏与概览用 net.JoinHostPort 展示，不能拼成 ::1:5678。
+func TestIPv6GatewayAddressIsBracketed(t *testing.T) {
+	a := newTestUI(t)
+	a.state.Gateway = gatewayState{Running: true, Host: "::1", Port: 5678, State: "running"}
+	a.opts.BaseURL = "http://[::1]:5678"
+	a.stateRev.Set(a.stateRev.Peek() + 1)
+	tt := mgo.NewTester(a.View, 1240, 1400)
+	defer tt.Close()
+	tt.Frame()
+	joined := strings.Join(tt.Texts(), " | ")
+	containsAll(t, tt.Texts(), "网关运行中 · [::1]:5678", "[::1]:5678")
+	if strings.Contains(joined, "::1:5678") && !strings.Contains(joined, "[::1]:5678") {
+		t.Fatalf("IPv6 address not bracketed: %s", joined)
+	}
+}
+
+// 状态尚未加载或连接失败时，侧栏不能同时显示“尚未注册 Provider”这样的确定性文案。
+func TestSidebarDoesNotClaimNoProvidersBeforeStateLoaded(t *testing.T) {
+	a := newTestUI(t)
+	a.stateLoaded = false
+	a.state.Providers = nil
+	tt := mgo.NewTester(a.View, 1240, 820)
+	defer tt.Close()
+	tt.Frame()
+	joined := strings.Join(tt.Texts(), " | ")
+	containsAll(t, tt.Texts(), "正在连接网关…")
+	if strings.Contains(joined, "尚未注册 Provider") {
+		t.Fatalf("sidebar claims no providers while disconnected: %s", joined)
 	}
 }
 

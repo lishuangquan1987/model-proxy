@@ -1652,8 +1652,9 @@ func TestUsageReload(t *testing.T) {
 		}
 		w := serve(env.router, http.MethodPost, "/api/usage/reload", "", "", nil)
 		body := assertAPIError(t, w, http.StatusInternalServerError, "internal")
-		if !strings.Contains(body.Error.Message, "usage") {
-			t.Fatalf("message = %q, want usage directory error", body.Error.Message)
+		// 非 core.Error 的 500 对外只给固定文案，不把本机路径等底层细节回显给客户端。
+		if body.Error.Message != "internal server error" {
+			t.Fatalf("message = %q, want fixed internal error text", body.Error.Message)
 		}
 	})
 }
@@ -2129,6 +2130,33 @@ func TestConfigPutNormalizesBracketedIPv6Host(t *testing.T) {
 	w = serve(env.router, http.MethodGet, "/api/state", "", "[::1]:5678", nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("state with [::1] host: status = %d body = %s", w.Code, w.Body.String())
+	}
+	// 畸形双层方括号必须被拒绝，不能被归一化成可保存的 host。
+	w = serve(env.router, http.MethodPut, "/api/config", `{"server":{"host":"[[::1]]"}}`, "", nil)
+	assertAPIError(t, w, http.StatusBadRequest, "invalid_request")
+}
+
+// 关闭尾斜杠自动重定向：受保护路径带尾斜杠时不能跳过鉴权返回 301。
+func TestTrailingSlashDoesNotBypassAuth(t *testing.T) {
+	env := newTestEnv(t)
+	for _, path := range []string{"/api/state/", "/healthz/", "/api/config/"} {
+		w := serve(env.router, http.MethodGet, path, "", "example.com", nil)
+		if w.Code == http.StatusMovedPermanently || w.Code == http.StatusTemporaryRedirect {
+			t.Fatalf("%s received redirect %d without auth (Location=%q)", path, w.Code, w.Header().Get("Location"))
+		}
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s status = %d, want 403 from auth middleware, body = %s", path, w.Code, w.Body.String())
+		}
+	}
+}
+
+// shutdownGraceMs 必须有上界，避免换算为时间后溢出成负值。
+func TestConfigPutRejectsExcessiveShutdownGrace(t *testing.T) {
+	env := newTestEnv(t)
+	w := serve(env.router, http.MethodPut, "/api/config", `{"server":{"shutdownGraceMs":9223372036854775807}}`, "", nil)
+	assertAPIError(t, w, http.StatusBadRequest, "invalid_request")
+	if got := env.cfg.Get().Server.ShutdownGraceMs; got != 10000 {
+		t.Fatalf("ShutdownGraceMs changed to %d after rejected PUT", got)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -16,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/netproxy"
 )
 
 const (
@@ -375,6 +378,35 @@ func TestSourceFollowsHTTPSRedirect(t *testing.T) {
 	}
 	if got := string(body); got != manifestJSON("0.5.0") {
 		t.Fatalf("manifest = %q, want redirected manifest", got)
+	}
+}
+
+// 极小样本 + Windows 粗粒度时钟可能得到 0 耗时；probeSpeed 不能因此丢弃镜像。
+func TestProbeSpeedDoesNotDiscardMirrorOnZeroElapsed(t *testing.T) {
+	archive := "\x1f\x8b" + strings.Repeat("a", 32)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "" {
+			http.Error(w, "range required", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = io.WriteString(w, archive)
+	}))
+	defer srv.Close()
+	s := &Source{Repo: testRepo, Target: testTarget, Mirrors: []string{srv.URL}, Client: testClient(t, srv)}
+	if got := s.probeSpeed(context.Background(), srv.URL+"/archive.tar.gz"); got <= 0 || math.IsInf(got, 0) || math.IsNaN(got) {
+		t.Fatalf("probeSpeed returned %v, want positive finite throughput", got)
+	}
+}
+
+func TestDefaultUpdateClientUsesNetproxyTransport(t *testing.T) {
+	s := &Source{Repo: testRepo, Target: testTarget}
+	c := s.httpClient()
+	if c.Transport == nil {
+		t.Fatal("default update client has no transport")
+	}
+	if c.Transport != netproxy.Transport() {
+		t.Fatalf("default update client must use netproxy.Transport() for system proxy support")
 	}
 }
 

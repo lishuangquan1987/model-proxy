@@ -29,6 +29,9 @@ func buildGatewayPatch(host string, port float64, newKey string) (map[string]any
 	}
 	server := map[string]any{"host": host, "port": int(port)}
 	if newKey != "" {
+		if newKey == "__clear__" || newKey == "****" {
+			return nil, errors.New("访问令牌不能使用 __clear__ 或 ****（这是保留值；清除请用“清除访问令牌”按钮）")
+		}
 		if !gateway.ValidAPIKey(newKey) {
 			return nil, errors.New("访问令牌不能包含空白或控制字符")
 		}
@@ -103,7 +106,7 @@ func (a *App) gatewayCard(t *mgo.Theme) {
 func (a *App) usageCard(t *mgo.Theme) {
 	ant.Card("用量统计", func() {
 		mgo.Column().Style(style.Width(style.Fill), style.Gap(t.Space(2))).Children(func() {
-			hint("记录开关与调试明细即时生效；保留期写入存储内存值，在下次 Reload 或跨日维护时生效。")
+			hint("勾选或调整后点击“保存用量设置”生效；保留期写入存储内存值，在下次 Reload 或跨日维护时生效。")
 			mgo.Dynamic(func() {
 				_ = a.configRev.Get()
 				mgo.Row().Style(style.Width(style.Fill), style.Gap(t.Space(2)), style.Align(style.Center)).Children(func() {
@@ -114,7 +117,7 @@ func (a *App) usageCard(t *mgo.Theme) {
 					ant.Paragraph("调试明细", ant.TextStrong())
 					ant.Switch(a.debugDetails, ant.AriaLabel("调试明细"))
 				})
-				hint("调试明细开启后仅在内存环形缓冲保留最近 100 条脱敏摘要，不落盘、不记录 prompt 原文。")
+				hint("调试明细开关会写入 usage.debugDetails；当前版本的调试明细环形缓冲与 /api/logs/debug 尚未实现，开启后暂不产生摘要。")
 				hint("保留天数（1–3650）")
 				ant.NumberInput(a.retentionEdit, ant.NumberRange(1, 3650), ant.AriaLabel("保留天数"))
 				ant.Button("保存用量设置", ant.Primary(), ant.OnClick(a.saveUsage))

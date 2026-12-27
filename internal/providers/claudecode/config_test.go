@@ -144,6 +144,14 @@ func TestSourceMissingAndInvalidSettings(t *testing.T) {
 			t.Fatalf("error = %#v", err)
 		}
 	})
+	t.Run("base URL with userinfo is rejected", func(t *testing.T) {
+		writeClaudeSettings(t, `{"env":{"ANTHROPIC_BASE_URL":"https://user:pass@x.example","ANTHROPIC_AUTH_TOKEN":"x","ANTHROPIC_MODEL":"m"}}`)
+		_, err := (&source{}).Load(context.Background())
+		var le *localagent.LoadError
+		if !errors.As(err, &le) || le.State != core.StateDegraded {
+			t.Fatalf("error = %#v", err)
+		}
+	})
 }
 
 func TestSourceConfigDirOverride(t *testing.T) {
