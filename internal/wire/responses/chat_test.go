@@ -112,6 +112,7 @@ func TestEncodeChatRequestMessagesAndOptions(t *testing.T) {
 func TestEncodeChatRequestToolChoiceAndValidation(t *testing.T) {
 	req := core.ChatRequest{
 		Model:      "m",
+		Messages:   []core.Message{{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: "hi"}}}},
 		Tools:      []core.Tool{{Name: "weather", Schema: json.RawMessage(`{"type":"object"}`)}},
 		ToolChoice: &core.ToolChoice{Mode: core.ToolChoiceTool, Name: "weather"},
 	}
@@ -493,5 +494,82 @@ func TestDecodeSSEIncompleteContentFilter(t *testing.T) {
 	if err != nil || len(events) != 2 || events[1].Kind != core.EventFinish ||
 		events[1].FinishReason != core.FinishContent {
 		t.Fatalf("events = %#v, err=%v", events, err)
+	}
+}
+
+func TestEncodeChatRequestMapsThinkingBudgetToReasoningEffort(t *testing.T) {
+	for _, tc := range []struct {
+		budget  int
+		effort  string
+		allowed []string
+		want    string
+	}{
+		{budget: 2048, effort: "", want: "medium"},
+		{budget: 1000, effort: "high", want: "high"},
+		{budget: 16000, effort: "low", want: "low"},
+		{budget: 16000, allowed: []string{"high"}, want: "high"},
+		{budget: 3000, allowed: []string{"low", "high"}, want: "low"},
+	} {
+		b, err := EncodeChatRequest(core.ChatRequest{
+			Model:     "m",
+			Messages:  []core.Message{{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: "hi"}}}},
+			Reasoning: &core.Reasoning{BudgetTokens: tc.budget, Effort: tc.effort, AllowedEfforts: tc.allowed},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reasoning, _ := decodeMap(t, b)["reasoning"].(map[string]any)
+		if reasoning == nil || reasoning["effort"] != tc.want {
+			t.Fatalf("budget=%d effort=%q: reasoning = %#v, want effort %q", tc.budget, tc.effort, reasoning, tc.want)
+		}
+	}
+}
+
+func TestDecodeSSERefusalAsTextOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mid  string
+		want string
+	}{
+		{
+			name: "delta then done",
+			mid:  `data: {"type":"response.refusal.delta","output_index":0,"delta":"cannot "}` + "\n\n" + `data: {"type":"response.refusal.done","output_index":0,"refusal":"cannot help"}`,
+			want: "cannot ",
+		},
+		{
+			name: "done only",
+			mid:  `data: {"type":"response.refusal.done","output_index":0,"refusal":"cannot help"}`,
+			want: "cannot help",
+		},
+	} {
+		lines := []string{`data: {"type":"response.created","response":{"id":"r","model":"m"}}`, tc.mid}
+		lines = append(lines, `data: {"type":"response.completed","response":{"id":"r","status":"completed"}}`)
+		events, err := collect(t, sseReader(lines...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var text strings.Builder
+		textDeltas := 0
+		for _, e := range events {
+			if e.Kind == core.EventTextDelta {
+				textDeltas++
+				text.WriteString(e.Text)
+			}
+		}
+		// 增量已经流过时 done 不能重复追加；只有 done 时完整文本仍须到达客户端。
+		if textDeltas != 1 || text.String() != tc.want {
+			t.Fatalf("%s events = %+v", tc.name, events)
+		}
+	}
+}
+
+func TestEncodeChatRequestEncodesEmptyMessageListAsArray(t *testing.T) {
+	b, err := EncodeChatRequest(core.ChatRequest{Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, ok := decodeMap(t, b)["input"].([]any)
+	if !ok || len(input) != 0 {
+		t.Fatalf("empty input encoded as %#v, want []", decodeMap(t, b)["input"])
 	}
 }

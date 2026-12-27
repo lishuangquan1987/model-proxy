@@ -4,13 +4,14 @@ package core
 type EventKind string
 
 const (
-	EventStart          EventKind = "start"
-	EventReasoningDelta EventKind = "reasoning_delta"
-	EventSignatureDelta EventKind = "signature_delta"
-	EventTextDelta      EventKind = "text_delta"
-	EventToolCallStart  EventKind = "tool_call_start"
-	EventToolCallDelta  EventKind = "tool_call_delta"
-	EventFinish         EventKind = "finish"
+	EventStart            EventKind = "start"
+	EventReasoningDelta   EventKind = "reasoning_delta"
+	EventSignatureDelta   EventKind = "signature_delta"
+	EventRedactedThinking EventKind = "redacted_thinking"
+	EventTextDelta        EventKind = "text_delta"
+	EventToolCallStart    EventKind = "tool_call_start"
+	EventToolCallDelta    EventKind = "tool_call_delta"
+	EventFinish           EventKind = "finish"
 )
 
 // FinishReason 是流式响应结束的原因。
@@ -30,6 +31,7 @@ type StreamEvent struct {
 	MessageID    string       // start
 	Model        string       // start（上游模型 id）
 	Text         string       // reasoning_delta / text_delta / signature_delta
+	ThinkingData string       // redacted_thinking：opaque data 原文
 	ToolCallID   string       // tool_call_start / tool_call_delta
 	ToolName     string       // tool_call_start
 	ArgsDelta    string       // tool_call_delta：原始 JSON 片段字符串

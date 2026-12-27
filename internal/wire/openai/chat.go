@@ -58,14 +58,35 @@ type ChatBody struct {
 
 // EncodeChatRequest 把统一请求编码为 OpenAI chat completions 请求体。
 func EncodeChatRequest(req core.ChatRequest) ([]byte, error) {
+	if req.MaxTokens != nil && *req.MaxTokens <= 0 {
+		return nil, invalidRequest("max_tokens must be greater than zero")
+	}
+	if req.MaxCompletionTokens != nil && *req.MaxCompletionTokens <= 0 {
+		return nil, invalidRequest("max_completion_tokens must be greater than zero")
+	}
+	if req.Temperature != nil && (*req.Temperature < 0 || *req.Temperature > 2) {
+		return nil, invalidRequest("temperature out of range")
+	}
+	if req.TopP != nil && (*req.TopP < 0 || *req.TopP > 1) {
+		return nil, invalidRequest("top_p out of range")
+	}
+	if req.TopK != nil {
+		return nil, invalidRequest("top_k is not supported by OpenAI Chat upstream")
+	}
 	effort := ""
 	if req.Reasoning != nil {
-		effort = req.Reasoning.Effort
+		effort = effectiveReasoningEffort(req.Reasoning)
+	}
+	maxTokens := req.MaxTokens
+	if req.MaxCompletionTokens != nil {
+		// Core 约定两个上限同时出现时以 max_completion_tokens 为准；不要把两者一起发给上游。
+		maxTokens = nil
 	}
 	body := ChatBody{
 		Model:               req.Model,
+		Messages:            make([]Message, 0, len(req.Messages)),
 		Stream:              true, // 上游只接受流式请求
-		MaxTokens:           req.MaxTokens,
+		MaxTokens:           maxTokens,
 		MaxCompletionTokens: req.MaxCompletionTokens,
 		Temperature:         req.Temperature,
 		TopP:                req.TopP,
@@ -96,6 +117,19 @@ func EncodeChatRequest(req core.ChatRequest) ([]byte, error) {
 		}
 	}
 	return json.Marshal(body)
+}
+
+// OpenAI 方言没有 thinking 预算字段。Anthropic 入站只带 BudgetTokens 时按预算映射为
+// reasoning_effort；显式 Effort 优先（已由 gateway 按模型能力校验），预算映射只选模型
+// AllowedEfforts 声明的最近档位，避免向上游发送不支持的 effort。
+func effectiveReasoningEffort(reasoning *core.Reasoning) string {
+	if reasoning == nil {
+		return ""
+	}
+	if reasoning.Effort != "" {
+		return reasoning.Effort
+	}
+	return core.EffortForBudget(reasoning.BudgetTokens, reasoning.AllowedEfforts)
 }
 
 // encodeMessage 按原始顺序拆分一条 core 消息：OpenAI 的 role:tool 只能承载一个结果，
@@ -180,12 +214,16 @@ func encodeMessageParts(role string, parts []core.Part) (Message, bool) {
 }
 
 type sseChunk struct {
-	ID      string `json:"id"`
-	Model   string `json:"model"`
+	ID      string          `json:"id"`
+	Model   string          `json:"model"`
+	Type    string          `json:"type"`
+	Message string          `json:"message"`
+	Error   json.RawMessage `json:"error"`
 	Choices []struct {
 		Delta struct {
 			Role             string     `json:"role"`
 			Content          string     `json:"content"`
+			Refusal          string     `json:"refusal"`
 			ReasoningContent string     `json:"reasoning_content"`
 			ToolCalls        []ToolCall `json:"tool_calls"`
 		} `json:"delta"`
@@ -422,54 +460,163 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 		return emit(core.StreamEvent{Kind: core.EventFinish, FinishReason: reason})
 	}
 
-	for {
-		line, readErr := r.ReadString('\n')
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return readErr
+	process := func(data, eventName string) error {
+		data = strings.TrimSpace(data)
+		if data == "" {
+			return nil
 		}
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "data:") {
-			data := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-			if data == "[DONE]" {
-				return finish(core.FinishStop)
-			}
-			var ch sseChunk
-			if err := json.Unmarshal([]byte(data), &ch); err != nil {
-				return err
-			}
-			if err := start(ch.ID, ch.Model); err != nil {
-				return err
-			}
-			for _, c := range ch.Choices {
-				if finished {
-					break
-				}
-				if c.Delta.ReasoningContent != "" {
-					if err := emit(core.StreamEvent{Kind: core.EventReasoningDelta, Text: c.Delta.ReasoningContent}); err != nil {
-						return err
-					}
-				}
-				if c.Delta.Content != "" {
-					if err := emit(core.StreamEvent{Kind: core.EventTextDelta, Text: c.Delta.Content}); err != nil {
-						return err
-					}
-				}
-				for _, tc := range c.Delta.ToolCalls {
-					if err := calls.process(tc); err != nil {
-						return err
-					}
-				}
-				if c.FinishReason != "" {
-					if err := finish(finishReason(c.FinishReason)); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		if errors.Is(readErr, io.EOF) {
+		if data == "[DONE]" {
 			return finish(core.FinishStop)
 		}
+		var ch sseChunk
+		if err := json.Unmarshal([]byte(data), &ch); err != nil {
+			return fmt.Errorf("openai SSE: %w", err)
+		}
+		if err := openAIStreamError(&ch, eventName); err != nil {
+			return err
+		}
+		if err := start(ch.ID, ch.Model); err != nil {
+			return err
+		}
+		for _, c := range ch.Choices {
+			if finished {
+				break
+			}
+			if c.Delta.ReasoningContent != "" {
+				if err := emit(core.StreamEvent{Kind: core.EventReasoningDelta, Text: c.Delta.ReasoningContent}); err != nil {
+					return err
+				}
+			}
+			if c.Delta.Content != "" {
+				if err := emit(core.StreamEvent{Kind: core.EventTextDelta, Text: c.Delta.Content}); err != nil {
+					return err
+				}
+			}
+			// OpenAI 的拒绝内容（如内容安全策略拒绝）通过 delta.refusal 流式返回；
+			// 与正文一样转成文本增量，不能静默丢弃后只给客户端一个空回答。
+			if c.Delta.Refusal != "" {
+				if err := emit(core.StreamEvent{Kind: core.EventTextDelta, Text: c.Delta.Refusal}); err != nil {
+					return err
+				}
+			}
+			for _, tc := range c.Delta.ToolCalls {
+				if err := calls.process(tc); err != nil {
+					return err
+				}
+			}
+			if c.FinishReason != "" {
+				if err := finish(finishReason(c.FinishReason)); err != nil {
+					return err
+				}
+				// Once a finish_reason has been delivered, trailing usage/[DONE]/transport errors
+				// must not turn a completed response into an error or emit events after finish.
+				return nil
+			}
+		}
+		return nil
 	}
+
+	var pendingData []string
+	eventName := ""
+	for {
+		line, readErr := r.ReadString('\n')
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			if len(pendingData) > 0 {
+				if err := process(strings.Join(pendingData, "\n"), eventName); err != nil {
+					return err
+				}
+				pendingData = nil
+				if finished {
+					return nil
+				}
+			}
+			// 每个事件边界都要清空 event 名；只有 event: error 没有 data 的空事件
+			// 不能污染下一个正常 data 事件。
+			eventName = ""
+		} else if strings.HasPrefix(trimmed, "data:") {
+			pendingData = append(pendingData, strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")))
+		} else if strings.HasPrefix(trimmed, "event:") {
+			eventName = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
+		}
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				return readErr
+			}
+			break
+		}
+	}
+	if len(pendingData) > 0 {
+		if err := process(strings.Join(pendingData, "\n"), eventName); err != nil {
+			return err
+		}
+	}
+	if finished {
+		return nil
+	}
+	return finish(core.FinishStop)
+}
+
+func openAIStreamError(ch *sseChunk, eventName string) error {
+	raw := strings.TrimSpace(string(ch.Error))
+	if raw != "" && raw != "null" {
+		// OpenAI 兼容服务可能把无错误写成 ""/false/[]/{}。只有非空错误对象或
+		// 非空错误字符串才算错误，避免把正常流截断。
+		switch raw[0] {
+		case '{':
+			var body struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+				Code    any    `json:"code"`
+			}
+			if err := json.Unmarshal(ch.Error, &body); err == nil &&
+				(strings.TrimSpace(body.Message) != "" || strings.TrimSpace(body.Type) != "" || body.Code != nil) {
+				codeText := ""
+				if body.Code != nil {
+					codeText = fmt.Sprint(body.Code)
+				}
+				message := strings.TrimSpace(body.Message)
+				if message == "" {
+					message = strings.TrimSpace(body.Type)
+				}
+				if message == "" {
+					message = codeText
+				}
+				return &core.Error{Code: openAIStreamErrorCode(body.Type, codeText), Message: "openai stream: " + message}
+			}
+		case '"':
+			var text string
+			if err := json.Unmarshal(ch.Error, &text); err == nil && strings.TrimSpace(text) != "" {
+				return &core.Error{Code: core.CodeUpstreamUnavailable, Message: "openai stream: " + strings.TrimSpace(text)}
+			}
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(eventName), "error") || strings.EqualFold(strings.TrimSpace(ch.Type), "error") {
+		message := strings.TrimSpace(ch.Message)
+		if message == "" {
+			message = "upstream returned an error event"
+		}
+		return &core.Error{Code: core.CodeUpstreamUnavailable, Message: "openai stream: " + message}
+	}
+	return nil
+}
+
+func openAIStreamErrorCode(values ...string) core.ErrorCode {
+	for _, value := range values {
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "authentication_error", "invalid_api_key":
+			return core.CodeNeedsLogin
+		case "permission_error", "insufficient_permissions":
+			return core.CodePermission
+		case "invalid_request_error", "context_length_exceeded":
+			return core.CodeInvalidRequest
+		case "rate_limit_exceeded", "insufficient_quota", "billing_error":
+			return core.CodeRateLimited
+		case "not_found", "not_found_error":
+			return core.CodeNotFound
+		}
+	}
+	return core.CodeUpstreamUnavailable
 }
 
 func finishReason(reason string) core.FinishReason {
@@ -487,4 +634,8 @@ func finishReason(reason string) core.FinishReason {
 
 func intPtr(v int) *int {
 	return &v
+}
+
+func invalidRequest(message string) error {
+	return &core.Error{Code: core.CodeInvalidRequest, Message: message}
 }

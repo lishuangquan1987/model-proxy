@@ -652,7 +652,7 @@ git diff --check
 
 ## 19. 第九轮续作交接（2026-12-27：新增 DeepSeek TUI / Qwen Code / OpenCode provider；全盘代码审查）
 
-> 状态：三个新 provider 已实现、文档已同步；新增 provider 的独立审查初轮提出 5 个 P2，已逐项修复并经原审查者只读复核**通过**；全盘代码审查已并行启动（goal 保持 active，未完成）。
+> 状态：三个新 provider 已实现、文档已同步；新增 provider 的独立审查初轮提出 5 个 P2，已逐项修复并经原审查者只读复核**通过**。全盘代码审查初轮（7 个只读域）+ 原审查者两轮复核已完成：首轮修复发现 3 项 P1 回归（thinking 预算、TTFB、Windows usage 回滚）及多项 P2，均已修复并再次定向/全仓验证；7 位原审查者复核最终**全部通过，无未关闭的属实 P0/P1**（详见 §19.6、§19.7、§19.8、§19.9）。残余 P2 作为已知边界留档；提交/推送状态以本节最终记录和 `git log -1` 为准。
 
 ### 19.1 设计与实现范围
 
@@ -673,6 +673,8 @@ git diff --check
 ### 19.3 验证与真实 E2E（不打印凭据）
 
 - 全仓验证（修复独立审查 5 个 P2 后重跑）：`gofmt -l .` 无输出，`go vet ./...` 通过，`go test ./... -count=1 -timeout 10m` 全仓 PASS（具体耗时见本轮日志/最终提交记录）；`git diff --check` 无输出。
+- 全盘审查首轮修复后重跑（2026-12-27）：`gofmt -l .` 无输出，`go vet ./...` 通过，`go test ./... -count=1 -timeout 10m` 全仓 PASS（耗时：cmd 94.491s、gateway 19.518s、protocol/anthropic 7.724s、protocol/openai 6.355s、localagent 65.095s、workbuddy 131.068s、server 42.604s、ui 41.760s、updates 87.787s、usage 3.153s、三个 wire 包各 <0.5s；残余 P2 边界见 §19.7）。
+- 第二轮复核修复后重跑（2026-12-27）：`gofmt -l .` 无输出，`go vet ./...` 通过，`git diff --check` 无输出，`go test ./... -count=1 -timeout 10m` 全仓 PASS（耗时：cmd 91.564s、core 0.310s、gateway 46.700s、protocol/anthropic 11.739s、protocol/openai 8.766s、localagent 56.715s、workbuddy 204.591s、server 65.879s、ui 37.035s、updates 80.476s、usage 61.698s、tokens 0.718s、三个 wire 包各 <2s；这是首轮复审意见全部修复后的全仓结果）。
 - 新增单测：`internal/jsonc`（注释/尾逗号/BOM/EOF/未闭合块注释/token 边界）；`deepseek`（表/顶层回退、模型合并、路径优先级、needs_login/degraded、OpenAI Chat httptest 集成）；`qwen`（JSONC、单/多组命名与每模型路由、三协议、`providerProtocol`/`wireApi` 覆盖、env/.env/settings 优先级、dotenv、错误/脱敏、Chat/Anthropic httptest 调用）；`opencode`（JSONC、三 npm 协议、前缀/路由、`{env:}`、auth.json API/OAuth/候选优先级、Windows 兜底条件测试、错误/脱敏、三协议 httptest 调用）。
 - 运行时测试 `TestSetupRuntimeRoutesAdditionalLocalAgentProvidersToTheirUpstreams`：`/deepseek/v1/chat/completions`→OpenAI Chat 上游；`/qwen/v1/chat/completions`（`wireApi=responses`）→`/responses`；`/opencode/v1/messages`→Anthropic 上游；校验 Bearer/x-api-key、原始模型 ID、响应文本、`/api/state` 含三 provider 且无合成 key；`TestSetupRuntimeLocalAgentsMissingConfig` 扩展三者 needs_login 检查；`isolateLocalAgentConfig` 同时隔离 `DEEPSEEK_CONFIG_PATH`/`QWEN_HOME`/`OPENCODE_CONFIG`，保证测试不读真实配置。
 - 真实隔离 E2E（临时 exe `%TEMP%\mp-moreproviders-e2e\model-proxy-e2e.exe`、临时 dataDir、`127.0.0.1:5894`，已停止并确认 5894 无监听；未读取/打印 key）：`/api/state` 中 `deepseek` ready（本机 `~/.deepseek/config.toml`，1 个模型 `deepseek-v4-flash`，Account `https://token.sensenova.cn`）；`qwen` needs_login（本机 settings 无 `modelProviders`）；`opencode` needs_login（本机 `opencode.jsonc` 无 provider，真实 JSONC 解析成功）。`/api/providers/deepseek/models` 与 `/deepseek/v1/models` 200 暴露该模型。经 `/deepseek/v1/chat/completions` 发起小请求时，上游返回 HTTP 400 `ResourcePoolNoMatchingBinding`，代理按错误映射返回 HTTP 400 `invalid_request`；该聊天失败是上游资源池/绑定错误，不是模型目录或代理崩溃。E2E 结束后临时实例已停止；本轮开始时见过的用户 5678 实例（PID 18176）在 E2E 完成后已不在监听，未由本会话停止或重启，需用户自行重启加载新代码。
@@ -690,6 +692,58 @@ git diff --check
 
 ### 19.5 未完成（下一步）
 
-1. 新增 provider 复核通过后提交并推送本次代码/文档（网络失败需重试并最终确认 `HEAD=origin/main`、`git status` clean）。
-2. 全盘代码审查（7 个只读代理并行分域：core/gateway/server、入站协议、上游 wire、WorkBuddy、其他本地 provider、usage/updates/tokens、ui/cmd）→ 主智能体逐条核实 → 修复属实问题 → 全仓测试 → 再次独立审查/复审，直到无属实发现；结果继续追加在本节下方与后续交接。
-3. 未发布安装版；用户实例 5678 需用户重启以加载新代码（本会话未替其重启）。
+1. 全盘审查两轮修复和复核已完成（见 §19.6–§19.9），无未关闭的属实 P0/P1；提交本批修复、尝试推送并最终确认 `HEAD=origin/main`、`git status` clean（网络失败重试），最终 commit hash 写入本节。
+2. 残余 P2/低风险边界见 §19.7 与 §19.8，未宣称已修。
+3. 未发布安装版；用户实例 5678 在本轮开始时已不在监听（E2E 完成后观察到），本会话未停止/重启它，需用户自行启动加载新代码。
+
+### 19.6 全盘审查首轮修复清单（2026-12-27）
+
+7 个只读域：core/gateway/server、入站协议、上游 wire、WorkBuddy、其他本地 provider、usage/updates/tokens、ui/cmd。主智能体核实后修复：
+
+- **server 安全/校验**：`GET /api/config` 改为 JSON token 流脱敏，重复 `apiKey` 键及大小写变体都遮盖，不合并重复键；无网关令牌回环模式补 `Origin` 同源校验（无 Origin 或与回环 Host:port 同源，否则 403 `invalid Origin header`）；`PUT /api/config` 与 UI 设置用 `gateway.ValidListenHost`（仅单个主机/IP，拒绝端口/协议/路径/空白）与 `gateway.ValidAPIKey`（非空 key 禁空白/控制字符），并加回归测试。
+- **gateway**：A12 逐 delta 空闲 30s/整体 600s watchdog 集中到 `Service.Chat`，所有 provider 共用，任何事件重置 idle，超时记 `upstream_unavailable`（状态 error 而非 cancelled）；`ValidateRequest` 补 max tokens >0、top_p/top_k/负预算校验；不声明推理能力的模型出站清空 Effort 与 BudgetTokens，避免被 wire 预算映射误发 `reasoning_effort`；retention 上限 clamp。
+- **入站协议/core**：`Thinking.Data` 保存并往返 Anthropic `redacted_thinking.data`；新增 `EventRedactedThinking`/`StreamEvent.ThinkingData`，Anthropic 入站/流式/非流式聚合完整支持；OpenAI 流在已发 finish 后忽略迟到 `svc.Chat` 错误；非对象 body 固定错误文案不泄露 Go 类型。
+- **上游 wire**：三协议参数范围/不支持字段校验；OpenAI Chat 同时有两条 token 上限时只发 `max_completion_tokens`；thinking 预算→reasoning effort（显式 Effort 优先；WorkBuddy 自己按模型 Efforts 选档并清 BudgetTokens）；SSE 多行 data/CRLF/`event:error`/嵌套 error 解析、finish 后忽略迟到事件；refusal delta/done 映射为文本增量且 done 不重复；Anthropic `redacted_thinking` 往返；合并/重排 user content 使 `tool_result` 稳定位于文本/图片前；空消息列表编码 `[]` 而非 `null`；配套测试。
+- **usage/tokens**：CSV 文本字段防公式注入（`= + - @` 含前导空白及制表符/回车开头前置 `'`），数值列不变；usage Append 残尾自动补换行隔离、短写/写错截断回滚；retention clamp 3650；`CountOutput` 改 `strings.Builder` 去除 O(n²) 拼接。
+- **WorkBuddy**：内存最新凭据纳入 `chooseAuth`（刷新成功但写 cache 失败后，Load 不会回退旧磁盘凭据）；渠道拒绝仅 HTTP 400 且 JSON `code`/`extError.code` 精确 11128（数字/字符串）或已知短语，`requestId` 等不会再误触发；400 检测窗口 64 KiB（其他状态仍 4 KiB）；同一消息多 PartText 以空行保留段落边界；上游完成预算到模型档位转换后清 BudgetTokens。
+- **本地 provider**：`localagent.Snapshot.routeFor` 单端点也必须命中 Models 目录，未知模型本地 `not_found`，不转发上游。
+- **UI/cmd**：接入片段按 Provider 专属 key 存在性（`Options.ProviderAPIKeys` 仅非敏感 bool，`providerAPIKeyPresence` 不传密钥）选择三态占位符/说明，专属 key 优先于网关 token；`postWindowUpdate` 入队后的回调执行前再次检查窗口是否销毁，避免退出时直接 fn 调用丢失 ui.Current；`appRuntime` 增加在途 HTTP 计数/关闭拒绝，shutdown 宽限到期强制 Close 并等待 handler 后再关 Provider，warm 等待有界；`cmd` 测试验证强制关闭与 Provider 关闭顺序。
+
+### 19.7 尚未关闭的 P2/低风险边界（如实留档，不宣称已修）
+
+- core/gateway/server：provider panic 仍可能以 defer 记成 ok/200；进入 provider.Chat 前的 context 取消/ParseError 分类不统一（记 error/internal/500）；禁用 provider 仍先解析 body；`usage.retentionDays` Store 写入在 cfg 锁外有窄并发窗口；内置新 provider 名覆盖旧动态同名实例；Provider 构造失败静默跳过；`"Enabled": false` 大小写变体被默认 merge 覆盖；HTTP server 仅配置 ReadHeaderTimeout（缺 IdleTimeout/整体读截止）；部分测试依赖真实跨日时钟。
+- wire：Anthropic 出站缺省 max_tokens 4096 未按目标模型 `MaxOutput` 截断（文档已标注边界，上游自行拒绝）；SSE 未设单行/单事件长度上限；OpenAI 负 tool index 未拒；Responses `arguments.done` 早于 output_item.added 的重复参数边界；thinking effort/budget 错误文案不够区分；空消息本地不返回 400（编码 `[]`，由上游拒绝）。
+- 入站：`tool_result.content` 合法 image block 仍不支持（core 仅字符串）；Anthropic finish 后 captured events 计数与非流式聚合可能不一致。
+- usage/updates/tokens：20 万条容量降级未实现（全量内存聚合/CSV Builder）；Append 未 fsync；损坏行无长度上限；updates manifest 未提前校验 url/size 再排名、`Manifest(ctx,bool)` 忽略 prereleases、测试 `Sleep` 排序 flaky；HTTPS 重定向未限主机。
+- WorkBuddy：切换账号后 catalog/model 缓存未按账号失效；目录拉取或 auth 落盘失败时 Refresh 可能仍返回成功并清 lastErr；渠道拒绝 message 内嵌 JSON 仅解析首个 `{`；Models/Warm 不刷新临近过期 token；Status 不检查 RefreshExpiresAt；Detector 未覆盖未登录安装、Version/Hint 缺失、版本探测未读 install manifest/asar；文档 19 模型与 fallback 4 不一致、缺全栈 E2E。
+- 本地 provider：localagent 未保留 `Retry-After` 响应头（当前仅 WorkBuddy 在错误摘要中保留），六本地 provider 受影响；localagent Models 预检与 Chat 快照可能不同；OpenCode `models.<key>.id` 覆盖未解析、配置目录缺 `XDG_CONFIG_HOME`/`OPENCODE_CONFIG_DIR`；OpenCode authFile 并发修复缺专门并发测试；secret ReplaceAll 前后缀子串替换顺序边界；compatible 未知字段不警告。
+- UI/cmd：主题保存失败回退旧应用基线而非最后成功基线；UI 不重读 `/api/config`（外部改动不可见/覆盖窗口）；用量切换范围显示旧数据无 loading；`/api/state` overlap 无 generation；bind 成功后 usage.Open/ResolveDynamic 失败仍留下已写配置；CLI `--port 0` 等同未指定、位置参数后的 flag 被忽略；UI 端到端 wiring/禁用页等测试不足。
+- `-race` 本机因 cgo 头文件环境限制未跑，不声称通过；未做真实桌面窗口 E2E/未发布安装版。
+
+### 19.8 原审查者复核发现与第二轮修复（2026-12-27）
+
+首轮修复经 7 位原只读审查者复核后，指出以下真实回归/未完成项，主智能体已修复并再次发回复核：
+
+- **P1 thinking 预算被误清**（core/gateway + upstream-wire + other-local 共同指出）：`stripUndeclaredEffort` 原先把 `Reasoning=true, Efforts=[]`（Claude Code 的形态）也清空 `BudgetTokens`，Anthropic 出站不再发 thinking。现仅 `!Reasoning` 时清 budget；`Reasoning=true` 且无 effort 档位时只清 Effort、保留预算；有 `Efforts` 时把允许列表放入 `core.Reasoning.AllowedEfforts`。
+- **P1 budget→effort 绕过模型白名单**：新增 `core.EffortForBudget(budget, allowed)`，五档按距离只选 `AllowedEfforts` 里的最近档（无已知档则不下发），OpenAI Chat / Responses 的 `effectiveReasoningEffort` 使用它；显式 Effort 仍优先。新增 `internal/core/reasoning_test.go`、wire 受限档位测试、gateway 分支测试（`TestStripUndeclaredEffortSeparatesBudgetSupportFromEffortList`）。WorkBuddy 自选档位并清 budget 的路径不变。wire 参数范围/不支持项实现已有，本轮仍缺专门 wire 单测（见下）。
+- **P1 A12 首事件 TTFB 60s 缺失**：watchdog 新增 `chatFirstEventTimeout=60s`：首事件前用独立 60s timer，首个 activity 后切换到 30s idle timer，总 600s 不变；首事件超时消息为 `upstream first event timeout after ...`。更新 `TestGatewayChatWatchdogTimeouts`（含“首事件晚于 idle 但低于 TTFB 仍成功”和“首事件超时分类”）；`design.md` 已同步。
+- **P1 Windows 上 usage 短写回滚失效**：`Append` 原先 `O_APPEND` 句柄缺少 `FILE_WRITE_DATA`，`Truncate` 回滚 Access denied。改为 `openUsageAppendFile` 以 `O_CREATE|O_RDWR` 打开、读尾后显式 `Seek(0, io.SeekEnd)` 再写；新增 `TestUsageAppendFileHandleCanRollbackPartialWrite`（打开→写 PARTIAL→Truncate 成功→原内容恢复）；`usage.md` 已更正说明。Store 原有 `mu` 串行化保证无 `O_APPEND` 也安全。
+- **P2 WorkBuddy 内存/磁盘/桌面三者择优不满足结合律**：desktop 文件存在时只让与 desktop 同 UID 的内存候选参与对磁盘候选择优，异 UID 旧内存不再短路当前账号的新磁盘 refresh。新增 A→B→A 回归 `TestLoadDoesNotLetOtherAccountsMemoryHideCurrentAccountsDiskRefresh`。
+- **P2 入站 redacted_thinking 漏计**：`gateway` 首 token 条件加入 `EventRedactedThinking`；`tokens.CountOutput` 把 opaque `ThinkingData` 按文本口径计数（本地估算，非精确计费），新增 token 测试并在 `usage.md` 说明。入站解析、流式 handleEvent 与非流式 sink 均拒绝空 `data` 并返回协议错误，新增 `TestAnthropicRejectsEmptyRedactedThinkingData`。
+- **P2 OpenAI finish 后迟到错误丢 usage**：`serveStream` 抽出 `writeUsage`，已完成并收到迟到 provider error 时先按客户端 `stream_options.include_usage` 写 usage chunk 再 `[DONE]`；更新相关测试验证 usage 仍到达且无迟到 error chunk。
+- **P2 OpenAI SSE 兼容性**：`error` 字段为 `""`/`false`/`[]`/`{}` 时不再当成错误截断正常流；每个 SSE 空行事件边界重置 `eventName`，仅 `event: error` 无 data 不会污染下一个正常事件。新增 `TestDecodeSSEIgnoresEmptyErrorFieldsAndEventOnlyError`。两处 wire 注释改为“显式 Effort 优先”，与实现/文档一致。
+- **P2 shutdown 资源关闭安全**：`shutdown` 仅在 handlers 与 warm workers 都有界退出后 `closeProvidersIfSafe`；等待超时则记录 WARN 并跳过 `Close`（进程退出由 OS 回收，避免并发释放仍在使用的资源）。`runHeadless` 的 Serve 意外退出分支改用 `srv.Close` + active 有界等待 + warm 有界等待，不再无界 `warmWG.Wait()`。新增 `TestCloseProvidersIfSafeSkipsWhileHandlersOrWarmWorkersRemain`；原强制关闭顺序/延迟测试仍通过。
+- **P2 监听地址校验边界**：`ValidListenHost` 改用 `netip.ParseAddr`，支持带 zone 的 scoped IPv6（如 `fe80::1%eth0`、`[fe80::1%12]`），要求方括号成对，拒绝结尾点主机名与纯数字点分伪 IP（`999.999.999.999`、`127.0.0.1.`、`1.2.3`）。`ui_test` 增正反例。
+- 仍留档的第二轮边界：启动时 `LoadConfig` 仍不校验既有 `server.host`/`apiKey`（新写入已校验，旧版本遗留/手改非法配置需手工修复）；wire 参数范围（temperature/top_p/top_k/stop/非正 token 上限）缺独立单测；OpenAI wire 的 `64 KiB` 400 渠道检测窗口与 localagent `Provider.Chat` 未知模型“零上游调用”缺独立测试（行为已有实现/单测）；有界等待超时后的强制 `Close` 选择跳过（见上条）。
+
+### 19.9 第二轮复核结论（2026-12-27）
+
+- 7 位原只读审查者全部复核最终改动：
+  - `review-inbound-protocol`：**通过**，前轮 3 个 P2 全关闭，无新 P0/P1。
+  - `review-upstream-wire`：**通过**，两项 P1 与 P2 全关闭，无新 P0/P1；备注预算映射对空 AllowedEfforts 的通用五档语义及自定义 wire 档位别名限制，已在 `interfaces.md` 明确。
+  - `review-core-gateway-server`：**通过**，两项 P1 与 ValidListenHost 边界关闭，无新 P0/P1。
+  - `review-workbuddy-provider`：**通过**，chooseAuth 非结合律 P2 关闭，无新 P0/P1/P2。
+  - `review-other-local-providers`：**通过**，P1/P2 关闭，未发现新 P0/P1/P2。
+  - `review-usage-updates-tokens`：**通过**，Windows usage 回滚 P1 已在真实 Windows 用生产打开函数验证关闭，无新 P0/P1。
+  - `review-ui-cmd`：**通过**，3 项 P2 修复有效（含真实不可取消 handler 集成验证），无新 P0/P1。
+- 非阻断建议/残余边界（不要求本轮）：`CountInput` 对历史 `PartThinking.Thinking.Data` 未计（输出已计，`usage.md` 标明输出估算口径）；`EventRedactedThinking` 首 token 分支只有 overlay 验证、仓库缺独立用例；空 redacted 非流式 sink 未直接单测；wire 参数范围、64 KiB 400 窗口与 localagent 未知模型零上游调用缺独立测试；`gateway.Service.Chat → wire` 的 AllowedEfforts 端到端测试缺；上述均已留档，不影响本轮无 P0/P1 结论。

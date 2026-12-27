@@ -523,11 +523,15 @@ func loadAuthFromSources(ctx context.Context, snap authLoadSnapshot, path string
 		if err != nil {
 			return nil, err
 		}
-		if !ok && snap.cacheFromLoad && snap.cache != nil {
-			// 桌面端文件消失时，上一次成功加载或刷新得到的凭据仍是唯一可用来源。
-			cached, ok = snap.cache, true
-		}
 		if !ok {
+			cached = nil
+		}
+		if snap.cacheFromLoad && snap.cache != nil {
+			// 桌面端文件消失时，上一次成功加载或刷新得到的凭据同样是候选；
+			// 内存可能比磁盘更新（例如刷新成功后写 auth-cache 失败）。
+			cached = chooseAuth(snap.cache, cached, time.Time{}, time.Time{})
+		}
+		if cached == nil {
 			return nil, pathErr
 		}
 		if isGlobalDomain(cached.Domain) {
@@ -552,11 +556,20 @@ func loadAuthFromSources(ctx context.Context, snap authLoadSnapshot, path string
 		return nil, err
 	}
 	if !ok {
-		if snap.cacheFromLoad && snap.cache != nil {
+		cached = nil
+	}
+	if snap.cacheFromLoad && snap.cache != nil && snap.cache.UID == desktop.UID {
+		// 内存缓存可能是刷新成功后尚未落盘的最新凭据（写盘失败时仍保留）
+		// 或另一进程写盘前更早的凭据；但只与当前桌面账号同 UID 的候选参与比较，
+		// 不能让仍停留在旧账号 B 的内存凭据短路掉桌面账号 A 的新磁盘缓存。
+		if cached == nil || cached.UID != desktop.UID {
 			cached = snap.cache
 			cacheMod = time.Time{}
 		} else {
-			cached = nil
+			cached = chooseAuth(snap.cache, cached, time.Time{}, cacheMod)
+			if cached == snap.cache {
+				cacheMod = time.Time{}
+			}
 		}
 	}
 	chosen := chooseAuth(desktop, cached, snapshot.info.ModTime(), cacheMod)

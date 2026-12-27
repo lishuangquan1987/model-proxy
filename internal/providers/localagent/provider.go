@@ -102,7 +102,13 @@ func (s *Snapshot) secrets() []string {
 // routeFor 返回对外模型 ID 对应的端点与上游模型 ID；没有多站点路由表时沿用单端点。
 func (s *Snapshot) routeFor(modelID string) (Endpoint, string, error) {
 	if len(s.Routes) == 0 {
-		return s.Endpoint, modelID, nil
+		// 单端点配置同样只能调用本地目录中声明的模型，不能把任意模型名转发给上游。
+		for _, model := range s.Models {
+			if model.ID == modelID {
+				return s.Endpoint, modelID, nil
+			}
+		}
+		return Endpoint{}, "", &core.Error{Code: core.CodeNotFound, Message: fmt.Sprintf("model not found in local configuration: %s", modelID)}
 	}
 	route, ok := s.Routes[modelID]
 	if !ok {

@@ -13,11 +13,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 )
 
 const dateLayout = "2006-01-02"
+
+// MaxRetentionDays 是保留期的上限，避免极大天数导致日期计算溢出并在 Reload 时误删全部历史。
+// 与桌面设置页的可填范围（1–3650）保持一致。
+const MaxRetentionDays = 3650
 
 // Store 将用量记录追加到按本地日期轮转的 JSONL 文件，并在内存中缓存保留期内记录。
 type Store struct {
@@ -38,6 +43,9 @@ func Open(dataDir string, retentionDays int) (*Store, error) {
 func openWithClock(dataDir string, retentionDays int, now func() time.Time) (*Store, error) {
 	if retentionDays <= 0 {
 		retentionDays = 90
+	}
+	if retentionDays > MaxRetentionDays {
+		retentionDays = MaxRetentionDays
 	}
 	dir := filepath.Join(dataDir, "usage")
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -62,6 +70,9 @@ func (s *Store) Reload() error {
 func (s *Store) SetRetentionDays(days int) {
 	if days <= 0 {
 		days = 90
+	}
+	if days > MaxRetentionDays {
+		days = MaxRetentionDays
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -184,21 +195,54 @@ func (s *Store) Append(r UsageRecord) error {
 		return fmt.Errorf("encode usage record: %w", err)
 	}
 	path := filepath.Join(s.dir, day+".jsonl")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	f, err := openUsageAppendFile(path)
 	if err != nil {
 		return fmt.Errorf("open usage file: %w", err)
 	}
-	if _, err := f.Write(append(encoded, '\n')); err != nil {
-		if closeErr := f.Close(); closeErr != nil {
-			return fmt.Errorf("write usage record: %w", errors.Join(err, closeErr))
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return fmt.Errorf("stat usage file: %w", err)
+	}
+	originalSize := info.Size()
+	payload := append(append([]byte(nil), encoded...), '\n')
+	if originalSize > 0 {
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], originalSize-1); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("read usage file tail: %w", err)
 		}
-		return fmt.Errorf("write usage record: %w", err)
+		if last[0] != '\n' {
+			// Isolate a crashed/truncated tail line before appending the new record; otherwise
+			// the next append would glue itself to the partial line and both records would be lost.
+			payload = append([]byte{'\n'}, payload...)
+		}
+	}
+	// 不使用 O_APPEND：Windows 上该标志打开的句柄没有 FILE_WRITE_DATA，写失败后的
+	// Truncate 回滚会 Access denied。Store 已在 mu 内串行化追加，显式 Seek 到末尾即可。
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("seek usage file end: %w", err)
+	}
+	n, writeErr := f.Write(payload)
+	if writeErr == nil && n != len(payload) {
+		writeErr = io.ErrShortWrite
+	}
+	if writeErr != nil {
+		// Roll back the partial bytes so a retry starts at a clean record boundary.
+		truncErr := f.Truncate(originalSize)
+		closeErr := f.Close()
+		return fmt.Errorf("write usage record: %w", errors.Join(writeErr, truncErr, closeErr))
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close usage file: %w", err)
 	}
 	s.records = append(s.records, r)
 	return nil
+}
+
+func openUsageAppendFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 }
 
 // Records 返回内存记录的副本，保持加载及追加顺序。
@@ -289,7 +333,8 @@ func (s *Store) ExportCSV(f Filter) (string, error) {
 		}
 		for _, bucket := range s.Aggregate(f).Items {
 			if err := w.Write([]string{
-				bucket.Date, bucket.Provider, bucket.Model, bucket.Protocol, bucket.Counter,
+				csvSafeField(bucket.Date), csvSafeField(bucket.Provider), csvSafeField(bucket.Model),
+				csvSafeField(bucket.Protocol), csvSafeField(bucket.Counter),
 				fmt.Sprint(bucket.Requests), fmt.Sprint(bucket.InputTokens), fmt.Sprint(bucket.OutputTokens),
 				fmt.Sprint(bucket.TotalTokens),
 				fmt.Sprintf("%.2f", bucket.AvgDurationMs), fmt.Sprintf("%.2f", bucket.AvgFirstTokenMs),
@@ -307,11 +352,11 @@ func (s *Store) ExportCSV(f Filter) (string, error) {
 		}
 		for _, r := range s.Filtered(f) {
 			if err := w.Write([]string{
-				r.ID, r.Time.UTC().Format(time.RFC3339), r.Provider, r.Protocol,
-				r.RequestedModel, r.Model,
-				fmt.Sprint(r.InputTokens), fmt.Sprint(r.OutputTokens), r.Counter,
-				fmt.Sprint(r.Stream), r.Status, fmt.Sprint(r.HTTPStatus),
-				r.ErrorCode, r.ErrorSummary,
+				csvSafeField(r.ID), r.Time.UTC().Format(time.RFC3339), csvSafeField(r.Provider), csvSafeField(r.Protocol),
+				csvSafeField(r.RequestedModel), csvSafeField(r.Model),
+				fmt.Sprint(r.InputTokens), fmt.Sprint(r.OutputTokens), csvSafeField(r.Counter),
+				fmt.Sprint(r.Stream), csvSafeField(r.Status), fmt.Sprint(r.HTTPStatus),
+				csvSafeField(r.ErrorCode), csvSafeField(r.ErrorSummary),
 				fmt.Sprint(r.DurationMs), fmt.Sprint(r.FirstTokenMs),
 			}); err != nil {
 				return "", fmt.Errorf("write detail CSV row: %w", err)
@@ -323,4 +368,25 @@ func (s *Store) ExportCSV(f Filter) (string, error) {
 		return "", fmt.Errorf("write usage CSV: %w", err)
 	}
 	return b.String(), nil
+}
+
+// csvSafeField 防止明细/聚合中的文本字段被表格软件当作公式执行。以 = + - @ 开头
+// （包括前面有空白的变体）或直接以制表符/回车开头的单元格前置单引号，让值按文本显示。
+// 数值列由调用方直接格式化，不经过这里，避免负数的显示被改变。
+func csvSafeField(value string) string {
+	if value == "" {
+		return value
+	}
+	if value[0] == '\t' || value[0] == '\r' {
+		return "'" + value
+	}
+	trimmed := strings.TrimLeftFunc(value, unicode.IsSpace)
+	if trimmed == "" {
+		return value
+	}
+	switch trimmed[0] {
+	case '=', '+', '-', '@':
+		return "'" + value
+	}
+	return value
 }

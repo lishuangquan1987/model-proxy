@@ -71,6 +71,23 @@ func TestConfigForUIRedactsSecrets(t *testing.T) {
 	}
 }
 
+func TestProviderAPIKeyPresence(t *testing.T) {
+	cfg := gateway.DefaultConfig()
+	cfg.Providers["workbuddy"] = json.RawMessage(`{"enabled":true,"apiKey":"provider-secret"}`)
+	cfg.Providers["plain"] = json.RawMessage(`{"enabled":true}`)
+	presence := providerAPIKeyPresence(cfg)
+	if !presence["workbuddy"] || presence["plain"] {
+		t.Fatalf("presence = %#v", presence)
+	}
+	b, err := json.Marshal(presence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "provider-secret") {
+		t.Fatalf("presence leaked the provider key: %s", b)
+	}
+}
+
 func TestTrayIconPNG(t *testing.T) {
 	raw := trayIconPNG()
 	img, err := png.Decode(bytes.NewReader(raw))

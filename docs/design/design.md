@@ -242,7 +242,7 @@ POST /workbuddy/v1/messages
 - 上游 `401` → `needs_login`(401)，`403` → `permission`(403)；`402`/`429` → `rate_limited`(429)；`400` → `invalid_request`；`5xx`/网络/超时 → `upstream_unavailable`(502)。
 - 错误体遵循各协议：OpenAI `{"error":{"message","type","code"}}`；Anthropic `{"type":"error","error":{"type","message"}}`。
 - 若上游在流中途失败，首个事件已发出后不能再改 HTTP 状态：OpenAI 发 `data:{"error":{...}}` + `data:[DONE]`；Anthropic 发 `event:error` + `event:message_stop`。
-- 上游原始错误文本摘要 ≤200 字节并脱敏（剔除 token 与本机路径），不把 token 或完整响应体写进日志；透传 `retry-after`。
+- 上游原始错误文本摘要 ≤200 字节并脱敏（剔除 token 与本机路径），不把 token 或完整响应体写进日志。`retry-after` 目前仅 WorkBuddy 写入错误摘要，尚未统一作为 HTTP `Retry-After` 响应头透传（已知边界）。
 
 ### 超时阈值（A12）
 
@@ -257,6 +257,8 @@ POST /workbuddy/v1/messages
 | Electron 解密 | 20s | `upstream_unavailable` / `permission` + 操作提示 |
 | Detector 探测 | 2s | 仅影响该 Kind，不影响其他 Kind |
 
+首个事件等待（TTFB）超时 60s、之后的逐 delta 空闲超时 30s 与整体超时 600s 由 `gateway.Service.Chat` 的共享 watchdog 对所有 provider 统一执行；首个事件后切换到 delta 空闲计时，任何发出的事件重置它。超时映射为 `upstream_unavailable` 并写入错误用量记录（不是 `cancelled`）；首事件超时消息为 `upstream first event timeout after ...`。
+
 ## 9. 桌面客户端信息架构（UI）
 
 布局参考 JetBrains Toolbox：左侧是全局导航 + Provider 列表（每项带启用开关），右侧显示当前选中项的详情。UI 通过 `/api/*` 获取通用数据渲染 provider，管理服务同进程直连 gateway/service；**新增 provider 不需要写 UI 代码**。完整布局、交互与验收见 [界面与交互设计](ui.md)。
@@ -265,7 +267,7 @@ POST /workbuddy/v1/messages
 - **概览**：运行状态、监听地址/端口、各 provider 状态（就绪 / 未登录 / 降级）、模型数、今日请求与错误、今日 token 消耗、当前生效的模型映射。
 - **模型**：按 provider 分组的模型表（名称、id、上下文、最大输出、图片/工具/推理能力、来源 live/cache/fallback）、启停开关、别名映射、刷新目录、发送测试消息验证连通。
   2026-12-26：Provider 详情页的只读“模型”页签已接入（打开页签或手动刷新才调用 `GET /api/providers/{id}/models`，不参与 2s `/api/state` 轮询）；启停开关、别名映射编辑、发送测试消息仍未实现。
-- **接入**：一键复制 OpenAI/Anthropic base URL、curl 示例、Claude Code 环境变量、常见 Agent 配置片段；已设置 `server.apiKey` 时必须提示填网关访问令牌（不要用 `sk-local`），仅显式回环、无网关令牌且未配置专属 `apiKey` 时可填任意非空占位符，并提示其他主机需替换为局域网 IP 且携带令牌。
+- **接入**：一键复制 OpenAI/Anthropic base URL、curl 示例、Claude Code 环境变量、常见 Agent 配置片段。Provider 配置了专属 `apiKey` 时，片段使用 `<该 Provider 的专属 apiKey>` 占位符并说明它覆盖网关令牌（界面只接收“是否存在专属 key”的非敏感标记，不回显密钥）；否则 `server.apiKey` 非空时提示填网关访问令牌（不要用 `sk-local`）；仅显式回环且两者均无时可填任意非空占位符。提示其他主机需替换为局域网 IP 且携带凭据。
 - **统计**：时间范围（今日 / 7 天 / 30 天 / 自定义）、按日趋势图（`ant.ChartPlot` 自绘输入/输出堆叠柱状图）、按 provider 与模型的排行表、本地计数口径（`heuristic-v1`）说明、导出 CSV；不计算金额。
 - **日志**：实时请求流水（SSE 推送，时间、provider、协议、请求模型/实际模型、输入输出 token、首字耗时、总耗时、状态、错误摘要）。默认只记录元数据，不记录 prompt 内容；调试明细默认关闭，开启后仅在内存环形缓冲保留最近 100 条脱敏摘要。
 - **设置**：端口、监听地址、访问令牌、数据目录、模型别名与启停、主题、软件更新、开机自启/托盘；`＋` 打开「发现的应用」抽屉/页。

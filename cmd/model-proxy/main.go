@@ -119,6 +119,54 @@ type appRuntime struct {
 	baseURL    string
 	warmCancel context.CancelFunc
 	warmWG     *sync.WaitGroup
+	active     *activeRequests
+}
+
+// activeRequests tracks in-flight HTTP handlers so a forced shutdown can wait for them
+// (or at least report stragglers) before closing provider resources they may still use.
+type activeRequests struct {
+	mu      sync.Mutex
+	active  int
+	closing bool
+}
+
+func (a *activeRequests) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a.mu.Lock()
+		if a.closing {
+			a.mu.Unlock()
+			http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		a.active++
+		a.mu.Unlock()
+		defer func() {
+			a.mu.Lock()
+			a.active--
+			a.mu.Unlock()
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// wait stops accepting tracked handlers and waits up to timeout for the active ones to exit.
+func (a *activeRequests) wait(timeout time.Duration) bool {
+	a.mu.Lock()
+	a.closing = true
+	a.mu.Unlock()
+	deadline := time.Now().Add(timeout)
+	for {
+		a.mu.Lock()
+		n := a.active
+		a.mu.Unlock()
+		if n == 0 {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 type providerWarmer interface {
@@ -328,9 +376,10 @@ func setupRuntime(opts cliOptions) (*appRuntime, error) {
 
 	svc := gateway.NewService(cfg, store, prov)
 	router := server.NewRouterWithAddress(cfg, store, svc, providerIDs, normalizedHost, listenPort)
+	active := &activeRequests{}
 	srv := &http.Server{
 		Addr:    addr,
-		Handler: router,
+		Handler: active.wrap(router),
 		// 不设置 WriteTimeout：数据面 SSE 长连接会被写超时误杀。
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -355,6 +404,7 @@ func setupRuntime(opts cliOptions) (*appRuntime, error) {
 		baseURL:    apiBaseURL(cfgNow.Server.Host, cfgNow.Server.Port),
 		warmCancel: warmCancel,
 		warmWG:     warmWG,
+		active:     active,
 	}, nil
 }
 
@@ -376,7 +426,6 @@ func (rt *appRuntime) start(headless bool, onUnexpected func()) <-chan error {
 // shutdown 按当前配置的宽限时间等待在途请求，再关闭 Provider 并返回 Serve/Shutdown 错误。
 func (rt *appRuntime) shutdown(errCh <-chan error) error {
 	rt.warmCancel()
-	rt.warmWG.Wait()
 	graceMs := rt.cfg.Get().Server.ShutdownGraceMs
 	if graceMs <= 0 {
 		graceMs = 10000
@@ -384,15 +433,56 @@ func (rt *appRuntime) shutdown(errCh <-chan error) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Duration(graceMs)*time.Millisecond)
 	defer cancel()
 	shutdownErr := rt.srv.Shutdown(shutdownCtx)
+	handlersDone := true
+	if shutdownErr != nil {
+		// The grace period elapsed: forcibly close connections so in-flight handlers are
+		// canceled and can finish before provider resources are released.
+		_ = rt.srv.Close()
+		if rt.active != nil {
+			handlersDone = rt.active.wait(5 * time.Second)
+		}
+	}
 	listenErr := <-errCh
-	closeProviders(rt.prov)
+	warmDone := waitGroupTimeout(rt.warmWG, 5*time.Second)
+	rt.closeProvidersIfSafe(handlersDone, warmDone)
 	if listenErr != nil && !errors.Is(listenErr, http.ErrServerClosed) {
 		return fmt.Errorf("http server: %w", listenErr)
 	}
-	if shutdownErr != nil {
+	if shutdownErr != nil && !errors.Is(shutdownErr, context.DeadlineExceeded) {
 		return fmt.Errorf("graceful shutdown: %w", shutdownErr)
 	}
 	return nil
+}
+
+// closeProvidersIfSafe 在仍有不可取消的 handler/warm worker 时跳过 Close：进程随后退出，
+// 由 OS 回收资源比在它们仍访问 provider 时并发释放更安全。
+func (rt *appRuntime) closeProvidersIfSafe(handlersDone, warmDone bool) {
+	if !handlersDone {
+		slog.Warn("in-flight handlers did not finish after forced server close; skipping provider close")
+		return
+	}
+	if !warmDone {
+		slog.Warn("provider warmup workers did not stop within timeout; skipping provider close")
+		return
+	}
+	closeProviders(rt.prov)
+}
+
+func waitGroupTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
+	if wg == nil {
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 func runHeadless(opts cliOptions) error {
@@ -407,8 +497,12 @@ func runHeadless(opts cliOptions) error {
 	select {
 	case err := <-errCh:
 		rt.warmCancel()
-		rt.warmWG.Wait()
-		closeProviders(rt.prov)
+		_ = rt.srv.Close()
+		handlersDone := true
+		if rt.active != nil {
+			handlersDone = rt.active.wait(5 * time.Second)
+		}
+		rt.closeProvidersIfSafe(handlersDone, waitGroupTimeout(rt.warmWG, 5*time.Second))
 		if err == nil || errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -440,6 +534,16 @@ func configForUI(cfg gateway.Config) gateway.Config {
 	cfg.Providers = nil
 	cfg.Models = nil
 	return cfg
+}
+
+// providerAPIKeyPresence 只给出哪些 Provider 配置了专属 apiKey，供接入片段选择正确的
+// 占位符来源；不向 UI 传递原始配置或密钥。
+func providerAPIKeyPresence(cfg gateway.Config) map[string]bool {
+	out := make(map[string]bool, len(cfg.Providers))
+	for id, raw := range cfg.Providers {
+		out[id] = gateway.CommonOf(raw).APIKey != ""
+	}
+	return out
 }
 
 // providerConfigWithoutEnabled 按 interfaces.md §6 的约定，只把去掉 enabled 后的 provider 配置块交给插件。

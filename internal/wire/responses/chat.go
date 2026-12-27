@@ -41,8 +41,27 @@ type requestTool struct {
 
 // EncodeChatRequest 把统一请求编码为 OpenAI Responses 流式请求体。
 func EncodeChatRequest(req core.ChatRequest) ([]byte, error) {
+	if req.MaxCompletionTokens != nil && *req.MaxCompletionTokens <= 0 {
+		return nil, invalidRequest("max_completion_tokens must be greater than zero")
+	}
+	if req.MaxTokens != nil && *req.MaxTokens <= 0 {
+		return nil, invalidRequest("max_tokens must be greater than zero")
+	}
+	if req.Temperature != nil && (*req.Temperature < 0 || *req.Temperature > 2) {
+		return nil, invalidRequest("temperature out of range")
+	}
+	if req.TopP != nil && (*req.TopP < 0 || *req.TopP > 1) {
+		return nil, invalidRequest("top_p out of range")
+	}
+	if req.TopK != nil {
+		return nil, invalidRequest("top_k is not supported by OpenAI Responses upstream")
+	}
+	if len(req.Stop) > 0 {
+		return nil, invalidRequest("stop is not supported by OpenAI Responses upstream")
+	}
 	body := request{
 		Model:       req.Model,
+		Input:       make([]any, 0, len(req.Messages)),
 		Temperature: req.Temperature,
 		TopP:        req.TopP,
 		Stream:      true,
@@ -53,8 +72,8 @@ func EncodeChatRequest(req core.ChatRequest) ([]byte, error) {
 	} else if req.MaxTokens != nil {
 		body.MaxOutputTokens = req.MaxTokens
 	}
-	if req.Reasoning != nil && req.Reasoning.Effort != "" {
-		body.Reasoning = &requestReasoning{Effort: req.Reasoning.Effort}
+	if effort := effectiveReasoningEffort(req.Reasoning); effort != "" {
+		body.Reasoning = &requestReasoning{Effort: effort}
 	}
 
 	var instructions []string
@@ -98,6 +117,18 @@ func EncodeChatRequest(req core.ChatRequest) ([]byte, error) {
 	}
 	body.ToolChoice = choice
 	return json.Marshal(body)
+}
+
+// Responses 方言没有 thinking 预算字段；只有预算时映射为 reasoning.effort。显式 Effort
+// 优先（已由 gateway 按模型能力校验），预算映射只选模型 AllowedEfforts 的最近档位。
+func effectiveReasoningEffort(reasoning *core.Reasoning) string {
+	if reasoning == nil {
+		return ""
+	}
+	if reasoning.Effort != "" {
+		return reasoning.Effort
+	}
+	return core.EffortForBudget(reasoning.BudgetTokens, reasoning.AllowedEfforts)
 }
 
 func encodeMessage(m core.Message) ([]any, error) {
@@ -237,6 +268,7 @@ type sseEvent struct {
 	OutputIndex int    `json:"output_index"`
 	ItemID      string `json:"item_id"`
 	Delta       string `json:"delta"`
+	Refusal     string `json:"refusal"`
 	Arguments   string `json:"arguments"`
 	Message     string `json:"message"`
 	Code        string `json:"code"`
@@ -280,12 +312,13 @@ type responseTool struct {
 // DecodeSSE 读取 OpenAI Responses SSE，并把增量解码为统一的流式事件。
 func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 	var (
-		started      bool
-		finished     bool
-		toolCount    int
-		toolsByItem  = map[string]*responseTool{}
-		toolsByIndex = map[int]*responseTool{}
-		pending      []string
+		started       bool
+		finished      bool
+		toolCount     int
+		toolsByItem   = map[string]*responseTool{}
+		toolsByIndex  = map[int]*responseTool{}
+		refusalDeltas = map[int]bool{}
+		pending       []string
 	)
 	start := func(id, model string) error {
 		if started {
@@ -403,6 +436,23 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 				}
 				return emit(core.StreamEvent{Kind: core.EventReasoningDelta, Text: ev.Delta})
 			}
+		case "response.refusal.delta":
+			if ev.Delta != "" {
+				if err := ensureStart(); err != nil {
+					return err
+				}
+				refusalDeltas[ev.OutputIndex] = true
+				return emit(core.StreamEvent{Kind: core.EventTextDelta, Text: ev.Delta})
+			}
+		case "response.refusal.done":
+			// done 携带完整拒绝文本，已经流过增量时不能再次追加。
+			if ev.Refusal != "" && !refusalDeltas[ev.OutputIndex] {
+				if err := ensureStart(); err != nil {
+					return err
+				}
+				return emit(core.StreamEvent{Kind: core.EventTextDelta, Text: ev.Refusal})
+			}
+			return nil
 		case "response.function_call_arguments.delta":
 			if ev.Delta == "" {
 				return nil

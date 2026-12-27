@@ -427,19 +427,25 @@ func (a *App) providerAccess(p providerState) {
 	t := mgo.Untrack(mgo.Current().Theme)
 	tokenUsed := a.config.Server.APIKey != ""
 	authValue := "sk-local"
-	if tokenUsed {
+	providerKeyUsed := a.providerHasOwnAPIKey(p.ID)
+	switch {
+	case providerKeyUsed:
+		authValue = "<该 Provider 的专属 apiKey>"
+	case tokenUsed:
 		authValue = "<网关访问令牌>"
 	}
 	ant.Card("接入片段", func() {
 		a.copyRow("OpenAI base URL", a.openaiBaseURL(p.ID), t)
 		a.copyRow("Anthropic / Claude Code base URL", a.anthropicBaseURL(p.ID), t)
 		a.copyRow("Claude Code 环境变量", "ANTHROPIC_BASE_URL="+a.anthropicBaseURL(p.ID)+"\nANTHROPIC_AUTH_TOKEN="+authValue, t)
-		if tokenUsed {
-			ant.Paragraph("已设置访问令牌：OpenAI SDK 的 api_key 与 Claude Code 的 ANTHROPIC_AUTH_TOKEN 都使用网关访问令牌（在“设置 → 网关”点击“复制访问令牌”，替换片段中的 <网关访问令牌>）。不能用 sk-local 等任意占位符；若为 Provider 单独配置了 apiKey，则使用该 Provider 的 apiKey。")
+		if providerKeyUsed {
+			ant.Paragraph("该 Provider 已配置专属 apiKey，它优先于网关访问令牌：OpenAI SDK 的 api_key 与 Claude Code 的 ANTHROPIC_AUTH_TOKEN 都填该专属 key。片段中的占位符需要手动替换，界面不回显真实密钥。")
+			hint("请从对应 Provider 的配置文件复制其 apiKey 并替换占位符。即使同时设置了网关访问令牌，该 Provider 的数据面请求仍以专属 apiKey 为准。")
+		} else if tokenUsed {
+			ant.Paragraph("已设置访问令牌：OpenAI SDK 的 api_key 与 Claude Code 的 ANTHROPIC_AUTH_TOKEN 都使用网关访问令牌（在“设置 → 网关”点击“复制访问令牌”，替换片段中的 <网关访问令牌>）。不能用 sk-local 等任意占位符。")
 			hint("界面只显示占位符，不回显真实令牌。片段使用本机控制面地址；从其他主机访问时请把 127.0.0.1 换为运行 Model Proxy 的局域网 IP，并在数据面请求中携带令牌。")
 		} else {
-			ant.Paragraph("OpenAI SDK: base_url = " + a.openaiBaseURL(p.ID) + "；若为该 Provider 单独配置了 apiKey，请使用该专属 key，否则 api_key 可填任意非空占位符。")
-			ant.Paragraph("Claude Code: 将 ANTHROPIC_BASE_URL 指向上面的地址；若为该 Provider 单独配置了 apiKey，请使用该专属 key，否则 ANTHROPIC_AUTH_TOKEN 可填任意非空占位符（如 sk-local）。")
+			ant.Paragraph("未设置网关访问令牌：OpenAI SDK 的 api_key 与 Claude Code 的 ANTHROPIC_AUTH_TOKEN 可填任意非空占位符（如 sk-local）；从其他主机访问时仍需配置网关访问令牌或专属 apiKey。")
 			hint("仅本机回环监听、未设置网关访问令牌且该 Provider 未配置专属 apiKey 时免鉴权；以上片段不含任何真实凭据。")
 		}
 	})

@@ -62,7 +62,8 @@ type Part struct {
 // Thinking 保存 Anthropic thinking 的扩展属性。
 type Thinking struct {
 	Signature string // Anthropic thinking.signature，多轮回传必须原样保留
-	Redacted  bool   // redacted_thinking
+	Redacted  bool   // redacted_thinking（不透明思考块）
+	Data      string // redacted_thinking.data 原文，多轮回传必须原样保留
 }
 
 // Image 描述一张待输入图片。
@@ -113,6 +114,9 @@ type ToolChoice struct {
 type Reasoning struct {
 	Effort       string // low | medium | high | xhigh | max；空表示未指定
 	BudgetTokens int    // Anthropic thinking 预算；>0 时优先并生成 thinking 块
+	// AllowedEfforts 由 gateway 从目标模型 Capabilities.Efforts 填入，供 OpenAI Chat /
+	// Responses 方言将只有预算的请求映射到模型支持的最近档位；Anthropic 方言直接用预算。
+	AllowedEfforts []string
 }
 
 // Meta 是 Provider 的静态元数据。

@@ -1,6 +1,7 @@
 package workbuddy
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"unicode"
@@ -22,13 +23,14 @@ const (
 )
 
 func workBuddyMessageText(m core.Message) string {
-	var b strings.Builder
+	parts := make([]string, 0, len(m.Parts))
 	for _, p := range m.Parts {
-		if p.Type == core.PartText {
-			b.WriteString(p.Text)
+		if p.Type == core.PartText && p.Text != "" {
+			parts = append(parts, p.Text)
 		}
 	}
-	return b.String()
+	// 同一消息拆成多个文本 Part 时保留段落边界；直接拼接会把原来的两段文字粘成一个词。
+	return strings.Join(parts, "\n\n")
 }
 
 func isWorkBuddyFrameCarrier(m core.Message) bool {
@@ -176,7 +178,32 @@ func isWorkBuddyChannelRejection(status int, body []byte) bool {
 		return false
 	}
 	text := string(body)
-	return strings.Contains(text, "11128") ||
-		strings.Contains(text, "Illegal API invocation from an unapproved channel") ||
-		strings.Contains(text, "请求被拦截")
+	if strings.Contains(text, "Illegal API invocation from an unapproved channel") ||
+		strings.Contains(text, "请求被拦截") {
+		return true
+	}
+	var envelope struct {
+		Code     json.RawMessage `json:"code"`
+		ExtError *struct {
+			Code json.RawMessage `json:"code"`
+		} `json:"extError"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return false
+	}
+	if isWorkBuddyRejectCode(envelope.Code) || (envelope.ExtError != nil && isWorkBuddyRejectCode(envelope.ExtError.Code)) {
+		return true
+	}
+	// 有些网关会把上游完整响应包在 message 字符串里，如 "upstream 400: {\"code\":11128}"。
+	if start := strings.IndexByte(envelope.Message, '{'); start >= 0 {
+		return isWorkBuddyChannelRejection(status, []byte(envelope.Message[start:]))
+	}
+	return false
+}
+
+func isWorkBuddyRejectCode(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	trimmed = strings.Trim(trimmed, `"`)
+	return trimmed == "11128"
 }

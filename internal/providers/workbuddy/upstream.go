@@ -362,6 +362,8 @@ func (p *Provider) Chat(ctx context.Context, req core.ChatRequest, emit core.Eve
 			} else {
 				reasoning.Effort = ""
 			}
+			// 已按模型支持列表完成预算到 effort 的转换，不能让方言层的通用预算映射再覆盖它。
+			reasoning.BudgetTokens = 0
 		} else if strings.EqualFold(reasoning.Effort, "off") {
 			reasoning.Effort = ""
 		}
@@ -411,7 +413,12 @@ func (p *Provider) Chat(ctx context.Context, req core.ChatRequest, emit core.Eve
 		if resp.StatusCode == http.StatusOK {
 			break
 		}
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		limit := int64(4 << 10)
+		if resp.StatusCode == http.StatusBadRequest {
+			// 渠道拒绝的 400 可能在正文靠后位置才带 code；只为这一种状态扩大检测窗口。
+			limit = 64 << 10
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
 		retryAfter := resp.Header.Get("Retry-After")
 		_ = resp.Body.Close()
 		if resp.StatusCode == http.StatusBadRequest && !channelRetried && isWorkBuddyChannelRejection(resp.StatusCode, b) {

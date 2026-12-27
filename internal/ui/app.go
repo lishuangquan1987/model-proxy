@@ -42,6 +42,9 @@ type Options struct {
 	Version       string
 	InitialConfig gateway.Config
 	Token         func() string
+	// ProviderAPIKeys 只记录哪些 Provider 配置了专属 apiKey，不传递密钥本身。
+	// 数据面请求配置了专属 apiKey 时会优先于网关访问令牌。
+	ProviderAPIKeys map[string]bool
 }
 
 type gatewayState struct {
@@ -227,11 +230,33 @@ func (a *App) postUI(fn func()) {
 		mygo.RunOnMain(fn)
 		return
 	}
-	if !a.win.IsDestroyed() {
-		a.win.Update(fn)
+	postWindowUpdate(a.win, fn)
+}
+
+// windowUpdater 是 Window.Update 的最小使用面，便于测试销毁竞态。
+type windowUpdater interface {
+	IsDestroyed() bool
+	Update(func())
+}
+
+// postWindowUpdate 在真正于主线程执行前再次检查窗口是否已销毁。只在调用线程检查
+// IsDestroyed 存在竞态：窗口可能在入队后销毁，Update 仍会执行回调，而 MyGo 在内容句柄
+// 已卸载时会直接调用 fn；此时没有 ui.Current，调用 ant.Message 等需要 UI 上下文的
+// 方法会失败。应用退出时直接丢弃后台结果，避免在已销毁窗口上回写。
+func postWindowUpdate(w windowUpdater, fn func()) {
+	if w == nil || w.IsDestroyed() {
+		return
 	}
-	// 窗口已销毁说明应用正在退出（无托盘关窗）；后台结果无需再回写，也避免在
-	// 没有窗口上下文时调用 ant.Message 这类需要 ui.Current 的 UI 方法。
+	w.Update(func() {
+		if w.IsDestroyed() {
+			return
+		}
+		fn()
+	})
+}
+
+func (a *App) providerHasOwnAPIKey(id string) bool {
+	return a.opts.ProviderAPIKeys[id]
 }
 
 func (a *App) fetchState(ctx context.Context) {

@@ -35,7 +35,7 @@ type UsageRecord struct {
 	ErrorSummary string // 脱敏摘要，≤200 字节
 
 	DurationMs   int
-	FirstTokenMs int // 首个 text_delta / reasoning_delta / tool_call_* 事件耗时；非流式同样记录
+	FirstTokenMs int // 首个 text_delta / reasoning_delta / redacted_thinking / tool_call_* 事件耗时；非流式同样记录
 }
 ```
 
@@ -97,10 +97,10 @@ type Counter interface {
 
 - 追加式 JSONL，按**写入时刻的本地日期**分文件：`<dataDir>/usage/YYYY-MM-DD.jsonl`，每行一条 `UsageRecord`（`Time` 存 UTC RFC3339）。
 - 不引入数据库（保持纯 Go、无 cgo、零额外依赖）；启动时加载保留期内的文件到内存聚合。
-- 损坏或截断的行跳过并计数，不影响其他记录；文件按日轮转。
-- 保留期可配，默认 90 天；启动时和跨日时清理过期文件并刷新内存聚合。
-- 容量假设：按 90 天 × 1000 请求/天（约 9 万条 ≈ 45MB 内存）设计；超过 20 万条时告警并降级为「最近 30 天明细 + 90 天按日聚合」（A29）。
-- 导出 CSV 直接由记录生成（UTF-8，带表头）。
+- 损坏或截断的行跳过并计数，不影响其他记录；文件按日轮转。追加使用 `O_RDWR` 并 `Seek` 到末尾（Store 内已串行化）：若原文件末尾缺少换行，先补一个换行隔离残行；短写/写失败时截断回滚到原长度并返回错误。不使用 `O_APPEND` 是因为 Windows 上该标志的句柄没有 `FILE_WRITE_DATA`，`Truncate` 回滚会 Access denied。
+- 保留期可配，默认 90 天，最大 3650 天（配置加载与运行时统一 clamp）；启动时和跨日时清理过期文件并刷新内存聚合。
+- 容量假设：按 90 天 × 1000 请求/天（约 9 万条 ≈ 45MB 内存）设计；超过 20 万条时告警并降级为「最近 30 天明细 + 90 天按日聚合」（A29）仍是**尚未实现的设计目标**，当前为全量内存聚合与导出。
+- 导出 CSV 直接由记录生成（UTF-8，带表头）。文本单元格若以 `=`、`+`、`-`、`@`（含前导空白变体）或制表符/回车开头，前置单引号中和公式，避免被表格软件执行；数值列不受影响。
 - 配置块：
 
 ```json
@@ -142,7 +142,7 @@ type Counter interface {
 
 ## 7. 边界与测试
 
-- **不读取上游 usage**：即使上游返回了 usage，也不解析、不入库、不出现在 API 与 UI 中；但协议层用本地 `heuristic-v1` 合成对外 `usage` 字段。
+- **不读取上游 usage**：即使上游返回了 usage，也不解析、不入库、不出现在 API 与 UI 中；但协议层用本地 `heuristic-v1` 合成对外 `usage` 字段。`redacted_thinking` 的 opaque `data`（通常 base64）按文本口径计入输出 token 与首个内容事件耗时，这是本地估算而非精确计费值。
 - 重复计数由“一次请求一次性写记录”保证；重试（如 401 后刷新令牌重试）算同一次请求、一条记录。
 - 客户端中断、上游中途报错、非流式请求都要有记录；中断时只计已产生的输出。
 - 跨日：文件按写入时刻本地日期轮转，聚合也按本地日期切分；记录时间保持 UTC RFC3339。

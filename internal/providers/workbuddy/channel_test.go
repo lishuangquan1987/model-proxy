@@ -210,6 +210,10 @@ func TestWorkBuddyChannelRejectionDetection(t *testing.T) {
 		want   bool
 	}{
 		{400, `{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`, true},
+		{400, `{"code":111280,"msg":"different error"}`, false},
+		{400, `{"requestId":"11128","message":"context length exceeded"}`, false},
+		{400, `{"extError":{"code":11128},"message":"rejected"}`, true},
+		{400, `{"code":"11128","msg":"rejected"}`, true},
 		{400, `{"message":"upstream 400: {\"code\":11128}"}`, true},
 		{400, `{"displayMsg":{"zh":"请求被拦截，请重新发送"}}`, true},
 		{400, `{"message":"context length exceeded"}`, false},
@@ -221,5 +225,23 @@ func TestWorkBuddyChannelRejectionDetection(t *testing.T) {
 		if got := isWorkBuddyChannelRejection(tc.status, []byte(tc.body)); got != tc.want {
 			t.Errorf("isWorkBuddyChannelRejection(%d, %q) = %v, want %v", tc.status, tc.body, got, tc.want)
 		}
+	}
+}
+
+func TestRelocateWorkBuddyInstructionsKeepsTextPartBoundary(t *testing.T) {
+	req := core.ChatRequest{Messages: []core.Message{
+		{Role: core.RoleSystem, Parts: []core.Part{
+			{Type: core.PartText, Text: "first paragraph"},
+			{Type: core.PartText, Text: "second paragraph"},
+		}},
+		wbChannelMessage(core.RoleUser, "question"),
+	}}
+	moved, changed := relocateWorkBuddyInstructions(req)
+	if !changed {
+		t.Fatal("system instructions were not relocated")
+	}
+	want := workBuddyInstructionFrame + "first paragraph\n\nsecond paragraph"
+	if got := workBuddyMessageText(moved.Messages[1]); got != want {
+		t.Fatalf("relocated text = %q, want %q", got, want)
 	}
 }

@@ -83,6 +83,45 @@ func TestExportDetailCSVColumnsOrderAndUTC(t *testing.T) {
 	}
 }
 
+func TestExportCSVNeutralizesSpreadsheetFormulas(t *testing.T) {
+	now := time.Date(2026, 5, 10, 12, 0, 0, 0, time.UTC)
+	s := newTestStore(t, t.TempDir(), 90, now)
+	rec := UsageRecord{
+		ID: "=1+1", Time: now, Provider: "=HYPERLINK(\"http://evil\")", Protocol: "\t=2+2",
+		RequestedModel: " +SUM(A1:A2)", Model: " @cmd", Counter: "\r+3", Status: "-4",
+		ErrorCode: "+5", ErrorSummary: "  =6", HTTPStatus: 200,
+	}
+	if err := s.Append(rec); err != nil {
+		t.Fatal(err)
+	}
+	detailText, err := s.ExportCSV(Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := parseCSV(t, detailText)
+	if len(rows) != 2 {
+		t.Fatalf("detail rows = %#v", rows)
+	}
+	row := rows[1]
+	for _, idx := range []int{0, 2, 3, 4, 5, 8, 10, 12, 13} {
+		if !strings.HasPrefix(row[idx], "'") {
+			t.Fatalf("detail column %d was not neutralized: %q", idx, row[idx])
+		}
+	}
+	if row[1] != now.Format(time.RFC3339) {
+		t.Fatalf("time column changed: %q", row[1])
+	}
+
+	aggText, err := s.ExportCSV(Filter{GroupBy: "provider"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agg := parseCSV(t, aggText)
+	if len(agg) != 2 || !strings.HasPrefix(agg[1][1], "'") {
+		t.Fatalf("aggregate provider was not neutralized: %#v", agg)
+	}
+}
+
 func TestExportAggregateCSVRowsAndColumns(t *testing.T) {
 	s := newAggregateTestStore(t)
 	tests := []struct {

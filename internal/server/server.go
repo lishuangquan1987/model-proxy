@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -204,7 +205,11 @@ func configPutHandler(cfg *gateway.ConfigStore, store *usage.Store) gin.HandlerF
 		err = cfg.Update(func(next *gateway.Config) error {
 			if patch.Server != nil {
 				if patch.Server.Host != "" {
-					next.Server.Host = NormalizeHost(patch.Server.Host)
+					host := NormalizeHost(patch.Server.Host)
+					if !gateway.ValidListenHost(host) {
+						return &core.Error{Code: core.CodeInvalidRequest, Message: "server.host must be a single hostname or IP address without a port"}
+					}
+					next.Server.Host = host
 				}
 				if patch.Server.Port != 0 {
 					if patch.Server.Port < 1 || patch.Server.Port > 65535 {
@@ -221,6 +226,9 @@ func configPutHandler(cfg *gateway.ConfigStore, store *usage.Store) gin.HandlerF
 				case clearAPIKey:
 					next.Server.APIKey = ""
 				default:
+					if !gateway.ValidAPIKey(patch.Server.APIKey) {
+						return &core.Error{Code: core.CodeInvalidRequest, Message: "server.apiKey must not contain whitespace or control characters"}
+					}
 					next.Server.APIKey = patch.Server.APIKey
 				}
 			}
@@ -284,64 +292,142 @@ func maskProviderAPIKey(raw json.RawMessage) (json.RawMessage, bool) {
 // maskNestedAPIKeys 递归脱敏 JSON 对象/数组里所有名为 apiKey（大小写不敏感）的非空字符串值。
 // encoding/json 解到结构体时对字段名大小写不敏感，CommonOf 会把 "APIKey"/"apikey" 也当成 apiKey
 // 用于鉴权；脱敏必须同样大小写不敏感，否则大小写变体会明文回显。空值、非字符串与缺省保持原样，
-// 不把未设置伪装成已设置。仅修改新构造的 JSON 副本。
+// 不把未设置伪装成已设置。用 token 流重写而不是 map，避免重复的同名 key 被合并掉导致较早的密钥
+// 未经脱敏就出现在响应里；只构造新的 JSON 副本，不改内存配置。
 func maskNestedAPIKeys(raw json.RawMessage) (json.RawMessage, bool) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return nil, false
 	}
-	switch trimmed[0] {
-	case '{':
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(trimmed, &fields); err != nil || fields == nil {
-			return nil, false
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	var out bytes.Buffer
+	changed := false
+	if err := writeMaskedJSONValue(dec, &out, tok, &changed); err != nil {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	if !changed {
+		return nil, false
+	}
+	return json.RawMessage(out.Bytes()), true
+}
+
+func writeMaskedJSONValue(dec *json.Decoder, out *bytes.Buffer, tok json.Token, changed *bool) error {
+	switch value := tok.(type) {
+	case json.Delim:
+		switch value {
+		case '{':
+			return writeMaskedJSONObject(dec, out, changed)
+		case '[':
+			return writeMaskedJSONArray(dec, out, changed)
+		default:
+			return fmt.Errorf("unexpected JSON delimiter %q", value)
 		}
-		changed := false
-		for key, value := range fields {
-			if strings.EqualFold(key, "apiKey") {
-				var secret string
-				if err := json.Unmarshal(value, &secret); err == nil && secret != "" {
-					fields[key] = json.RawMessage(`"` + maskedAPIKey + `"`)
-					changed = true
-				}
+	case string:
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		out.Write(encoded)
+		return nil
+	case json.Number:
+		out.WriteString(string(value))
+		return nil
+	case bool:
+		if value {
+			out.WriteString("true")
+		} else {
+			out.WriteString("false")
+		}
+		return nil
+	case nil:
+		out.WriteString("null")
+		return nil
+	default:
+		return fmt.Errorf("unexpected JSON token %T", tok)
+	}
+}
+
+func writeMaskedJSONObject(dec *json.Decoder, out *bytes.Buffer, changed *bool) error {
+	out.WriteByte('{')
+	first := true
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("JSON object key is not a string")
+		}
+		valueTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		encodedKey, err := json.Marshal(key)
+		if err != nil {
+			return err
+		}
+		if !first {
+			out.WriteByte(',')
+		}
+		first = false
+		out.Write(encodedKey)
+		out.WriteByte(':')
+		if strings.EqualFold(key, "apiKey") {
+			if secret, ok := valueTok.(string); ok && secret != "" {
+				out.WriteString(`"` + maskedAPIKey + `"`)
+				*changed = true
 				continue
 			}
-			if nested, ok := maskNestedAPIKeys(value); ok {
-				fields[key] = nested
-				changed = true
-			}
 		}
-		if !changed {
-			return nil, false
+		if err := writeMaskedJSONValue(dec, out, valueTok, changed); err != nil {
+			return err
 		}
-		masked, err := json.Marshal(fields)
-		if err != nil {
-			return nil, false
-		}
-		return masked, true
-	case '[':
-		var items []json.RawMessage
-		if err := json.Unmarshal(trimmed, &items); err != nil || items == nil {
-			return nil, false
-		}
-		changed := false
-		for i, item := range items {
-			if nested, ok := maskNestedAPIKeys(item); ok {
-				items[i] = nested
-				changed = true
-			}
-		}
-		if !changed {
-			return nil, false
-		}
-		masked, err := json.Marshal(items)
-		if err != nil {
-			return nil, false
-		}
-		return masked, true
-	default:
-		return nil, false
 	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if end, ok := endTok.(json.Delim); !ok || end != '}' {
+		return errors.New("JSON object is not closed")
+	}
+	out.WriteByte('}')
+	return nil
+}
+
+func writeMaskedJSONArray(dec *json.Decoder, out *bytes.Buffer, changed *bool) error {
+	out.WriteByte('[')
+	first := true
+	for dec.More() {
+		valueTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if !first {
+			out.WriteByte(',')
+		}
+		first = false
+		if err := writeMaskedJSONValue(dec, out, valueTok, changed); err != nil {
+			return err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if end, ok := endTok.(json.Delim); !ok || end != ']' {
+		return errors.New("JSON array is not closed")
+	}
+	out.WriteByte(']')
+	return nil
 }
 
 func logsHandler(store *usage.Store) gin.HandlerFunc {
@@ -627,6 +713,13 @@ func authMiddleware(cfg *gateway.ConfigStore, providerIDs map[string]struct{}) g
 			}})
 			return
 		}
+		if !loopbackOriginAllowed(c.Request) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": gin.H{
+				"code":    string(core.CodePermission),
+				"message": "invalid Origin header",
+			}})
+			return
+		}
 		c.Next()
 	}
 }
@@ -671,6 +764,25 @@ func requestHasAPIKey(r *http.Request, key string) bool {
 		return true
 	}
 	return false
+}
+
+// loopbackOriginAllowed protects the no-token loopback mode from cross-site browser requests:
+// the Host header check alone allows a page on another origin to POST with a simple request.
+// Non-browser clients normally send no Origin; when one is present it must match this loopback host
+// and port exactly (same-origin), including the absence of opaque origins such as "null".
+func loopbackOriginAllowed(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	if !strings.EqualFold(u.Host, r.Host) {
+		return false
+	}
+	return IsLoopback(hostWithoutPort(u.Host))
 }
 
 func hostWithoutPort(raw string) string {

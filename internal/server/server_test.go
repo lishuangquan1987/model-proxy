@@ -427,6 +427,63 @@ func TestAuthLoopbackHosts(t *testing.T) {
 	}
 }
 
+func TestAuthLoopbackRejectsCrossSiteOrigin(t *testing.T) {
+	env := newTestEnv(t)
+	cases := []struct {
+		name       string
+		host       string
+		origin     string
+		wantStatus int
+	}{
+		{"no origin", "127.0.0.1:5678", "", http.StatusOK},
+		{"same origin ipv4", "127.0.0.1:5678", "http://127.0.0.1:5678", http.StatusOK},
+		{"same origin localhost", "localhost:5678", "http://localhost:5678", http.StatusOK},
+		{"same origin ipv6", "[::1]:5678", "http://[::1]:5678", http.StatusOK},
+		{"foreign origin", "127.0.0.1:5678", "https://attacker.example", http.StatusForbidden},
+		{"loopback other host", "127.0.0.1:5678", "http://localhost:5678", http.StatusForbidden},
+		{"loopback other port", "127.0.0.1:5678", "http://127.0.0.1:9999", http.StatusForbidden},
+		{"opaque origin", "127.0.0.1:5678", "null", http.StatusForbidden},
+		{"userinfo origin", "127.0.0.1:5678", "http://evil@127.0.0.1:5678", http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := map[string]string{}
+			if tc.origin != "" {
+				headers["Origin"] = tc.origin
+			}
+			w := serve(env.router, http.MethodGet, "/api/state", "", tc.host, headers)
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d; body = %s", w.Code, tc.wantStatus, w.Body.String())
+			}
+			if tc.wantStatus == http.StatusForbidden {
+				body := assertAPIError(t, w, http.StatusForbidden, "permission")
+				if body.Error.Message != "invalid Origin header" {
+					t.Fatalf("message = %q", body.Error.Message)
+				}
+			}
+		})
+	}
+
+	// A cross-site POST with a CORS-safelisted content type must not spend quota or reach a provider.
+	headers := map[string]string{"Origin": "https://attacker.example", "Content-Type": "text/plain;charset=UTF-8"}
+	w := serve(env.router, http.MethodPost, "/workbuddy/v1/chat/completions", testChatBody, "127.0.0.1:5678", headers)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("cross-site chat status = %d; body = %s", w.Code, w.Body.String())
+	}
+	if env.svc.chatCalls != 0 {
+		t.Fatalf("rejected cross-site request reached service: chat=%d", env.svc.chatCalls)
+	}
+
+	// Once a gateway or provider key is configured, a browser must present it; Origin is irrelevant.
+	updateConfig(t, env.cfg, func(c *gateway.Config) { c.Server.APIKey = "secret" })
+	headers = map[string]string{"Origin": "https://attacker.example"}
+	headers["Authorization"] = "Bearer secret"
+	w = serve(env.router, http.MethodGet, "/api/state", "", "example.com", headers)
+	if w.Code != http.StatusOK {
+		t.Fatalf("token-authenticated cross-origin request status = %d; body = %s", w.Code, w.Body.String())
+	}
+}
+
 func TestProviderAPIKeyOverride(t *testing.T) {
 	env := newTestEnv(t, "workbuddy", "other")
 	updateConfig(t, env.cfg, func(c *gateway.Config) { c.Server.APIKey = "server-key" })
@@ -776,6 +833,38 @@ func TestConfigGetMasksNestedProviderAPIKeys(t *testing.T) {
 		if !strings.Contains(raw, secret) {
 			t.Fatalf("stored alpha provider lost %q: %s", secret, raw)
 		}
+	}
+}
+
+func TestConfigGetMasksDuplicateJSONAPIKeys(t *testing.T) {
+	env := newTestEnv(t, "alpha")
+	raw := json.RawMessage(`{"enabled":true,"apiKey":"duplicate-gateway-secret","apiKey":"","config":{"baseURL":"https://alpha.example/v1","apiKey":"duplicate-upstream-secret","apiKey":"","models":[{"id":"m"}],"extra":[{"apiKey":"duplicate-list-secret","apiKey":""}]}}`)
+	if err := env.cfg.Update(func(c *gateway.Config) error {
+		c.Providers["alpha"] = raw
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate keys are preserved in the stored raw block (Go's map decoding would keep only the last one).
+	if stored := string(env.cfg.Get().Providers["alpha"]); !strings.Contains(stored, "duplicate-gateway-secret") || !strings.Contains(stored, "duplicate-upstream-secret") {
+		t.Fatalf("stored duplicate-key provider lost data: %s", stored)
+	}
+
+	w := serve(env.router, http.MethodGet, "/api/config", "", "127.0.0.1:5678", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d; body = %s", w.Code, w.Body.String())
+	}
+	for _, secret := range []string{"duplicate-gateway-secret", "duplicate-upstream-secret", "duplicate-list-secret"} {
+		if strings.Contains(w.Body.String(), secret) {
+			t.Fatalf("GET /api/config leaked duplicate-key secret %q: %s", secret, w.Body.String())
+		}
+	}
+	if got := strings.Count(w.Body.String(), `"apiKey":"`+maskedAPIKey+`"`); got != 3 {
+		t.Fatalf("masked apiKey occurrences = %d, want 3; body = %s", got, w.Body.String())
+	}
+	// Masking only changes the response copy; the stored provider block keeps its real keys.
+	if stored := string(env.cfg.Get().Providers["alpha"]); !strings.Contains(stored, "duplicate-list-secret") || !strings.Contains(stored, "duplicate-upstream-secret") {
+		t.Fatalf("masking mutated stored duplicate-key provider: %s", stored)
 	}
 }
 
@@ -2122,4 +2211,55 @@ func TestConfigPutUIPartialMergeAndValidation(t *testing.T) {
 	if got := env.cfg.Get().UI; got != (gateway.UIConfig{Theme: "system", AutoCheckUpdates: true}) {
 		t.Fatalf("ui after restore = %+v", got)
 	}
+}
+
+func TestConfigPutRejectsInvalidListenHostAndUnusableAPIKey(t *testing.T) {
+	env := newTestEnv(t)
+	before := env.cfg.Get().Server
+	invalid := []string{
+		`{"server":{"host":"127.0.0.1:5678"}}`,
+		`{"server":{"host":"bad host"}}`,
+		`{"server":{"host":"https://proxy.example"}}`,
+		`{"server":{"host":"127.0.0.1/path"}}`,
+		`{"server":{"apiKey":"   "}}`,
+		`{"server":{"apiKey":" token "}}`,
+		`{"server":{"apiKey":"bad\tkey"}}`,
+		`{"server":{"apiKey":"bad\nkey"}}`,
+	}
+	for _, body := range invalid {
+		w := serve(env.router, http.MethodPut, "/api/config", body, "127.0.0.1:5678", nil)
+		assertAPIError(t, w, http.StatusBadRequest, "invalid_request")
+		if got := env.cfg.Get().Server; got != before {
+			t.Fatalf("rejected request %s changed server config: %+v", body, got)
+		}
+	}
+	for _, tc := range []struct{ body, wantHost string }{
+		{`{"server":{"host":"localhost"}}`, "localhost"},
+		{`{"server":{"host":"::1"}}`, "::1"},
+		{`{"server":{"host":"[::1]"}}`, "::1"},
+		{`{"server":{"host":"127.0.0.1"}}`, "127.0.0.1"},
+	} {
+		w := serve(env.router, http.MethodPut, "/api/config", tc.body, "127.0.0.1:5678", nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("valid host patch %s: status=%d body=%s", tc.body, w.Code, w.Body.String())
+		}
+		if got := env.cfg.Get().Server.Host; got != tc.wantHost {
+			t.Fatalf("host after %s = %q, want %q", tc.body, got, tc.wantHost)
+		}
+	}
+
+	// A usable token together with a non-loopback host can be saved and is then accepted as bearer.
+	w := serve(env.router, http.MethodPut, "/api/config", `{"server":{"host":"example.com","apiKey":"valid-token"}}`, "127.0.0.1:5678", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("valid token + non-loopback host: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if got := env.cfg.Get().Server; got.Host != "example.com" || got.APIKey != "valid-token" {
+		t.Fatalf("saved server = %+v", got)
+	}
+	w = serve(env.router, http.MethodGet, "/api/state", "", "example.com", bearer("valid-token"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("saved token did not authenticate: status=%d body=%s", w.Code, w.Body.String())
+	}
+	w = serve(env.router, http.MethodPut, "/api/config", `{"server":{"host":"bad host"}}`, "example.com", bearer("valid-token"))
+	assertAPIError(t, w, http.StatusBadRequest, "invalid_request")
 }

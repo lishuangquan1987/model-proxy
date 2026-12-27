@@ -21,14 +21,17 @@ import (
 // 仅在输入新令牌时携带 apiKey，留空不写密钥字段（清除是独立动作）。
 func buildGatewayPatch(host string, port float64, newKey string) (map[string]any, error) {
 	host = strings.TrimSpace(host)
-	if host == "" {
-		return nil, errors.New("监听地址不能为空")
+	if !gateway.ValidListenHost(host) {
+		return nil, errors.New("监听地址必须是单个主机名或 IP，不能包含端口、协议或空白")
 	}
 	if port < 1 || port > 65535 || math.Trunc(port) != port {
 		return nil, errors.New("端口必须是 1–65535 的整数")
 	}
 	server := map[string]any{"host": host, "port": int(port)}
 	if newKey != "" {
+		if !gateway.ValidAPIKey(newKey) {
+			return nil, errors.New("访问令牌不能包含空白或控制字符")
+		}
 		server["apiKey"] = newKey
 	}
 	return map[string]any{"server": server}, nil

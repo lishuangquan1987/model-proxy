@@ -705,3 +705,129 @@ func TestRecordsAndFilteredReturnCopies(t *testing.T) {
 		t.Fatalf("mutating Filtered result changed store: got %q", got)
 	}
 }
+
+func TestAppendKeepsRecordsAfterTruncatedOrUnterminatedTail(t *testing.T) {
+	useTestLocalZone(t, 8*60*60)
+	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.Local)
+	day := now.Format(testDateLayout)
+
+	t.Run("crashed partial tail is isolated from next append", func(t *testing.T) {
+		dir := t.TempDir()
+		s := newTestStore(t, dir, 90, now)
+		if err := s.Append(UsageRecord{ID: "first", Time: now, Status: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+		path := usageFilePath(dir, day)
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(`{"id":"partial`); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reloaded := newTestStore(t, dir, 90, now)
+		if got := recordIDs(reloaded.Records()); !reflect.DeepEqual(got, []string{"first"}) || reloaded.Skipped() != 1 {
+			t.Fatalf("after crash: ids=%v skipped=%d", got, reloaded.Skipped())
+		}
+		if err := reloaded.Append(UsageRecord{ID: "second", Time: now, Status: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+		again := newTestStore(t, dir, 90, now)
+		if got := recordIDs(again.Records()); !reflect.DeepEqual(got, []string{"first", "second"}) {
+			t.Fatalf("records after appending past partial tail = %v, want first+second", got)
+		}
+		if again.Skipped() != 1 {
+			t.Fatalf("skipped = %d, want 1 partial line", again.Skipped())
+		}
+	})
+
+	t.Run("valid record without trailing newline is preserved", func(t *testing.T) {
+		dir := t.TempDir()
+		first := UsageRecord{ID: "first", Time: now, Status: "ok"}
+		writeFile(t, usageFilePath(dir, day), strings.TrimSuffix(recordLine(t, first), "\n"))
+		s := newTestStore(t, dir, 90, now)
+		if got := recordIDs(s.Records()); !reflect.DeepEqual(got, []string{"first"}) {
+			t.Fatalf("initial records = %v", got)
+		}
+		if err := s.Append(UsageRecord{ID: "second", Time: now, Status: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+		again := newTestStore(t, dir, 90, now)
+		if got := recordIDs(again.Records()); !reflect.DeepEqual(got, []string{"first", "second"}) {
+			t.Fatalf("records after appending to unterminated valid line = %v", got)
+		}
+	})
+}
+
+func TestRetentionUpperBoundPreventsOverflowDeletion(t *testing.T) {
+	useTestLocalZone(t, 8*60*60)
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.Local)
+	dir := t.TempDir()
+	oldDay := now.AddDate(0, 0, -50)
+	oldPath := usageFilePath(dir, oldDay.Format(testDateLayout))
+	writeFile(t, oldPath, recordLine(t, UsageRecord{ID: "old", Time: oldDay, Status: "ok"}))
+
+	huge := int(^uint(0) >> 1)
+	s := newTestStore(t, dir, 90, now)
+	s.SetRetentionDays(huge)
+	if got := s.RetentionDays(); got != MaxRetentionDays {
+		t.Fatalf("retention days = %d, want clamped %d", got, MaxRetentionDays)
+	}
+	if err := s.Reload(); err != nil {
+		t.Fatalf("Reload after huge retention: %v", err)
+	}
+	if !fileExists(t, oldPath) {
+		t.Fatal("huge retentionDays deleted an in-range usage file")
+	}
+	if len(s.Records()) != 1 {
+		t.Fatalf("records after reload = %v", recordIDs(s.Records()))
+	}
+
+	reopened, err := openWithClock(dir, huge, fixedClock(now))
+	if err != nil {
+		t.Fatalf("openWithClock huge retention: %v", err)
+	}
+	if got := reopened.RetentionDays(); got != MaxRetentionDays {
+		t.Fatalf("Open retention = %d, want clamped %d", got, MaxRetentionDays)
+	}
+	if !fileExists(t, oldPath) || len(reopened.Records()) != 1 {
+		t.Fatal("Open with huge retentionDays deleted the retained usage file")
+	}
+}
+
+func TestUsageAppendFileHandleCanRollbackPartialWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollback.jsonl")
+	if err := os.WriteFile(path, []byte("first\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openUsageAppendFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(int64(len("first\n")), 0); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("PARTIAL")); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	// Windows 上 O_APPEND 句柄不支持 SetEndOfFile；该回归确保回滚路径确实可用。
+	if err := f.Truncate(int64(len("first\n"))); err != nil {
+		_ = f.Close()
+		t.Fatalf("rollback truncate failed: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "first\n" {
+		t.Fatalf("file after rollback = %q", got)
+	}
+}

@@ -1,6 +1,10 @@
 package tokens
 
-import "github.com/lishuangquan/model-proxy/internal/core"
+import (
+	"strings"
+
+	"github.com/lishuangquan/model-proxy/internal/core"
+)
 
 // Counter 是本地 token 计数口径。
 type Counter interface {
@@ -75,9 +79,10 @@ func CountInput(req core.ChatRequest) int {
 // CountOutput 累计本次请求实际发出的事件并统计输出。
 func CountOutput(events []core.StreamEvent) int {
 	c := HeuristicV1{}
-	text, reasoning := "", ""
+	var text, reasoning, redacted strings.Builder
 	type toolAcc struct {
-		name, args string
+		name string
+		args strings.Builder
 	}
 	calls := []*toolAcc{}
 	byID := map[string]*toolAcc{}
@@ -86,9 +91,13 @@ func CountOutput(events []core.StreamEvent) int {
 	for _, e := range events {
 		switch e.Kind {
 		case core.EventTextDelta:
-			text += e.Text
+			text.WriteString(e.Text)
 		case core.EventReasoningDelta:
-			reasoning += e.Text
+			reasoning.WriteString(e.Text)
+		case core.EventRedactedThinking:
+			// opaque data（通常 base64）没有更细结构，按文本口径计入输出；
+			// 这是 heuristic-v1 的估算，不是上游计费 token 的精确回放。
+			redacted.WriteString(e.ThinkingData)
 		case core.EventToolCallStart:
 			call := &toolAcc{name: e.ToolName}
 			calls = append(calls, call)
@@ -112,13 +121,13 @@ func CountOutput(events []core.StreamEvent) int {
 				call = current
 			}
 			if call != nil {
-				call.args += e.ArgsDelta
+				call.args.WriteString(e.ArgsDelta)
 			}
 		}
 	}
-	total := c.CountText(text) + c.CountText(reasoning)
+	total := c.CountText(text.String()) + c.CountText(reasoning.String()) + c.CountText(redacted.String())
 	for _, call := range calls {
-		total += c.CountText(call.name) + c.CountText(call.args)
+		total += c.CountText(call.name) + c.CountText(call.args.String())
 	}
 	return total
 }

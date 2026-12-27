@@ -86,6 +86,9 @@ func (h *Handler) serveCountTokens(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) serveNonStream(w http.ResponseWriter, ctx context.Context, req core.ChatRequest, requestedModel string, inputTokens int) {
 	var events []core.StreamEvent
 	if err := h.svc.Chat(ctx, h.provider, req, func(e core.StreamEvent) error {
+		if e.Kind == core.EventRedactedThinking && e.ThinkingData == "" {
+			return errors.New("redacted_thinking event has no data")
+		}
 		events = append(events, e)
 		return nil
 	}); err != nil {
@@ -179,9 +182,10 @@ type anthropicToolCall struct {
 // finish 前可能交错到达，无法安全地边收边写；首个工具事件之后的文本/思考
 // 也必须排在工具块之后，才能让流式与非流式聚合得到相同的 content 顺序。
 type pendingItem struct {
-	kind      string // tool | text | thinking
+	kind      string // tool | text | thinking | redacted_thinking
 	text      string
 	signature string
+	data      string
 	call      *anthropicToolCall
 }
 
@@ -292,6 +296,30 @@ func (s *anthropicStream) handleEvent(e core.StreamEvent) error {
 			return nil
 		}
 		return s.emitDelta(s.openIndex, map[string]string{"type": "signature_delta", "signature": e.Text})
+	case core.EventRedactedThinking:
+		if e.ThinkingData == "" {
+			return errors.New("redacted_thinking event has no data")
+		}
+		if err := s.ensureStart(); err != nil {
+			return err
+		}
+		if s.toolPhase {
+			s.pending = append(s.pending, &pendingItem{kind: "redacted_thinking", data: e.ThinkingData})
+			return nil
+		}
+		if err := s.closeBlock(); err != nil {
+			return err
+		}
+		idx := s.nextIndex
+		s.nextIndex++
+		if err := s.emit("content_block_start", map[string]any{
+			"type":          "content_block_start",
+			"index":         idx,
+			"content_block": map[string]any{"type": "redacted_thinking", "data": e.ThinkingData},
+		}); err != nil {
+			return err
+		}
+		return s.emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx})
 	case core.EventToolCallStart, core.EventToolCallDelta:
 		if err := s.ensureStart(); err != nil {
 			return err
@@ -476,6 +504,17 @@ func (s *anthropicStream) flushPending() error {
 			if err := s.emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx}); err != nil {
 				return err
 			}
+		case "redacted_thinking":
+			if err := s.emit("content_block_start", map[string]any{
+				"type":          "content_block_start",
+				"index":         idx,
+				"content_block": map[string]any{"type": "redacted_thinking", "data": item.data},
+			}); err != nil {
+				return err
+			}
+			if err := s.emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -596,6 +635,9 @@ func aggregateAnthropicMessage(events []core.StreamEvent, requestedModel string,
 				block := content[len(content)-1]
 				block["signature"] = block["signature"].(string) + e.Text
 			}
+		case core.EventRedactedThinking:
+			content = append(content, map[string]any{"type": "redacted_thinking", "data": e.ThinkingData})
+			openKind = ""
 		case core.EventToolCallStart, core.EventToolCallDelta:
 			idx := indexer.resolve(e)
 			block := toolBlocks[idx]
@@ -1274,12 +1316,16 @@ func parseContentBlock(raw json.RawMessage) (core.Part, error) {
 			Thinking: &core.Thinking{Signature: signature},
 		}, nil
 	case "redacted_thinking":
-		if _, err := decodeRequiredString(body.Data, "data"); err != nil {
+		data, err := decodeRequiredString(body.Data, "data")
+		if err != nil {
 			return core.Part{}, err
+		}
+		if data == "" {
+			return core.Part{}, errors.New("data must not be empty")
 		}
 		return core.Part{
 			Type:     core.PartThinking,
-			Thinking: &core.Thinking{Redacted: true},
+			Thinking: &core.Thinking{Redacted: true, Data: data},
 		}, nil
 	case "image":
 		return parseImageBlock(body.Source)

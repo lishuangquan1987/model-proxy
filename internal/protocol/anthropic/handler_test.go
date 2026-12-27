@@ -2413,7 +2413,7 @@ func TestAnthropicParseRequestContentNormalization(t *testing.T) {
 		t.Fatalf("thinking part = %+v", think)
 	}
 	redacted := assistant.Parts[1]
-	if redacted.Type != core.PartThinking || redacted.Text != "" || redacted.Thinking == nil || !redacted.Thinking.Redacted || redacted.Thinking.Signature != "" {
+	if redacted.Type != core.PartThinking || redacted.Text != "" || redacted.Thinking == nil || !redacted.Thinking.Redacted || redacted.Thinking.Signature != "" || redacted.Thinking.Data != "opaque-data" {
 		t.Fatalf("redacted thinking part = %+v", redacted)
 	}
 	if txt := assistant.Parts[2]; txt.Type != core.PartText || txt.Text != "answer" {
@@ -2873,4 +2873,62 @@ func TestAnthropicGatewayAccounting(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestAnthropicRedactedThinkingEventsReachClient(t *testing.T) {
+	events := []core.StreamEvent{
+		{Kind: core.EventStart, MessageID: "msg-redacted"},
+		{Kind: core.EventRedactedThinking, ThinkingData: "opaque+/="},
+		{Kind: core.EventTextDelta, Text: "answer"},
+		{Kind: core.EventFinish, FinishReason: core.FinishStop},
+	}
+	for _, stream := range []bool{true, false} {
+		body := `{"model":"hy3","messages":[{"role":"user","content":"hi"}],"stream":false}`
+		if stream {
+			body = `{"model":"hy3","messages":[{"role":"user","content":"hi"}],"stream":true}`
+		}
+		svc := &anthropicFakeService{chat: anthropicEmitEvents(events...)}
+		w := anthropicPostMessages(t, NewMessagesHandler(svc, "p"), body)
+		if w.Code != http.StatusOK {
+			t.Fatalf("stream=%v status = %d; body=%s", stream, w.Code, w.Body.String())
+		}
+		if stream {
+			if !strings.Contains(w.Body.String(), `"type":"redacted_thinking"`) || !strings.Contains(w.Body.String(), `"data":"opaque+/="`) {
+				t.Fatalf("stream missing redacted_thinking block: %s", w.Body.String())
+			}
+			continue
+		}
+		var resp struct {
+			Content []map[string]any `json:"content"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode aggregate response: %v: %s", err, w.Body.String())
+		}
+		if len(resp.Content) != 2 || resp.Content[0]["type"] != "redacted_thinking" || resp.Content[0]["data"] != "opaque+/=" ||
+			resp.Content[1]["type"] != "text" || resp.Content[1]["text"] != "answer" {
+			t.Fatalf("aggregate content = %#v", resp.Content)
+		}
+	}
+}
+
+func TestAnthropicRejectsEmptyRedactedThinkingData(t *testing.T) {
+	body := `{"model":"hy3","max_tokens":1024,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"redacted_thinking","data":""}]},{"role":"user","content":"again"}]}`
+	w := anthropicPostMessages(t, NewMessagesHandler(&anthropicFakeService{}, "p"), body)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for empty redacted_thinking data; body=%s", w.Code, w.Body.String())
+	}
+
+	events := []core.StreamEvent{
+		{Kind: core.EventStart, MessageID: "msg-empty-redacted"},
+		{Kind: core.EventRedactedThinking},
+		{Kind: core.EventFinish, FinishReason: core.FinishStop},
+	}
+	streamBody := `{"model":"hy3","messages":[{"role":"user","content":"hi"}],"stream":true}`
+	w = anthropicPostMessages(t, NewMessagesHandler(&anthropicFakeService{chat: anthropicEmitEvents(events...)}, "p"), streamBody)
+	if !strings.Contains(w.Body.String(), "event: error") {
+		t.Fatalf("empty redacted_thinking event did not produce protocol error: %s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), `"type":"redacted_thinking"`) {
+		t.Fatalf("empty redacted_thinking event was emitted to client: %s", w.Body.String())
+	}
 }

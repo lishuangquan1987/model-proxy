@@ -52,7 +52,7 @@ type ChatRequest struct {
 - 不含 `Stream`：provider 永远产生事件流；是否流式返回由 protocol 层决定（非流式 = 聚合事件）。
 - `Model` 是已解析后的上游模型 id（别名、白名单由 gateway 处理）。
 - 指针字段表示“未传”，与传 0 / false 区分。
-- OpenAI 入站同时传 `max_tokens` 与 `max_completion_tokens` 且值不等时返回 400 `invalid_request`；两者均未传时不下发；Anthropic 出站 `max_tokens` 缺省 4096 且不超过 `core.Model.MaxOutput`。
+- OpenAI 入站同时传 `max_tokens` 与 `max_completion_tokens` 且值不等时返回 400 `invalid_request`；两者均未传时不下发；Anthropic 出站 `max_tokens` 缺省 4096。已知边界：出站尚未按目标模型 `core.Model.MaxOutput` 截断，依赖上游拒绝超限值。`max_tokens`/`max_completion_tokens` 必须 > 0，`top_p` 在 `[0,1]`，`top_k` > 0，thinking 预算不能为负；OpenAI Chat 上游不接受 `top_k`，Responses 上游不接受 `stop`，均返回 400 `invalid_request`。空消息列表不会被编码成 JSON `null`（三协议均编码为空数组，交由上游按无效请求拒绝）。
 - `MaxOutput <= 0` 视为未知，不设上限，Anthropic 出站缺省仍为 4096。
 - Anthropic 入站 `thinking.budget_tokens > 0` 时强制 `Temperature = 1`，且 `BudgetTokens >= 有效 max_tokens` 返回 400 `invalid_request`；`Temperature` 越界（OpenAI `[0,2]`、Anthropic `[0,1]`）返回 400 `invalid_request`；`Reasoning.Effort` 不在模型 `Efforts` 内返回 400 `invalid_request`。
 - 已知但 v1 不支持的字段（`n > 1`、`response_format`、`logprobs`）返回 400 `unsupported`；其余未知字段忽略并打 debug 日志。
@@ -88,6 +88,7 @@ type Part struct {
 type Thinking struct {
 	Signature string // Anthropic thinking.signature，多轮回传必须原样保留
 	Redacted  bool   // redacted_thinking
+	Data      string // redacted_thinking.data 原文，多轮回传必须原样保留
 }
 
 type Image struct {
@@ -131,13 +132,14 @@ type ToolChoice struct {
 type Reasoning struct {
 	Effort       string // low | medium | high | xhigh | max；空表示未指定
 	BudgetTokens int    // Anthropic thinking 预算；>0 时优先并生成 thinking 块
+	AllowedEfforts []string // gateway 从目标模型 Capabilities.Efforts 填入，仅用于预算→effort 映射
 }
 ```
 
 消息结构约定：
 
 - 允许 `RoleUser` 消息含多个 `PartToolResult`，以保真 Anthropic 单条 user 消息中的多个 `tool_result` block 与文本混排顺序。
-- Anthropic 入站 `thinking` block 编为 `Part{Type:PartThinking, Text:<thinking正文>, Thinking:{Signature,Redacted}}`；出站原样还原 `thinking` 块与其 `signature`，`redacted_thinking` 还原为 `redacted_thinking` 块。
+- Anthropic 入站 `thinking` block 编为 `Part{Type:PartThinking, Text:<thinking正文>, Thinking:{Signature,Redacted}}`；`redacted_thinking` 连同 opaque `data` 保存在 `Thinking.Data`，出站原样还原 `thinking` 块与其 `signature`、`redacted_thinking` 块与其 `data`。
 - Anthropic 入站保持单条 user 消息多 Parts；OpenAI 出站按序拆为 `role: tool` 消息（文本段归相邻 user）；Anthropic 出站把连续 `role: tool` 消息合并进 `role: user` 的 content blocks 数组。
 - 图片：入站 http(s) URL 不主动拉取；data URI 原样透传；模型不支持图片时 gateway 前置返回 `unsupported` 400。
 
@@ -152,6 +154,7 @@ const (
 	EventStart           EventKind = "start"
 	EventReasoningDelta  EventKind = "reasoning_delta"
 	EventSignatureDelta  EventKind = "signature_delta"
+	EventRedactedThinking EventKind = "redacted_thinking"
 	EventTextDelta       EventKind = "text_delta"
 	EventToolCallStart   EventKind = "tool_call_start"
 	EventToolCallDelta   EventKind = "tool_call_delta"
@@ -173,6 +176,7 @@ type StreamEvent struct {
 	MessageID       string // start
 	Model           string // start（上游模型 id）
 	Text            string // reasoning_delta / text_delta / signature_delta
+	ThinkingData    string // redacted_thinking：opaque data 原文
 	ToolCallID      string // tool_call_start / tool_call_delta
 	ToolName        string // tool_call_start
 	ArgsDelta       string // tool_call_delta：原始 JSON 片段字符串
@@ -190,7 +194,10 @@ type EventSink func(StreamEvent) error
 - 每个 delta 立即 emit，不要在 provider 内缓冲整段输出。
 - 工具调用按 `tool_call_start` → 若干个 `tool_call_delta` 顺序发出；并行工具调用用 `Index` 与 `ToolCallID` 区分。`tool_call_start` 必须带 `ToolCallID`（上游缺省时由 provider 生成 `call_<uuid>`）与 `ToolName`；`Index` 缺省时协议层按首次出现顺序分配。
 - `signature_delta` 承载 Anthropic `signature_delta`，core 中映射为 `PartThinking.Signature`，仅在 Anthropic 链路保留。
+- `redacted_thinking` 承载 Anthropic 不透明思考块：出站发 `content_block_start(redacted_thinking)` + `content_block_stop`，非流式聚合为 `redacted_thinking` content block；不伪造文本或签名。
 - 客户端断开时 `ctx` 被取消或 `EventSink` 返回非 nil，provider 必须停止读上游并返回（两者任一触发即中止）。
+- 显式 `Reasoning.Effort` 优先；OpenAI Chat / Responses 上游没有 budget 字段，`Effort` 为空而 `BudgetTokens>0` 时映射为 `low`（≤2000）/`medium`（≤8000）/`high`（≤24000）/`xhigh`（≤64000）/`max`。gateway 把目标模型的 `Capabilities.Efforts` 填入 `Reasoning.AllowedEfforts`：模型声明了非空 Efforts 时，映射只在其可识别的标准五档中按层级距离选最近项，没有可识别档位则不下发（不发送模型未声明的值）；未声明 Efforts 的模型使用上述通用五档。自定义 wire 档位别名（如 DSH 的 `ultra`）不参与预算映射，属于已知限制。无推理能力的模型出站前清空 effort 与 budget；仅无 `Efforts` 但声明支持推理的模型保留 budget、清空 effort（Anthropic 预算通道仍可用）。WorkBuddy 按模型真实 `Efforts` 自己选最近档位并清空 budget，避免被通用映射覆盖。
+- OpenAI Chat / Responses 下游编码器把 `delta.refusal` / `response.refusal.delta` 作为文本增量发给客户端（`refusal.done` 仅在未流过增量时输出完整文本），避免内容策略拒绝被吞成空回答。SSE 解码按空行聚合多行 `data:`，兼容 CRLF 与 `event:error`；解析嵌套 `error` 对象为 `core.Error`；已经发出 `finish` 后忽略迟到的 usage/`[DONE]`/错误帧。
 
 ### 2.1 协议映射状态机（OpenAI / Anthropic）
 

@@ -41,6 +41,13 @@ func TestBuildGatewayPatch(t *testing.T) {
 		port float64
 	}{
 		{"empty host", "  ", 5678},
+		{"host with port", "127.0.0.1:5678", 5678},
+		{"host with internal space", "bad host", 5678},
+		{"host with URL scheme", "https://proxy.example", 5678},
+		{"invalid numeric IP", "999.999.999.999", 5678},
+		{"trailing dot localhost", "localhost.", 5678},
+		{"trailing dot IP", "127.0.0.1.", 5678},
+		{"too short numeric IP", "1.2.3", 5678},
 		{"zero port", "127.0.0.1", 0},
 		{"too large port", "127.0.0.1", 65536},
 		{"fractional port", "127.0.0.1", 5678.5},
@@ -48,6 +55,58 @@ func TestBuildGatewayPatch(t *testing.T) {
 		if _, err := buildGatewayPatch(tc.host, tc.port, ""); err == nil {
 			t.Fatalf("%s: expected validation error", tc.name)
 		}
+	}
+	for _, key := range []string{"   ", " token ", "a\tb", "a\nb"} {
+		if _, err := buildGatewayPatch("127.0.0.1", 5678, key); err == nil {
+			t.Fatalf("unusable access token %q was accepted", key)
+		}
+	}
+	for _, host := range []string{"localhost", "example.com", "::1", "[::1]", "0.0.0.0", "fe80::1%eth0", "[fe80::1%12]"} {
+		if _, err := buildGatewayPatch(host, 5678, ""); err != nil {
+			t.Fatalf("valid host %q rejected: %v", host, err)
+		}
+	}
+}
+
+type fakeWindowUpdater struct {
+	dead    bool
+	updates int
+	queued  func()
+}
+
+func (f *fakeWindowUpdater) IsDestroyed() bool { return f.dead }
+func (f *fakeWindowUpdater) Update(fn func()) {
+	f.updates++
+	f.queued = fn
+}
+
+func TestPostWindowUpdateRechecksDestroyedBeforeExecuting(t *testing.T) {
+	w := &fakeWindowUpdater{}
+	ran := false
+	postWindowUpdate(w, func() { ran = true })
+	if w.updates != 1 || w.queued == nil {
+		t.Fatalf("live window did not queue a callback: %+v", w)
+	}
+	w.queued()
+	if !ran {
+		t.Fatal("live window callback did not run")
+	}
+
+	w = &fakeWindowUpdater{}
+	postWindowUpdate(w, func() { ran = true })
+	ran = false
+	// 模拟回调入队后、主线程执行前窗口被销毁。MyGo 此时可能把回调改为直接调用，
+	// 没有 ui.Current；包装层必须在执行点丢弃它。
+	w.dead = true
+	w.queued()
+	if ran {
+		t.Fatal("callback ran after its window was destroyed")
+	}
+
+	w = &fakeWindowUpdater{dead: true}
+	postWindowUpdate(w, func() { ran = true })
+	if w.updates != 0 {
+		t.Fatalf("destroyed window received %d updates", w.updates)
 	}
 }
 

@@ -35,11 +35,12 @@ func runDesktop(opts cliOptions) error {
 		version = server.Version
 	}
 	app := appui.NewApp(appui.Options{
-		BaseURL:       rt.baseURL,
-		DataDir:       rt.dataDir,
-		Version:       version,
-		InitialConfig: configForUI(rt.cfg.Get()),
-		Token:         func() string { return rt.cfg.Get().Server.APIKey },
+		BaseURL:         rt.baseURL,
+		DataDir:         rt.dataDir,
+		Version:         version,
+		InitialConfig:   configForUI(rt.cfg.Get()),
+		Token:           func() string { return rt.cfg.Get().Server.APIKey },
+		ProviderAPIKeys: providerAPIKeyPresence(rt.cfg.Get()),
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())

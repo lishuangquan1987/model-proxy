@@ -1009,6 +1009,45 @@ func TestChatCompletionsPostStartErrorStreamsErrorAndDone(t *testing.T) {
 	}
 }
 
+func TestChatCompletionsFinishedStreamIgnoresLateProviderError(t *testing.T) {
+	svc := &openAIFakeService{chat: func(_ context.Context, _ string, _ core.ChatRequest, emit core.EventSink) error {
+		for _, e := range []core.StreamEvent{
+			{Kind: core.EventStart, MessageID: "cmpl-finished"},
+			{Kind: core.EventTextDelta, Text: "done"},
+			{Kind: core.EventFinish, FinishReason: core.FinishStop},
+		} {
+			if err := emit(e); err != nil {
+				return err
+			}
+		}
+		return &core.Error{Code: core.CodeUpstreamUnavailable, Message: "late upstream failure"}
+	}}
+	handler := NewChatCompletionsHandler(svc, "p")
+	body := `{"model":"hy3","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`
+	w := openAIPostChat(t, handler, body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d; body = %s", w.Code, w.Body.String())
+	}
+	chunks := openAISSEChunks(t, w.Body.String())
+	if len(chunks) != 4 {
+		t.Fatalf("chunks = %d, want start, text, finish, requested usage (no late error chunk): %s", len(chunks), w.Body.String())
+	}
+	if _, hasError := chunks[2]["error"]; hasError {
+		t.Fatalf("late error chunk appended after finish: %+v", chunks[2])
+	}
+	if choices, _ := chunks[2]["choices"].([]any); len(choices) != 1 {
+		t.Fatalf("finish chunk choices = %#v", chunks[2]["choices"])
+	}
+	choice := chunks[2]["choices"].([]any)[0].(map[string]any)
+	if choice["finish_reason"] != "stop" {
+		t.Fatalf("finish_reason = %v, want stop", choice["finish_reason"])
+	}
+	usage, ok := chunks[3]["usage"].(map[string]any)
+	if !ok || usage["prompt_tokens"] == nil || usage["completion_tokens"] == nil {
+		t.Fatalf("requested usage chunk missing after late provider error: %#v", chunks[3])
+	}
+}
+
 var (
 	errOpenAITestWrite = errors.New("injected response write failure")
 	errOpenAITestFlush = errors.New("injected response flush failure")
@@ -1439,6 +1478,23 @@ func TestParseRequestStrictBoundaries(t *testing.T) {
 			}
 			openAIWantErrorCode(t, err, tc.wantCode)
 		})
+	}
+}
+
+func TestOpenAINonObjectBodyErrorIsStable(t *testing.T) {
+	for _, body := range []string{`[]`, `"text"`, `42`, `true`} {
+		_, _, _, _, err := openAIParseRequest(t, body)
+		if err == nil {
+			t.Fatalf("body %s parsed unexpectedly", body)
+		}
+		openAIWantErrorCode(t, err, core.CodeInvalidRequest)
+		var ce *core.Error
+		if !errors.As(err, &ce) || ce.Message != "request body must be a JSON object" {
+			t.Fatalf("body %s error = %v, want stable non-object message", body, err)
+		}
+		if strings.Contains(err.Error(), "Go value") || strings.Contains(err.Error(), "json:") || strings.Contains(err.Error(), "jsontext") {
+			t.Fatalf("body %s error leaked JSON implementation details: %v", body, err)
+		}
 	}
 }
 

@@ -50,6 +50,15 @@ type thinkingRequest struct {
 
 // EncodeChatRequest 把统一请求编码为 Anthropic Messages 流式请求体。
 func EncodeChatRequest(req core.ChatRequest) ([]byte, error) {
+	if req.Temperature != nil && (*req.Temperature < 0 || *req.Temperature > 1) {
+		return nil, invalidRequest("temperature must be between 0 and 1")
+	}
+	if req.TopP != nil && (*req.TopP < 0 || *req.TopP > 1) {
+		return nil, invalidRequest("top_p must be between 0 and 1")
+	}
+	if req.TopK != nil && *req.TopK <= 0 {
+		return nil, invalidRequest("top_k must be greater than zero")
+	}
 	maxTokens := defaultMaxTokens
 	if req.MaxCompletionTokens != nil {
 		maxTokens = *req.MaxCompletionTokens
@@ -62,6 +71,7 @@ func EncodeChatRequest(req core.ChatRequest) ([]byte, error) {
 
 	body := request{
 		Model:         req.Model,
+		Messages:      make([]requestMessage, 0, len(req.Messages)),
 		MaxTokens:     maxTokens,
 		Temperature:   req.Temperature,
 		TopP:          req.TopP,
@@ -141,9 +151,50 @@ func EncodeChatRequest(req core.ChatRequest) ([]byte, error) {
 func appendMessage(messages *[]requestMessage, role string, blocks []any) {
 	if n := len(*messages); n > 0 && (*messages)[n-1].Role == role {
 		(*messages)[n-1].Content = append((*messages)[n-1].Content, blocks...)
+		if role == "user" {
+			(*messages)[n-1].Content = toolResultsFirst((*messages)[n-1].Content)
+		}
 		return
 	}
+	if role == "user" {
+		blocks = toolResultsFirst(blocks)
+	}
 	*messages = append(*messages, requestMessage{Role: role, Content: blocks})
+}
+
+// Anthropic 要求 user content 中的 tool_result 全部排在普通文本/图片之前；合并相邻
+// user 消息或上游入站本来就把文本写在结果前时，需要重新稳定排序，否则上游会拒绝请求。
+func toolResultsFirst(blocks []any) []any {
+	needsReorder := false
+	seenOther := false
+	for _, block := range blocks {
+		m, _ := block.(map[string]any)
+		isResult := m != nil && m["type"] == "tool_result"
+		if isResult {
+			if seenOther {
+				needsReorder = true
+				break
+			}
+			continue
+		}
+		seenOther = true
+	}
+	if !needsReorder {
+		return blocks
+	}
+	ordered := make([]any, 0, len(blocks))
+	for _, block := range blocks {
+		if m, _ := block.(map[string]any); m != nil && m["type"] == "tool_result" {
+			ordered = append(ordered, block)
+		}
+	}
+	for _, block := range blocks {
+		if m, _ := block.(map[string]any); m != nil && m["type"] == "tool_result" {
+			continue
+		}
+		ordered = append(ordered, block)
+	}
+	return ordered
 }
 
 func encodeSystem(m core.Message) ([]map[string]any, error) {
@@ -209,8 +260,14 @@ func encodeContent(parts []core.Part) ([]any, error) {
 			if p.Thinking == nil {
 				return nil, invalidRequest("thinking part has no thinking metadata")
 			}
-			// Core 入站目前不保存 redacted_thinking 的 data，也没有签名时不能伪造可回放块。
-			if p.Thinking.Redacted || p.Thinking.Signature == "" {
+			if p.Thinking.Redacted {
+				if p.Thinking.Data == "" {
+					continue
+				}
+				out = append(out, map[string]any{"type": "redacted_thinking", "data": p.Thinking.Data})
+				continue
+			}
+			if p.Thinking.Signature == "" {
 				continue
 			}
 			out = append(out, map[string]any{
@@ -364,6 +421,7 @@ type sseEvent struct {
 		Type string `json:"type"`
 		ID   string `json:"id"`
 		Name string `json:"name"`
+		Data string `json:"data"`
 	} `json:"content_block"`
 	Delta struct {
 		Type         string  `json:"type"`
@@ -427,6 +485,17 @@ func DecodeSSE(r *bufio.Reader, emit func(core.StreamEvent) error) error {
 		case "message_start":
 			return start(ev.Message.ID, ev.Message.Model)
 		case "content_block_start":
+			if ev.ContentBlock.Type == "redacted_thinking" {
+				if !started {
+					if err := start("", ""); err != nil {
+						return err
+					}
+				}
+				if ev.ContentBlock.Data == "" {
+					return errors.New("anthropic SSE: redacted_thinking block has no data")
+				}
+				return emit(core.StreamEvent{Kind: core.EventRedactedThinking, ThinkingData: ev.ContentBlock.Data})
+			}
 			if ev.ContentBlock.Type != "tool_use" {
 				return nil
 			}

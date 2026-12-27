@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/lishuangquan/model-proxy/internal/usage"
 )
 
 // ServerConfig 是监听地址、访问令牌与优雅退出配置。
@@ -198,6 +200,9 @@ func normalizeConfig(cfg *Config) {
 	}
 	if cfg.Usage.RetentionDays <= 0 {
 		cfg.Usage.RetentionDays = 90
+	}
+	if cfg.Usage.RetentionDays > usage.MaxRetentionDays {
+		cfg.Usage.RetentionDays = usage.MaxRetentionDays
 	}
 	if cfg.Providers == nil {
 		cfg.Providers = map[string]json.RawMessage{}

@@ -134,12 +134,16 @@ func TestEncodeChatRequestPreservesSamplingAndLimits(t *testing.T) {
 	topP := 0.75
 	m := mustEncode(t, core.ChatRequest{
 		Model:               "hy3",
+		Messages:            []core.Message{{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: "hi"}}}},
 		MaxTokens:           &maxTokens,
 		MaxCompletionTokens: &maxCompletionTokens,
 		Temperature:         &temperature,
 		TopP:                &topP,
 	})
-	if m["max_tokens"] != float64(128) || m["max_completion_tokens"] != float64(256) {
+	if _, ok := m["max_tokens"]; ok {
+		t.Fatalf("max_tokens must not be sent alongside max_completion_tokens: %v", m)
+	}
+	if m["max_completion_tokens"] != float64(256) {
 		t.Fatalf("limits: %v", m)
 	}
 	if m["temperature"] != 0.25 || m["top_p"] != 0.75 {
@@ -147,6 +151,14 @@ func TestEncodeChatRequestPreservesSamplingAndLimits(t *testing.T) {
 	}
 	if _, ok := m["reasoning_effort"]; ok {
 		t.Fatalf("unexpected reasoning_effort: %v", m)
+	}
+
+	onlyLegacy := mustEncode(t, core.ChatRequest{Model: "hy3", Messages: []core.Message{{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: "hi"}}}}, MaxTokens: &maxTokens})
+	if onlyLegacy["max_tokens"] != float64(128) {
+		t.Fatalf("legacy max_tokens: %v", onlyLegacy)
+	}
+	if _, ok := onlyLegacy["max_completion_tokens"]; ok {
+		t.Fatalf("unexpected max_completion_tokens when only max_tokens is set: %v", onlyLegacy)
 	}
 }
 
@@ -168,6 +180,7 @@ func TestEncodeChatRequestToolChoice(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			m := mustEncode(t, core.ChatRequest{
 				Model:      "hy3",
+				Messages:   []core.Message{{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: "hi"}}}},
 				Tools:      []core.Tool{tool},
 				ToolChoice: tt.choice,
 			})
@@ -1053,5 +1066,159 @@ func TestDecodeSSEReturnsNonEOFReadError(t *testing.T) {
 	}
 	if len(events) != 2 || events[0].Kind != core.EventStart || events[1].Kind != core.EventTextDelta {
 		t.Fatalf("events: %+v", events)
+	}
+}
+
+func TestDecodeSSEStreamErrorFrames(t *testing.T) {
+	cases := []struct {
+		name     string
+		stream   string
+		wantCode core.ErrorCode
+		wantText string
+	}{
+		{
+			name:     "error before content",
+			stream:   sse(`{"error":{"message":"quota exceeded","type":"insufficient_quota"}}`),
+			wantCode: core.CodeRateLimited,
+			wantText: "quota exceeded",
+		},
+		{
+			name:     "error after partial content",
+			stream:   sse(`{"id":"c1","model":"m","choices":[{"delta":{"content":"partial"}}]}`, `{"error":{"message":"server overloaded","type":"server_error"}}`),
+			wantCode: core.CodeUpstreamUnavailable,
+			wantText: "server overloaded",
+		},
+		{
+			name:     "event error envelope",
+			stream:   "event: error\ndata: {\"message\":\"bad gateway\"}\n\n",
+			wantCode: core.CodeUpstreamUnavailable,
+			wantText: "bad gateway",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var events []core.StreamEvent
+			err := DecodeSSE(bufio.NewReader(strings.NewReader(tc.stream)), func(e core.StreamEvent) error {
+				events = append(events, e)
+				return nil
+			})
+			var ce *core.Error
+			if !errors.As(err, &ce) || ce.Code != tc.wantCode || !strings.Contains(ce.Message, tc.wantText) {
+				t.Fatalf("DecodeSSE error = %v, want core.Error code=%s containing %q", err, tc.wantCode, tc.wantText)
+			}
+			for _, e := range events {
+				if e.Kind == core.EventFinish {
+					t.Fatalf("error stream unexpectedly emitted finish: %+v", events)
+				}
+			}
+		})
+	}
+}
+
+func TestDecodeSSETrailingErrorAfterFinishIsIgnored(t *testing.T) {
+	stream := sse(
+		`{"id":"c1","model":"m","choices":[{"delta":{"content":"ok"}}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+		`{"error":{"message":"late upstream failure","type":"server_error"}}`,
+		`[DONE]`,
+	)
+	events := decodeAll(t, stream)
+	if len(events) != 3 || events[0].Kind != core.EventStart || events[1].Kind != core.EventTextDelta || events[1].Text != "ok" ||
+		events[2].Kind != core.EventFinish || events[2].FinishReason != core.FinishStop {
+		t.Fatalf("events = %+v", events)
+	}
+}
+
+func TestDecodeSSEMultilineDataAndCRLF(t *testing.T) {
+	streams := []string{
+		"data: {\"id\":\"c1\",\n" +
+			"data: \"model\":\"m\",\n" +
+			"data: \"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n" +
+			"data: [DONE]\n\n",
+		"data: {\"id\":\"c1\",\r\n" +
+			"data: \"model\":\"m\",\r\n" +
+			"data: \"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\r\n\r\n" +
+			"data: [DONE]\r\n\r\n",
+	}
+	for i, stream := range streams {
+		events := decodeAll(t, stream)
+		if len(events) != 3 || events[0].Kind != core.EventStart || events[0].MessageID != "c1" || events[0].Model != "m" ||
+			events[1].Kind != core.EventTextDelta || events[1].Text != "ok" ||
+			events[2].Kind != core.EventFinish || events[2].FinishReason != core.FinishStop {
+			t.Fatalf("stream[%d] events = %+v", i, events)
+		}
+	}
+}
+
+func TestEncodeChatRequestMapsThinkingBudgetToReasoningEffort(t *testing.T) {
+	cases := []struct {
+		budget  int
+		effort  string
+		allowed []string
+		want    string
+	}{
+		{budget: 2048, effort: "", want: "medium"},
+		{budget: 1000, effort: "high", want: "high"},
+		{budget: 16000, effort: "low", want: "low"},
+		{budget: 16000, allowed: []string{"high"}, want: "high"},
+		{budget: 2048, allowed: []string{"medium", "ultra"}, want: "medium"},
+		{budget: 3000, allowed: []string{"low", "high"}, want: "low"},
+		{budget: 3000, allowed: []string{"mystery"}, want: ""},
+	}
+	for _, tc := range cases {
+		m := mustEncode(t, core.ChatRequest{
+			Model:     "m",
+			Messages:  []core.Message{{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: "hi"}}}},
+			Reasoning: &core.Reasoning{BudgetTokens: tc.budget, Effort: tc.effort, AllowedEfforts: tc.allowed},
+		})
+		got, present := m["reasoning_effort"]
+		if tc.want == "" {
+			if present {
+				t.Fatalf("budget=%d effort=%q allowed=%v: reasoning_effort = %v, want absent", tc.budget, tc.effort, tc.allowed, got)
+			}
+		} else if got != tc.want {
+			t.Fatalf("budget=%d effort=%q allowed=%v: reasoning_effort = %v, want %q", tc.budget, tc.effort, tc.allowed, got, tc.want)
+		}
+	}
+}
+
+func TestDecodeSSERefusalAsText(t *testing.T) {
+	events := decodeAll(t, sse(
+		`{"id":"c1","model":"m","choices":[{"delta":{"refusal":"cannot "}}]}`,
+		`{"choices":[{"delta":{"refusal":"help with that"}}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+	))
+	if len(events) != 4 || events[0].Kind != core.EventStart || events[1].Kind != core.EventTextDelta ||
+		events[1].Text != "cannot " || events[2].Kind != core.EventTextDelta || events[2].Text != "help with that" ||
+		events[3].Kind != core.EventFinish {
+		t.Fatalf("events = %+v", events)
+	}
+}
+
+func TestEncodeChatRequestEncodesEmptyMessageListAsArray(t *testing.T) {
+	m := mustEncode(t, core.ChatRequest{Model: "m"})
+	messages, ok := m["messages"].([]any)
+	if !ok || len(messages) != 0 {
+		t.Fatalf("empty messages encoded as %#v, want []", m["messages"])
+	}
+}
+
+func TestDecodeSSEIgnoresEmptyErrorFieldsAndEventOnlyError(t *testing.T) {
+	for _, emptyError := range []string{`""`, `false`, `[]`, `{}`} {
+		stream := sse(`{"id":"c1","model":"m","error":` + emptyError +
+			`,"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`)
+		events := decodeAll(t, stream)
+		if len(events) != 3 || events[1].Kind != core.EventTextDelta || events[1].Text != "ok" ||
+			events[2].Kind != core.EventFinish {
+			t.Fatalf("empty error %s: events = %+v", emptyError, events)
+		}
+	}
+	// 只有 event: error 没有 data 是空事件，不能把后续正常 data 事件当成错误。
+	stream := "event: error\n\n" +
+		sse(`{"id":"c1","model":"m","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`)
+	events := decodeAll(t, stream)
+	if len(events) != 3 || events[1].Kind != core.EventTextDelta || events[1].Text != "ok" ||
+		events[2].Kind != core.EventFinish {
+		t.Fatalf("event-only error poisoned next event: %+v", events)
 	}
 }

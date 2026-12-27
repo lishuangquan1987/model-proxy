@@ -57,6 +57,18 @@ func TestCountOutputSeparateRounding(t *testing.T) {
 	}
 }
 
+func TestCountOutputIncludesRedactedThinkingData(t *testing.T) {
+	events := []core.StreamEvent{
+		{Kind: core.EventStart, MessageID: "m1"},
+		{Kind: core.EventRedactedThinking, ThinkingData: strings.Repeat("a", 16)},
+		{Kind: core.EventTextDelta, Text: "ok"},
+		{Kind: core.EventFinish, FinishReason: core.FinishStop},
+	}
+	if got := CountOutput(events); got != 5 {
+		t.Fatalf("CountOutput = %d, want 4 redacted + 1 text", got)
+	}
+}
+
 func TestCountTextCJKBoundaries(t *testing.T) {
 	c := HeuristicV1{}
 	for _, r := range []rune{

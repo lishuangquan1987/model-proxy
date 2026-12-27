@@ -1259,6 +1259,86 @@ func TestRefreshCacheWriteFailureKeepsRotatedTokenInMemory(t *testing.T) {
 	}
 }
 
+func TestLoadPrefersMemoryCredentialOverStaleDiskCache(t *testing.T) {
+	env := isolateAuthEnv(t)
+	now := time.Now()
+	desktop := filepath.Join(env.Root, "desktop.info")
+	writeAuthFile(t, desktop, Auth{
+		AccessToken: "desktop-access", RefreshToken: "desktop-refresh",
+		ExpiresAt: now.Add(-2 * time.Hour).UnixMilli(), RefreshExpiresAt: now.Add(2 * time.Hour).UnixMilli(),
+		Domain: "cn.example.test", UID: "uid-same",
+	}, now.Add(-time.Hour))
+	cacheDir := filepath.Join(env.Root, "cache")
+	writeAuthFile(t, authCacheFileIn(cacheDir), Auth{
+		AccessToken: "stale-disk-access", RefreshToken: "stale-disk-refresh",
+		ExpiresAt: now.Add(time.Hour).UnixMilli(), RefreshExpiresAt: now.Add(3 * time.Hour).UnixMilli(),
+		Domain: "cn.example.test", UID: "uid-same",
+	}, now.Add(-30*time.Minute))
+	memory := &Auth{
+		AccessToken: "memory-access", RefreshToken: "memory-refresh",
+		ExpiresAt: now.Add(4 * time.Minute).UnixMilli(), RefreshExpiresAt: now.Add(4 * time.Hour).UnixMilli(),
+		Domain: "cn.example.test", UID: "uid-same",
+	}
+	info, err := os.Stat(desktop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This is the state after a successful refresh whose auth-cache write failed: the rotated
+	// credential is only in memory and the disk cache still holds a stale earlier refresh.
+	store := &AuthStore{
+		authFile: desktop, cacheDir: cacheDir, cache: memory, cacheFromLoad: true,
+		loadedAuthPath: desktop, loadedAuthInfo: info,
+	}
+	got, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.AccessToken != "memory-access" || got.RefreshToken != "memory-refresh" {
+		t.Fatalf("Load regressed to stale credentials: access=%q refresh=%q", got.AccessToken, got.RefreshToken)
+	}
+	if store.cache != memory {
+		t.Fatalf("Load replaced the newer in-memory credential with a stale one")
+	}
+}
+
+func TestLoadDoesNotLetOtherAccountsMemoryHideCurrentAccountsDiskRefresh(t *testing.T) {
+	env := isolateAuthEnv(t)
+	now := time.Now()
+	desktop := filepath.Join(env.Root, "desktop.info")
+	writeAuthFile(t, desktop, Auth{
+		AccessToken: "desktop-a-access", RefreshToken: "desktop-a-refresh",
+		ExpiresAt: now.Add(-2 * time.Hour).UnixMilli(), RefreshExpiresAt: now.Add(2 * time.Hour).UnixMilli(),
+		Domain: "cn.example.test", UID: "uid-a",
+	}, now.Add(-time.Hour))
+	cacheDir := filepath.Join(env.Root, "cache")
+	writeAuthFile(t, authCacheFileIn(cacheDir), Auth{
+		AccessToken: "disk-a-access", RefreshToken: "disk-a-refresh",
+		ExpiresAt: now.Add(time.Hour).UnixMilli(), RefreshExpiresAt: now.Add(3 * time.Hour).UnixMilli(),
+		Domain: "cn.example.test", UID: "uid-a",
+	}, now.Add(-30*time.Minute))
+	// 账号从 A 切到 B 后切回 A：内存还留着非 fresh 的 B，桌面文件和磁盘 cache 是 A。
+	memory := &Auth{
+		AccessToken: "memory-b-access", RefreshToken: "memory-b-refresh",
+		ExpiresAt: now.Add(4 * time.Minute).UnixMilli(), RefreshExpiresAt: now.Add(4 * time.Hour).UnixMilli(),
+		Domain: "cn.example.test", UID: "uid-b",
+	}
+	info, err := os.Stat(desktop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &AuthStore{
+		authFile: desktop, cacheDir: cacheDir, cache: memory, cacheFromLoad: true,
+		loadedAuthPath: desktop, loadedAuthInfo: info,
+	}
+	got, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.UID != "uid-a" || got.AccessToken != "disk-a-access" || got.RefreshToken != "disk-a-refresh" {
+		t.Fatalf("Load = %+v, want fresher uid-a disk credential instead of old uid-b memory or stale desktop", got)
+	}
+}
+
 func TestRefreshWithoutRefreshToken(t *testing.T) {
 	store := &AuthStore{cache: &Auth{AccessToken: "synthetic-access"}}
 	if _, err := store.Refresh(context.Background()); err == nil {

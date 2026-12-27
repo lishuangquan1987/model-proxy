@@ -126,6 +126,7 @@ func TestEncodeChatRequestThinkingBudgetAndConstraints(t *testing.T) {
 	maxTokens := 4096
 	base := core.ChatRequest{
 		Model:     "m",
+		Messages:  []core.Message{{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: "hi"}}}},
 		MaxTokens: &maxTokens,
 		Reasoning: &core.Reasoning{BudgetTokens: 2048},
 	}
@@ -218,6 +219,7 @@ func TestEncodeChatRequestToolChoiceAndEffort(t *testing.T) {
 	maxTokens := 4096
 	req := core.ChatRequest{
 		Model:      "m",
+		Messages:   []core.Message{{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: "hi"}}}},
 		MaxTokens:  &maxTokens,
 		Tools:      []core.Tool{{Name: "weather", Schema: json.RawMessage(`{"type":"object"}`)}},
 		ToolChoice: &core.ToolChoice{Mode: core.ToolChoiceTool, Name: "weather"},
@@ -504,5 +506,125 @@ func TestEncodeSkipsEmptyTextBlocks(t *testing.T) {
 	}
 	if strings.Contains(string(b), `"text":""`) {
 		t.Fatalf("empty text block was encoded: %s", b)
+	}
+}
+
+func TestEncodeEmptyMatchingMessagesAsArray(t *testing.T) {
+	b, err := EncodeChatRequest(core.ChatRequest{Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	messages, ok := got["messages"].([]any)
+	if !ok || len(messages) != 0 {
+		t.Fatalf("empty messages encoded as %#v, want []", got["messages"])
+	}
+}
+
+func TestEncodeRestoresRedactedThinkingBlock(t *testing.T) {
+	req := core.ChatRequest{
+		Model: "m",
+		Messages: []core.Message{{
+			Role: core.RoleAssistant,
+			Parts: []core.Part{
+				{Type: core.PartThinking, Thinking: &core.Thinking{Redacted: true, Data: "opaque+/="}},
+				{Type: core.PartText, Text: "answer"},
+			},
+		}},
+	}
+	b, err := EncodeChatRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Messages []struct {
+			Content []map[string]any `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 1 || len(got.Messages[0].Content) != 2 {
+		t.Fatalf("messages = %#v", got.Messages)
+	}
+	first := got.Messages[0].Content[0]
+	if first["type"] != "redacted_thinking" || first["data"] != "opaque+/=" {
+		t.Fatalf("first block = %#v, want redacted_thinking with original opaque data", first)
+	}
+	if got.Messages[0].Content[1]["type"] != "text" || got.Messages[0].Content[1]["text"] != "answer" {
+		t.Fatalf("second block = %#v", got.Messages[0].Content[1])
+	}
+}
+
+func TestDecodeSSERedactedThinkingBlock(t *testing.T) {
+	sse := strings.Join([]string{
+		"event: message_start",
+		`data: {"type":"message_start","message":{"id":"msg_1","model":"m"}}`,
+		"",
+		"event: content_block_start",
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque+/="}}`,
+		"",
+		"event: content_block_stop",
+		`data: {"type":"content_block_stop","index":0}`,
+		"",
+		"event: content_block_start",
+		`data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+		"",
+		"event: content_block_delta",
+		`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"answer"}}`,
+		"",
+		"event: message_delta",
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}`,
+		"",
+		"event: message_stop",
+		`data: {"type":"message_stop"}`,
+		"",
+	}, "\n")
+	var events []core.StreamEvent
+	if err := DecodeSSE(bufio.NewReader(strings.NewReader(sse)), func(e core.StreamEvent) error {
+		events = append(events, e)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 4 || events[0].Kind != core.EventStart || events[1].Kind != core.EventRedactedThinking ||
+		events[1].ThinkingData != "opaque+/=" || events[2].Kind != core.EventTextDelta || events[2].Text != "answer" ||
+		events[3].Kind != core.EventFinish {
+		t.Fatalf("events = %+v", events)
+	}
+}
+
+func TestEncodePutsToolResultsBeforeOtherUserBlocksWhenMerging(t *testing.T) {
+	req := core.ChatRequest{
+		Model: "m",
+		Messages: []core.Message{
+			{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: "question"}}},
+			{Role: core.RoleAssistant, Parts: []core.Part{{Type: core.PartToolCall, ToolCall: &core.ToolCall{ID: "call-1", Name: "read", Arguments: json.RawMessage(`{"path":"a"}`)}}}},
+			{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartText, Text: "also answer this"}}},
+			{Role: core.RoleUser, Parts: []core.Part{{Type: core.PartToolResult, ToolResult: &core.ToolResult{CallID: "call-1", Content: "file contents"}}}},
+		},
+	}
+	b, err := EncodeChatRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body struct {
+		Messages []struct {
+			Role    string           `json:"role"`
+			Content []map[string]any `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(b, &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Messages) != 3 {
+		t.Fatalf("messages = %#v", body.Messages)
+	}
+	merged := body.Messages[2]
+	if merged.Role != "user" || len(merged.Content) != 2 || merged.Content[0]["type"] != "tool_result" || merged.Content[1]["type"] != "text" {
+		t.Fatalf("merged user content = %#v, want tool_result first", merged.Content)
 	}
 }

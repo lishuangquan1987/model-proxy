@@ -149,6 +149,40 @@ func TestProviderAccessUsesGatewayTokenWhenConfigured(t *testing.T) {
 	}
 }
 
+func TestProviderAccessUsesProviderKeyWhenConfigured(t *testing.T) {
+	for _, serverKey := range []string{"", "****"} {
+		a := newTestUI(t)
+		a.config.Server.APIKey = serverKey
+		a.opts.ProviderAPIKeys = map[string]bool{"workbuddy": true}
+		a.opts.Token = func() string { return "super-secret-token-value" }
+
+		tt := mgo.NewTester(a.View, 1240, 1400)
+		if err := tt.Click("查看详情"); err != nil {
+			tt.Close()
+			t.Fatalf("serverKey=%q: click provider detail: %v", serverKey, err)
+		}
+		tt.Frame()
+		if err := tt.Click("接入"); err != nil {
+			tt.Close()
+			t.Fatalf("serverKey=%q: click access tab: %v", serverKey, err)
+		}
+		tt.Frame()
+		texts := strings.Join(tt.Texts(), " | ")
+		containsAll(t, tt.Texts(),
+			"ANTHROPIC_AUTH_TOKEN=<该 Provider 的专属 apiKey>",
+			"该 Provider 已配置专属 apiKey，它优先于网关访问令牌",
+			"界面不回显真实密钥",
+		)
+		for _, unwanted := range []string{"ANTHROPIC_AUTH_TOKEN=sk-local", "<网关访问令牌>", "super-secret-token-value"} {
+			if strings.Contains(texts, unwanted) {
+				tt.Close()
+				t.Fatalf("serverKey=%q access tab contains %q: %s", serverKey, unwanted, texts)
+			}
+		}
+		tt.Close()
+	}
+}
+
 func TestViewSettingsAndUpdatesCard(t *testing.T) {
 	stubUpdatesForTest(t)
 	a := newTestUI(t)

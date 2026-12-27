@@ -845,6 +845,22 @@ func TestProviderSanitizesEveryRouteSecret(t *testing.T) {
 	}
 }
 
+func TestSnapshotSingleEndpointRejectsUnknownModel(t *testing.T) {
+	snap := Snapshot{
+		Models:   []core.Model{{ID: "declared-model"}},
+		Endpoint: Endpoint{Protocol: ProtocolOpenAIChat, BaseURL: "http://127.0.0.1:1/v1"},
+	}
+	endpoint, upstreamModel, err := snap.routeFor("declared-model")
+	if err != nil || endpoint != snap.Endpoint || upstreamModel != "declared-model" {
+		t.Fatalf("declared model route = %+v, %q, %v", endpoint, upstreamModel, err)
+	}
+	_, _, err = snap.routeFor("undeclared-model")
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != core.CodeNotFound {
+		t.Fatalf("undeclared model error = %v, want not_found", err)
+	}
+}
+
 func TestProviderRejectsInvalidRoutes(t *testing.T) {
 	validEndpoint := Endpoint{Protocol: ProtocolOpenAIChat, BaseURL: "http://127.0.0.1:1", APIKey: "k"}
 	base := func() Snapshot {

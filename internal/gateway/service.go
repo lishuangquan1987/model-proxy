@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,6 +19,14 @@ import (
 
 var _ core.Service = (*Service)(nil)
 var _ core.PreflightErrorRecorder = (*Service)(nil)
+
+// A12: 逐 delta 空闲 30s、整体 600s。集中放在 Service 层，对所有 provider 生效；
+// 测试可临时改小以验证超时分类。
+var (
+	chatFirstEventTimeout = 60 * time.Second
+	chatIdleTimeout       = 30 * time.Second
+	chatTotalTimeout      = 600 * time.Second
+)
 
 // Service 实现 core.Service：provider 查找、模型策略、能力预检、用量入账与错误映射。
 type Service struct {
@@ -87,6 +96,12 @@ func ValidateRequest(req core.ChatRequest, protocol string, cat *core.Catalog) e
 	if a != nil && b != nil && *a != *b {
 		return &core.Error{Code: core.CodeInvalidRequest, Message: "max_tokens and max_completion_tokens conflict"}
 	}
+	if a != nil && *a <= 0 {
+		return &core.Error{Code: core.CodeInvalidRequest, Message: "max_tokens must be greater than zero"}
+	}
+	if b != nil && *b <= 0 {
+		return &core.Error{Code: core.CodeInvalidRequest, Message: "max_completion_tokens must be greater than zero"}
+	}
 	if req.N > 1 {
 		return &core.Error{Code: core.CodeUnsupported, Message: "n>1 is not supported in v1"}
 	}
@@ -104,6 +119,15 @@ func ValidateRequest(req core.ChatRequest, protocol string, cat *core.Catalog) e
 	}
 	if req.Temperature != nil && (*req.Temperature < 0 || *req.Temperature > maxTemp) {
 		return &core.Error{Code: core.CodeInvalidRequest, Message: "temperature out of range"}
+	}
+	if req.TopP != nil && (*req.TopP < 0 || *req.TopP > 1) {
+		return &core.Error{Code: core.CodeInvalidRequest, Message: "top_p out of range"}
+	}
+	if req.TopK != nil && *req.TopK <= 0 {
+		return &core.Error{Code: core.CodeInvalidRequest, Message: "top_k must be greater than zero"}
+	}
+	if req.Reasoning != nil && req.Reasoning.BudgetTokens < 0 {
+		return &core.Error{Code: core.CodeInvalidRequest, Message: "budget_tokens must not be negative"}
 	}
 	if req.Reasoning != nil && req.Reasoning.BudgetTokens > 0 {
 		eff := 0
@@ -188,7 +212,16 @@ func stripUndeclaredEffort(req *core.ChatRequest, model core.Model) {
 	}
 	reasoning := *req.Reasoning
 	req.Reasoning = &reasoning
-	if !model.Capabilities.Reasoning || len(model.Capabilities.Efforts) == 0 {
+	if !model.Capabilities.Reasoning {
+		req.Reasoning.Effort = ""
+		// 不声明推理能力的模型不能把预算继续留给方言层映射成 reasoning_effort。
+		req.Reasoning.BudgetTokens = 0
+		req.Reasoning.AllowedEfforts = nil
+		return
+	}
+	reasoning.AllowedEfforts = append([]string(nil), model.Capabilities.Efforts...)
+	if len(model.Capabilities.Efforts) == 0 {
+		// 未声明 effort 档位不等于不支持推理：保留 Anthropic 的显式 thinking 预算。
 		req.Reasoning.Effort = ""
 	}
 }
@@ -307,9 +340,13 @@ func (s *Service) Chat(ctx context.Context, providerID string, req core.ChatRequ
 	var captured []core.StreamEvent
 	var sinkErr error
 	gotFirstToken := false
+	watch := startChatWatchdog(ctx)
+	defer watch.stop()
 	wrapped := func(e core.StreamEvent) error {
+		watch.touch()
 		captured = append(captured, e)
-		if !gotFirstToken && (e.Kind == core.EventTextDelta || e.Kind == core.EventReasoningDelta || e.Kind == core.EventToolCallStart || e.Kind == core.EventToolCallDelta) {
+		if !gotFirstToken && (e.Kind == core.EventTextDelta || e.Kind == core.EventReasoningDelta ||
+			e.Kind == core.EventRedactedThinking || e.Kind == core.EventToolCallStart || e.Kind == core.EventToolCallDelta) {
 			gotFirstToken = true
 			rec.FirstTokenMs = int(time.Since(started).Milliseconds())
 		}
@@ -324,19 +361,146 @@ func (s *Service) Chat(ctx context.Context, providerID string, req core.ChatRequ
 		}
 		return nil
 	}
-	err = p.Chat(ctx, prepared, wrapped)
+	err = p.Chat(watch.ctx, prepared, wrapped)
+	timeoutReason := watch.stop()
+	timedOut := false
+	if timeoutReason != "" && ctx.Err() == nil && sinkErr == nil {
+		message := "upstream request timeout after " + chatTotalTimeout.String()
+		if timeoutReason == "first_event" {
+			message = "upstream first event timeout after " + chatFirstEventTimeout.String()
+		} else if timeoutReason == "idle" {
+			message = "upstream stream idle timeout after " + chatIdleTimeout.String()
+		}
+		err = &core.Error{Code: core.CodeUpstreamUnavailable, Message: message, Cause: err}
+		timedOut = true
+	}
 	rec.OutputTokens = tokens.CountOutput(captured)
 	if err == nil && sinkErr != nil {
 		err = sinkErr
 	}
 	if err != nil {
 		ce := setRecordError(&rec, err)
-		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) || sinkErr != nil {
+		if !timedOut && (errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) || sinkErr != nil) {
 			rec.Status = "cancelled"
 		}
 		return ce
 	}
 	return nil
+}
+
+type chatWatchdog struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	activity chan struct{}
+	stopCh   chan struct{}
+	doneCh   chan struct{}
+	reasonCh chan string
+	finished atomic.Bool
+	once     sync.Once
+	reason   string
+}
+
+// startChatWatchdog bounds one upstream call by an overall deadline, a first-event (TTFB)
+// deadline, and an inactivity deadline reset whenever a stream event is emitted. Canceling
+// the derived context closes the provider's in-flight HTTP request/body read.
+func startChatWatchdog(parent context.Context) *chatWatchdog {
+	ctx, cancel := context.WithCancel(parent)
+	w := &chatWatchdog{
+		ctx: ctx, cancel: cancel,
+		activity: make(chan struct{}, 1),
+		stopCh:   make(chan struct{}),
+		doneCh:   make(chan struct{}),
+		reasonCh: make(chan string, 1),
+	}
+	go func() {
+		defer close(w.doneCh)
+		first := time.NewTimer(chatFirstEventTimeout)
+		firstC := first.C
+		total := time.NewTimer(chatTotalTimeout)
+		defer first.Stop()
+		defer total.Stop()
+		awaitingFirst := true
+		var idle *time.Timer
+		var idleC <-chan time.Time
+		stopIdle := func() {
+			if idle != nil && !idle.Stop() {
+				select {
+				case <-idle.C:
+				default:
+				}
+			}
+		}
+		defer stopIdle()
+		resetIdle := func() {
+			stopIdle()
+			if idle == nil {
+				idle = time.NewTimer(chatIdleTimeout)
+			} else {
+				idle.Reset(chatIdleTimeout)
+			}
+			idleC = idle.C
+		}
+		expire := func(reason string) {
+			if w.finished.Load() {
+				return
+			}
+			w.reasonCh <- reason
+			w.cancel()
+		}
+		for {
+			select {
+			case <-parent.Done():
+				return
+			case <-w.stopCh:
+				return
+			case <-w.activity:
+				if awaitingFirst {
+					awaitingFirst = false
+					firstC = nil
+					if !first.Stop() {
+						select {
+						case <-first.C:
+						default:
+						}
+					}
+				}
+				resetIdle()
+			case <-firstC:
+				expire("first_event")
+				return
+			case <-idleC:
+				expire("idle")
+				return
+			case <-total.C:
+				expire("total")
+				return
+			}
+		}
+	}()
+	return w
+}
+
+func (w *chatWatchdog) touch() {
+	select {
+	case w.activity <- struct{}{}:
+	default:
+	}
+}
+
+// stop ends the watchdog goroutine and returns the timeout reason, if it fired before the
+// provider returned. It is safe to call twice (once explicitly, once from defer).
+func (w *chatWatchdog) stop() string {
+	w.once.Do(func() {
+		w.finished.Store(true)
+		close(w.stopCh)
+		<-w.doneCh
+		select {
+		case w.reason = <-w.reasonCh:
+		default:
+		}
+		w.cancel()
+	})
+	return w.reason
 }
 
 func setRecordError(rec *usage.UsageRecord, err error) *core.Error {

@@ -717,8 +717,8 @@ func TestGatewayAnthropicTemperatureNormalizationInChat(t *testing.T) {
 			if seen.Temperature == nil || *seen.Temperature != tc.wantTemp {
 				t.Fatalf("provider temperature = %v, want %v", seen.Temperature, tc.wantTemp)
 			}
-			if seen.Reasoning == nil || seen.Reasoning.BudgetTokens != 100 {
-				t.Fatalf("provider reasoning = %+v", seen.Reasoning)
+			if seen.Reasoning == nil || seen.Reasoning.BudgetTokens != 0 || seen.Reasoning.Effort != "" {
+				t.Fatalf("non-reasoning model received reasoning metadata: %+v", seen.Reasoning)
 			}
 			recs := store.Records()
 			if len(recs) != 1 {
@@ -1235,6 +1235,14 @@ func TestGatewayValidateRequest(t *testing.T) {
 			req:  core.ChatRequest{MaxTokens: gwTestIntPtr(10), MaxCompletionTokens: gwTestIntPtr(20)},
 			want: core.CodeInvalidRequest,
 		},
+		{name: "zero max tokens", req: core.ChatRequest{MaxTokens: gwTestIntPtr(0)}, want: core.CodeInvalidRequest},
+		{name: "negative max tokens", req: core.ChatRequest{MaxTokens: gwTestIntPtr(-1)}, want: core.CodeInvalidRequest},
+		{name: "zero max completion tokens", req: core.ChatRequest{MaxCompletionTokens: gwTestIntPtr(0)}, want: core.CodeInvalidRequest},
+		{name: "negative top_p", req: core.ChatRequest{TopP: gwTestFloatPtr(-0.1)}, want: core.CodeInvalidRequest},
+		{name: "high top_p", req: core.ChatRequest{TopP: gwTestFloatPtr(1.5)}, want: core.CodeInvalidRequest},
+		{name: "zero top_k", req: core.ChatRequest{TopK: gwTestIntPtr(0)}, want: core.CodeInvalidRequest},
+		{name: "negative top_k", req: core.ChatRequest{TopK: gwTestIntPtr(-1)}, want: core.CodeInvalidRequest},
+		{name: "negative thinking budget", req: core.ChatRequest{Reasoning: &core.Reasoning{BudgetTokens: -1}}, want: core.CodeInvalidRequest},
 		{name: "n greater than one", req: core.ChatRequest{N: 2}, want: core.CodeUnsupported},
 		{
 			name: "too many stop sequences",
@@ -1490,5 +1498,154 @@ func TestGatewayStatusAndSetProviders(t *testing.T) {
 		t.Fatal("chat after clearing providers succeeded")
 	} else {
 		gwTestRequireCode(t, err, core.CodeNotFound)
+	}
+}
+
+func TestGatewayChatWatchdogTimeouts(t *testing.T) {
+	restoreTimeout := func(t *testing.T, firstEvent, idle, total time.Duration) {
+		t.Helper()
+		oldFirst, oldIdle, oldTotal := chatFirstEventTimeout, chatIdleTimeout, chatTotalTimeout
+		chatFirstEventTimeout, chatIdleTimeout, chatTotalTimeout = firstEvent, idle, total
+		t.Cleanup(func() {
+			chatFirstEventTimeout, chatIdleTimeout, chatTotalTimeout = oldFirst, oldIdle, oldTotal
+		})
+	}
+	setup := func(t *testing.T, chat func(context.Context, core.ChatRequest, core.EventSink) error) (*Service, *usage.Store) {
+		t.Helper()
+		dir := t.TempDir()
+		store := gwTestUsageStore(t, dir)
+		cfg, err := LoadConfig(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.Update(func(c *Config) error {
+			c.Providers["p"] = json.RawMessage(`{"enabled":true}`)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		p := &gwTestProvider{
+			meta: core.Meta{ID: "p"},
+			cat:  core.Catalog{Models: []core.Model{{ID: "m1", Name: "M1"}}},
+			chat: chat,
+		}
+		return NewService(cfg, store, map[string]core.Provider{"p": p}), store
+	}
+	req := core.ChatRequest{Model: "m1", Messages: gwTestUserMessage("hi")}
+	metaCtx := WithChatMeta(context.Background(), "openai", true)
+
+	t.Run("idle timeout is an upstream error, not cancelled", func(t *testing.T) {
+		restoreTimeout(t, 200*time.Millisecond, 40*time.Millisecond, 2*time.Second)
+		svc, store := setup(t, func(ctx context.Context, _ core.ChatRequest, emit core.EventSink) error {
+			if err := emit(core.StreamEvent{Kind: core.EventStart, MessageID: "m1"}); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		err := svc.Chat(metaCtx, "p", req, gwTestNoopSink)
+		ce := gwTestRequireCode(t, err, core.CodeUpstreamUnavailable)
+		if !strings.Contains(ce.Message, "idle timeout") {
+			t.Fatalf("timeout message = %q", ce.Message)
+		}
+		recs := store.Records()
+		if len(recs) != 1 || recs[0].Status != "error" || recs[0].HTTPStatus != 502 || recs[0].ErrorCode != string(core.CodeUpstreamUnavailable) {
+			t.Fatalf("usage record = %+v", recs)
+		}
+	})
+
+	t.Run("deltas reset the idle timer even when total elapsed exceeds it", func(t *testing.T) {
+		restoreTimeout(t, 200*time.Millisecond, time.Second, 4*time.Second)
+		svc, store := setup(t, func(_ context.Context, _ core.ChatRequest, emit core.EventSink) error {
+			if err := emit(core.StreamEvent{Kind: core.EventStart, MessageID: "m1"}); err != nil {
+				return err
+			}
+			for i := 0; i < 7; i++ {
+				time.Sleep(200 * time.Millisecond)
+				if err := emit(core.StreamEvent{Kind: core.EventTextDelta, Text: "x"}); err != nil {
+					return err
+				}
+			}
+			return emit(core.StreamEvent{Kind: core.EventFinish, FinishReason: core.FinishStop})
+		})
+		if err := svc.Chat(metaCtx, "p", req, gwTestNoopSink); err != nil {
+			t.Fatalf("Chat should survive when every gap is below the idle timeout: %v", err)
+		}
+		if recs := store.Records(); len(recs) != 1 || recs[0].Status != "ok" {
+			t.Fatalf("usage record = %+v", recs)
+		}
+	})
+
+	t.Run("overall timeout fires even when idle would not", func(t *testing.T) {
+		restoreTimeout(t, 5*time.Second, 5*time.Second, 50*time.Millisecond)
+		svc, store := setup(t, func(ctx context.Context, _ core.ChatRequest, emit core.EventSink) error {
+			if err := emit(core.StreamEvent{Kind: core.EventStart, MessageID: "m1"}); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		err := svc.Chat(metaCtx, "p", req, gwTestNoopSink)
+		ce := gwTestRequireCode(t, err, core.CodeUpstreamUnavailable)
+		if !strings.Contains(ce.Message, "request timeout") {
+			t.Fatalf("timeout message = %q", ce.Message)
+		}
+		if recs := store.Records(); len(recs) != 1 || recs[0].Status != "error" || recs[0].HTTPStatus != 502 {
+			t.Fatalf("usage record = %+v", recs)
+		}
+	})
+
+	t.Run("slow first event may exceed idle but stays below TTFB", func(t *testing.T) {
+		restoreTimeout(t, 200*time.Millisecond, 40*time.Millisecond, time.Second)
+		svc, _ := setup(t, func(_ context.Context, _ core.ChatRequest, emit core.EventSink) error {
+			time.Sleep(80 * time.Millisecond)
+			if err := emit(core.StreamEvent{Kind: core.EventStart, MessageID: "m1"}); err != nil {
+				return err
+			}
+			return emit(core.StreamEvent{Kind: core.EventFinish, FinishReason: core.FinishStop})
+		})
+		if err := svc.Chat(metaCtx, "p", req, gwTestNoopSink); err != nil {
+			t.Fatalf("first event before TTFB deadline should succeed: %v", err)
+		}
+	})
+
+	t.Run("first event timeout has its own classification", func(t *testing.T) {
+		restoreTimeout(t, 40*time.Millisecond, time.Second, 2*time.Second)
+		svc, store := setup(t, func(ctx context.Context, _ core.ChatRequest, _ core.EventSink) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		err := svc.Chat(metaCtx, "p", req, gwTestNoopSink)
+		ce := gwTestRequireCode(t, err, core.CodeUpstreamUnavailable)
+		if !strings.Contains(ce.Message, "first event timeout") {
+			t.Fatalf("timeout message = %q", ce.Message)
+		}
+		if recs := store.Records(); len(recs) != 1 || recs[0].Status != "error" || recs[0].HTTPStatus != 502 {
+			t.Fatalf("usage record = %+v", recs)
+		}
+	})
+}
+
+func TestStripUndeclaredEffortSeparatesBudgetSupportFromEffortList(t *testing.T) {
+	// Claude Code 等模型声明支持推理但不声明 effort 档位，Anthropic 预算通道仍必须保留。
+	req := core.ChatRequest{Reasoning: &core.Reasoning{BudgetTokens: 2048}}
+	stripUndeclaredEffort(&req, core.Model{Capabilities: core.ModelCapabilities{Reasoning: true, Tools: true}})
+	if req.Reasoning.Effort != "" || req.Reasoning.BudgetTokens != 2048 || len(req.Reasoning.AllowedEfforts) != 0 {
+		t.Fatalf("reasoning without efforts = %+v, want budget preserved", req.Reasoning)
+	}
+	// 声明了有限 effort 列表时预算仍保留给支持预算的方言，同时把允许列表带到 OpenAI 方言映射。
+	req = core.ChatRequest{Reasoning: &core.Reasoning{BudgetTokens: 1000}}
+	stripUndeclaredEffort(&req, core.Model{Capabilities: core.ModelCapabilities{
+		Reasoning: true, Efforts: []string{"medium", "ultra"},
+	}})
+	if req.Reasoning.Effort != "" || req.Reasoning.BudgetTokens != 1000 ||
+		len(req.Reasoning.AllowedEfforts) != 2 || req.Reasoning.AllowedEfforts[0] != "medium" {
+		t.Fatalf("reasoning with efforts = %+v", req.Reasoning)
+	}
+	// 完全不声明推理能力才同时清空预算与允许列表。
+	req = core.ChatRequest{Reasoning: &core.Reasoning{BudgetTokens: 1000, AllowedEfforts: []string{"high"}}}
+	stripUndeclaredEffort(&req, core.Model{Capabilities: core.ModelCapabilities{Reasoning: false}})
+	if req.Reasoning.BudgetTokens != 0 || req.Reasoning.Effort != "" || len(req.Reasoning.AllowedEfforts) != 0 {
+		t.Fatalf("non-reasoning model reasoning = %+v, want stripped", req.Reasoning)
 	}
 }

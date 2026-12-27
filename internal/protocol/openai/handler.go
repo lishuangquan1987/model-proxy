@@ -80,6 +80,7 @@ func (h *Handler) serveStream(w http.ResponseWriter, ctx context.Context, req co
 	events := make([]core.StreamEvent, 0, 16)
 	sse := newSSEWriter(w)
 	var writeErr error
+	finished := false
 
 	sink := func(e core.StreamEvent) error {
 		if writeErr != nil {
@@ -104,6 +105,9 @@ func (h *Handler) serveStream(w http.ResponseWriter, ctx context.Context, req co
 			writeErr = err
 			return err
 		}
+		if e.Kind == core.EventFinish {
+			finished = true
+		}
 		return nil
 	}
 
@@ -112,19 +116,12 @@ func (h *Handler) serveStream(w http.ResponseWriter, ctx context.Context, req co
 		// 写/Flush 失败已经回传给 provider；连接已不可写，不再尝试错误事件或 [DONE]。
 		return
 	}
-	if err != nil {
-		if !sse.started {
-			writeError(w, err)
-			return
+	writeUsage := func() error {
+		if !includeUsage {
+			return nil
 		}
-		_ = sse.writeChunk(errorEnvelope{Error: describeError(err)})
-		_ = sse.writeDone()
-		return
-	}
-
-	outputTokens := h.svc.CountOutput(events)
-	if includeUsage {
-		usageChunk := streamChunk{
+		outputTokens := h.svc.CountOutput(events)
+		return sse.writeChunk(streamChunk{
 			ID:      id,
 			Object:  "chat.completion.chunk",
 			Created: created,
@@ -135,10 +132,27 @@ func (h *Handler) serveStream(w http.ResponseWriter, ctx context.Context, req co
 				CompletionTokens: outputTokens,
 				TotalTokens:      inputTokens + outputTokens,
 			},
-		}
-		if err := sse.writeChunk(usageChunk); err != nil {
+		})
+	}
+	if err != nil {
+		if !sse.started {
+			writeError(w, err)
 			return
 		}
+		if finished {
+			// The client already received a terminal finish_reason; a later provider error
+			// must not append a contradictory error frame after a completed response.
+			_ = writeUsage()
+			_ = sse.writeDone()
+			return
+		}
+		_ = sse.writeChunk(errorEnvelope{Error: describeError(err)})
+		_ = sse.writeDone()
+		return
+	}
+
+	if err := writeUsage(); err != nil {
+		return
 	}
 	_ = sse.writeDone()
 }
@@ -561,6 +575,9 @@ func parseRequest(r *http.Request) (core.ChatRequest, bool, string, bool, error)
 		return core.ChatRequest{}, false, "", false, invalidRequestError("read request body: " + err.Error())
 	}
 	requestedModel := peekRequestedModel(data)
+	if !isJSONObject(data) {
+		return core.ChatRequest{}, false, requestedModel, false, invalidRequestError("request body must be a JSON object")
+	}
 
 	var body struct {
 		Model               json.RawMessage `json:"model"`
