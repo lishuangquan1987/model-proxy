@@ -50,19 +50,55 @@ func NewRouter(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service, p
 // 监听地址：桌面设置页可以把新的 host/port 持久化到配置，而运行中的监听要到重启后才变；
 // 状态接口不能把尚未绑定的新端口显示成“正在运行”。
 func NewRouterWithAddress(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service, providerIDs []string, boundHost string, boundPort int) *gin.Engine {
+	return NewRouterWithAddressAndAdmin(cfg, store, svc, providerIDs, boundHost, boundPort, nil)
+}
+
+// NewRouterWithAddressAndAdmin 与 NewRouterWithAddress 相同，并启用界面化 Provider 管理。
+// admin 为 nil 时保持只读路由（兼容旧测试/嵌入式调用）。
+func NewRouterWithAddressAndAdmin(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service, providerIDs []string, boundHost string, boundPort int, admin ProviderAdmin) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
-	ids := make(map[string]struct{}, len(providerIDs))
-	for _, id := range providerIDs {
-		ids[id] = struct{}{}
+	initialIDs := append([]string{}, providerIDs...)
+	if admin != nil {
+		// 启动时已加载的自定义实例仍可被删除；只有内置项是不可移除的固定路由。
+		fixed := make([]string, 0, len(initialIDs))
+		for _, id := range initialIDs {
+			if !admin.IsCustom(id) {
+				fixed = append(fixed, id)
+			}
+		}
+		initialIDs = fixed
 	}
-	available := append([]string{}, providerIDs...)
+	listIDs := func() []string {
+		out := append([]string(nil), initialIDs...)
+		seen := make(map[string]struct{}, len(out))
+		for _, id := range out {
+			seen[id] = struct{}{}
+		}
+		if admin != nil {
+			for _, id := range admin.DynamicIDs() {
+				if _, ok := seen[id]; !ok {
+					seen[id] = struct{}{}
+					out = append(out, id)
+				}
+			}
+		}
+		return out
+	}
+	known := func(id string) bool {
+		for _, candidate := range listIDs() {
+			if candidate == id {
+				return true
+			}
+		}
+		return false
+	}
 
 	r := gin.New()
 	// 鉴权先于请求体限制：未授权的请求不应触发读取大请求体。
-	r.Use(gin.Recovery(), authMiddleware(cfg, ids), bodyLimitMiddleware(ids))
+	r.Use(gin.Recovery(), authMiddleware(cfg), bodyLimitMiddleware())
 
 	r.GET("/healthz", healthzHandler)
-	r.GET("/api/state", stateHandler(cfg, store, svc, available, boundHost, boundPort))
+	r.GET("/api/state", stateHandler(cfg, store, svc, initialIDs, admin, boundHost, boundPort))
 	r.GET("/api/config", configGetHandler(cfg))
 	r.PUT("/api/config", configPutHandler(cfg, store))
 	r.GET("/api/logs", logsHandler(store))
@@ -71,23 +107,67 @@ func NewRouterWithAddress(cfg *gateway.ConfigStore, store *usage.Store, svc core
 	r.GET("/api/usage/export", usageExportHandler(store))
 	registerUpdatesRoutes(r)
 
-	for _, id := range available {
-		base := "/" + id + "/v1"
-		r.GET("/api/providers/"+id+"/models", providerModelsHandler(cfg, svc, id))
-		r.GET(base+"/models", modelsHandler(svc, id))
-		r.POST(base+"/chat/completions", ginHandler(openai.NewChatCompletionsHandler(svc, id)))
-		r.POST(base+"/messages", ginHandler(anthropic.NewMessagesHandler(svc, id)))
-		r.POST(base+"/messages/count_tokens", ginHandler(anthropic.NewCountTokensHandler(svc, id)))
+	// Provider ID 是动态路径参数：配置声明型 Provider 新增后无需重启即可使用同一组标准入口。
+	r.GET("/api/providers/:id/models", func(c *gin.Context) {
+		id := c.Param("id")
+		if !known(id) {
+			unknownRoute(c, listIDs())
+			return
+		}
+		providerModelsHandler(cfg, svc, id)(c)
+	})
+	r.GET("/:provider/v1/models", func(c *gin.Context) {
+		id := c.Param("provider")
+		if !known(id) {
+			unknownRoute(c, listIDs())
+			return
+		}
+		modelsHandler(svc, id)(c)
+	})
+	r.POST("/:provider/v1/chat/completions", func(c *gin.Context) {
+		id := c.Param("provider")
+		if !known(id) {
+			unknownRoute(c, listIDs())
+			return
+		}
+		ginHandler(openai.NewChatCompletionsHandler(svc, id))(c)
+	})
+	r.POST("/:provider/v1/messages", func(c *gin.Context) {
+		id := c.Param("provider")
+		if !known(id) {
+			unknownRoute(c, listIDs())
+			return
+		}
+		ginHandler(anthropic.NewMessagesHandler(svc, id))(c)
+	})
+	r.POST("/:provider/v1/messages/count_tokens", func(c *gin.Context) {
+		id := c.Param("provider")
+		if !known(id) {
+			unknownRoute(c, listIDs())
+			return
+		}
+		ginHandler(anthropic.NewCountTokensHandler(svc, id))(c)
+	})
+
+	if admin != nil {
+		r.GET("/api/providers/:id/definition", providerAdminDefinitionHandler(admin))
+		r.POST("/api/providers", providerAdminCreateHandler(admin))
+		r.PUT("/api/providers/:id", providerAdminUpdateHandler(admin))
+		r.DELETE("/api/providers/:id", providerAdminDeleteHandler(admin))
 	}
 
 	r.NoRoute(func(c *gin.Context) {
-		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{
-			"code":      string(core.CodeNotFound),
-			"message":   "unknown route",
-			"providers": available,
-		}})
+		unknownRoute(c, listIDs())
 	})
 	return r
+}
+
+func unknownRoute(c *gin.Context, providers []string) {
+	c.JSON(http.StatusNotFound, gin.H{"error": gin.H{
+		"code":      string(core.CodeNotFound),
+		"message":   "unknown route",
+		"providers": providers,
+	}})
 }
 
 // ginHandler 把只依赖 net/http 的协议适配器接入 Gin 路由。
@@ -105,20 +185,46 @@ func healthzHandler(c *gin.Context) {
 	})
 }
 
-func stateHandler(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service, providerIDs []string, boundHost string, boundPort int) gin.HandlerFunc {
+func stateHandler(cfg *gateway.ConfigStore, store *usage.Store, svc core.Service, providerIDs []string, admin ProviderAdmin, boundHost string, boundPort int) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		var dynamicIDs []string
+		if admin != nil {
+			dynamicIDs = admin.DynamicIDs()
+		}
 		cfgNow := cfg.Get()
+		ids := append([]string(nil), providerIDs...)
+		dynamicSet := make(map[string]struct{}, len(dynamicIDs))
+		if len(dynamicIDs) > 0 {
+			seen := make(map[string]struct{}, len(ids))
+			for _, id := range ids {
+				seen[id] = struct{}{}
+			}
+			for _, id := range dynamicIDs {
+				if _, configured := cfgNow.Providers[id]; !configured {
+					continue
+				}
+				dynamicSet[id] = struct{}{}
+				if _, ok := seen[id]; !ok {
+					seen[id] = struct{}{}
+					ids = append(ids, id)
+				}
+			}
+		}
 		today := time.Now().In(time.Local).Format(dateLayout)
 		sum := store.Aggregate(usage.Filter{From: today, To: today})
-		views := make([]gin.H, 0, len(providerIDs))
-		for _, id := range providerIDs {
+		views := make([]gin.H, 0, len(ids))
+		for _, id := range ids {
 			// Status 是只读内存快照；单个 provider 未构造（例如凭据/构造失败）时以零值展示，不能拖垮整个状态接口。
 			st, _ := svc.Status(c.Request.Context(), id)
-			views = append(views, gin.H{
+			view := gin.H{
 				"id":      id,
 				"enabled": gateway.CommonOf(cfgNow.Providers[id]).Enabled,
 				"status":  st,
-			})
+			}
+			if _, ok := dynamicSet[id]; ok {
+				view["custom"] = true
+			}
+			views = append(views, view)
 		}
 		c.JSON(http.StatusOK, gin.H{
 			"gateway": gin.H{
@@ -686,11 +792,11 @@ func writeAPIError(c *gin.Context, err error) {
 //   - 数据面 /{provider}/v1/* 且该 provider 配置了 apiKey 时，用 provider key 覆盖 server.apiKey（其他路径不受影响）；
 //   - 否则使用 server.apiKey；
 //   - 有效 key 非空时只校验 key、不再校验 Host；有效 key 为空时仅允许回环 Host。
-func authMiddleware(cfg *gateway.ConfigStore, providerIDs map[string]struct{}) gin.HandlerFunc {
+func authMiddleware(cfg *gateway.ConfigStore) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		current := cfg.Get()
 		key := current.Server.APIKey
-		if providerID := providerIDFromPath(c.Request.URL.Path, providerIDs); providerID != "" {
+		if providerID := providerIDFromPath(c.Request.URL.Path); providerID != "" {
 			if override := gateway.CommonOf(current.Providers[providerID]).APIKey; override != "" {
 				key = override
 			}
@@ -725,13 +831,15 @@ func authMiddleware(cfg *gateway.ConfigStore, providerIDs map[string]struct{}) g
 }
 
 // bodyLimitMiddleware 为数据面与 PUT /api/config 包装 MaxBytesReader；协议层会把读取超限映射为 400 invalid_request。
-func bodyLimitMiddleware(providerIDs map[string]struct{}) gin.HandlerFunc {
+func bodyLimitMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var limit int64
 		switch {
-		case providerIDFromPath(c.Request.URL.Path, providerIDs) != "":
+		case providerIDFromPath(c.Request.URL.Path) != "":
 			limit = maxDataPlaneBodyBytes
-		case c.Request.Method == http.MethodPut && c.Request.URL.Path == "/api/config":
+		case c.Request.Method == http.MethodPut && c.Request.URL.Path == "/api/config",
+			c.Request.Method == http.MethodPost && c.Request.URL.Path == "/api/providers",
+			c.Request.Method == http.MethodPut && strings.HasPrefix(c.Request.URL.Path, "/api/providers/"):
 			limit = maxConfigBodyBytes
 		}
 		if limit > 0 && c.Request.Body != nil {
@@ -741,13 +849,10 @@ func bodyLimitMiddleware(providerIDs map[string]struct{}) gin.HandlerFunc {
 	}
 }
 
-// providerIDFromPath 提取 /{provider}/v1/... 中已注册的 provider id；不是数据面路径时返回空串。
-func providerIDFromPath(path string, providerIDs map[string]struct{}) string {
+// providerIDFromPath 提取 /{provider}/v1/... 中的 provider id；是否已注册由调用方/路由决定。
+func providerIDFromPath(path string) string {
 	parts := strings.SplitN(strings.TrimPrefix(path, "/"), "/", 3)
 	if len(parts) < 2 || parts[1] != "v1" {
-		return ""
-	}
-	if _, ok := providerIDs[parts[0]]; !ok {
 		return ""
 	}
 	return parts[0]

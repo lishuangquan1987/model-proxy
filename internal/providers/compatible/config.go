@@ -38,7 +38,7 @@ type source struct {
 }
 
 func (s *source) ConfigFields() []core.ConfigField {
-	// 结构化的上游 config 由一个实例整体管理；应用内表单与管理 API 属于后续增量。
+	// 结构化的上游 config 由一个实例整体管理，界面表单走 /api/providers 而不是通用 config 字段接口。
 	return nil
 }
 
@@ -74,7 +74,7 @@ func (s *source) GetConfig() json.RawMessage {
 func (s *source) SetConfig(context.Context, json.RawMessage) error {
 	return &core.Error{
 		Code:    core.CodeUnsupported,
-		Message: "请修改 config.json 中对应 provider 的 config 块后重启；应用内管理 API 为后续增量",
+		Message: "请在桌面 Provider 详情/编辑表单或 /api/providers 管理端点修改该上游配置",
 	}
 }
 

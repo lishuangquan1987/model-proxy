@@ -78,6 +78,7 @@ func (a *App) overviewPage(t *mgo.Theme) {
 	mgo.Row().Style(style.Width(style.Fill), style.Gap(t.Space(2)), style.Align(style.Center)).Children(func() {
 		ant.Title("概览", ant.H3)
 		mgo.Box().Style(style.Grow(1))
+		ant.Button("添加 Provider", ant.OnClick(a.startCreateProvider))
 		ant.Button("刷新状态", ant.ButtonIcon(ant.Reload), ant.OnClick(a.refreshState))
 	})
 	hint("网关、Provider 状态与今日本地 token 统计；状态每 2 秒自动刷新。")
@@ -379,6 +380,9 @@ func (a *App) providerPage(t *mgo.Theme) {
 						ant.Tag("已禁用")
 					}
 					providerStatusTag(p)
+					if p.Custom {
+						ant.Button("编辑配置", ant.ButtonText(), ant.OnClick(func() { a.startEditProvider(p.ID) }))
+					}
 				})
 				ant.Tabs(a.providerTab, []ant.TabItem{ant.Tab("概览"), ant.Tab("模型"), ant.Tab("接入")},
 					ant.TabsSize(ant.Small), ant.TabsOnChange(func(tab int) {
@@ -416,11 +420,15 @@ func (a *App) providerOverview(p providerState, t *mgo.Theme) {
 		ant.Descriptions(items, ant.DescriptionsColumns(2))
 	})
 	ant.Card("接入地址", func() {
-		a.copyRow("OpenAI base URL", a.openaiBaseURL(p.ID), t)
-		a.copyRow("Anthropic base URL", a.anthropicBaseURL(p.ID), t)
+		a.copyAddressRows("OpenAI base URL", a.openaiBaseURLs(p.ID), t)
+		a.copyAddressRows("Anthropic base URL", a.anthropicBaseURLs(p.ID), t)
 		hint("仅本机回环监听、未设置网关访问令牌且该 Provider 未配置专属 apiKey 时免鉴权；新配置默认监听 0.0.0.0 并生成访问令牌，请在“设置 → 网关”复制并在数据面请求中携带。")
 	})
-	ant.Paragraph("当前只读展示 Provider 状态与模型目录；启停与 Provider 配置管理尚未接入本桌面版本。", ant.TextSecondary())
+	if p.Custom {
+		ant.Paragraph("这是自定义上游 Provider，可在页面右上角“编辑配置”中修改上游地址、协议、API Key 与模型，或删除该 Provider。", ant.TextSecondary())
+	} else {
+		ant.Paragraph("内置 Provider 为只读展示；自定义上游 Provider 可点击右上角“编辑配置”修改，或在概览页/侧栏点击“添加 Provider”新增。", ant.TextSecondary())
+	}
 }
 
 func (a *App) providerAccess(p providerState) {
@@ -435,15 +443,17 @@ func (a *App) providerAccess(p providerState) {
 		authValue = "<网关访问令牌>"
 	}
 	ant.Card("接入片段", func() {
-		a.copyRow("OpenAI base URL", a.openaiBaseURL(p.ID), t)
-		a.copyRow("Anthropic / Claude Code base URL", a.anthropicBaseURL(p.ID), t)
-		a.copyRow("Claude Code 环境变量", "ANTHROPIC_BASE_URL="+a.anthropicBaseURL(p.ID)+"\nANTHROPIC_AUTH_TOKEN="+authValue, t)
+		a.copyAddressRows("OpenAI base URL", a.openaiBaseURLs(p.ID), t)
+		a.copyAddressRows("Anthropic / Claude Code base URL", a.anthropicBaseURLs(p.ID), t)
+		for _, baseURL := range a.anthropicBaseURLs(p.ID) {
+			a.copyRow("Claude Code 环境变量", "ANTHROPIC_BASE_URL="+baseURL+"\nANTHROPIC_AUTH_TOKEN="+authValue, t)
+		}
 		if providerKeyUsed {
 			ant.Paragraph("该 Provider 已配置专属 apiKey，它优先于网关访问令牌：OpenAI SDK 的 api_key 与 Claude Code 的 ANTHROPIC_AUTH_TOKEN 都填该专属 key。片段中的占位符需要手动替换，界面不回显真实密钥。")
 			hint("请从对应 Provider 的配置文件复制其 apiKey 并替换占位符。即使同时设置了网关访问令牌，该 Provider 的数据面请求仍以专属 apiKey 为准。")
 		} else if tokenUsed {
 			ant.Paragraph("已设置访问令牌：OpenAI SDK 的 api_key 与 Claude Code 的 ANTHROPIC_AUTH_TOKEN 都使用网关访问令牌（在“设置 → 网关”点击“复制访问令牌”，替换片段中的 <网关访问令牌>）。不能用 sk-local 等任意占位符。")
-			hint("界面只显示占位符，不回显真实令牌。片段使用本机控制面地址；从其他主机访问时请把 127.0.0.1 换为运行 Model Proxy 的局域网 IP，并在数据面请求中携带令牌。")
+			hint("界面只显示占位符，不回显真实令牌。接入地址按当前监听地址列出本机可用 IP；从其他主机访问时请使用对应局域网地址并在数据面请求中携带令牌。")
 		} else {
 			ant.Paragraph("未设置网关访问令牌：OpenAI SDK 的 api_key 与 Claude Code 的 ANTHROPIC_AUTH_TOKEN 可填任意非空占位符（如 sk-local）；从其他主机访问时仍需配置网关访问令牌或专属 apiKey。")
 			hint("仅本机回环监听、未设置网关访问令牌且该 Provider 未配置专属 apiKey 时免鉴权；以上片段不含任何真实凭据。")
@@ -458,12 +468,10 @@ func fallback(s, d string) string {
 	return s
 }
 
-func (a *App) openaiBaseURL(providerID string) string {
-	return a.opts.BaseURL + "/" + providerID + "/v1"
-}
-
-func (a *App) anthropicBaseURL(providerID string) string {
-	return a.opts.BaseURL + "/" + providerID
+func (a *App) copyAddressRows(label string, values []string, t *mgo.Theme) {
+	for _, value := range values {
+		a.copyRow(label, value, t)
+	}
 }
 
 func (a *App) copyRow(label, value string, t *mgo.Theme) {

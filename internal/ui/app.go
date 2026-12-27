@@ -22,11 +22,12 @@ import (
 )
 
 const (
-	pageOverview = "overview"
-	pageUsage    = "usage"
-	pageLogs     = "logs"
-	pageSettings = "settings"
-	pageProvider = "provider"
+	pageOverview     = "overview"
+	pageUsage        = "usage"
+	pageLogs         = "logs"
+	pageSettings     = "settings"
+	pageProvider     = "provider"
+	pageProviderEdit = "provider-edit"
 
 	pollInterval = 2 * time.Second
 )
@@ -58,6 +59,7 @@ type providerState struct {
 	ID      string      `json:"id"`
 	Enabled bool        `json:"enabled"`
 	Status  core.Status `json:"status"`
+	Custom  bool        `json:"custom,omitempty"`
 }
 
 type todayMetrics struct {
@@ -97,6 +99,11 @@ type App struct {
 	state       stateView
 	stateLoaded bool
 	stateErr    string
+
+	providerEdit       *providerEditForm
+	providerEditRev    *mgo.Signal[int]
+	providerEditGen    int
+	providerDeleteOpen *mgo.Signal[bool]
 
 	usageRev     *mgo.Signal[int]
 	usageRange   *mgo.Signal[int]
@@ -148,28 +155,30 @@ func NewApp(opts Options) *App {
 		cfg.UI.Theme = "system"
 	}
 	a := &App{
-		opts:          opts,
-		client:        newAPIClient(opts.BaseURL, opts.Token),
-		page:          mgo.NewSignal(pageOverview),
-		providerID:    mgo.NewSignal(""),
-		providerTab:   mgo.NewSignal(0),
-		stateRev:      mgo.NewSignal(0),
-		usageRev:      mgo.NewSignal(0),
-		usageRange:    mgo.NewSignal(1),
-		logsRev:       mgo.NewSignal(0),
-		modelsRev:     mgo.NewSignal(0),
-		config:        cfg,
-		configRev:     mgo.NewSignal(0),
-		themeMode:     cfg.UI.Theme,
-		themeSeg:      mgo.NewSignal(themeIndex(cfg.UI.Theme)),
-		themeRev:      mgo.NewSignal(0),
-		hostEdit:      mgo.NewSignal(cfg.Server.Host),
-		portEdit:      mgo.NewSignal(float64(cfg.Server.Port)),
-		apiKeyEdit:    mgo.NewSignal(""),
-		usageEnabled:  mgo.NewSignal(cfg.Usage.Enabled),
-		retentionEdit: mgo.NewSignal(float64(cfg.Usage.RetentionDays)),
-		debugDetails:  mgo.NewSignal(cfg.Usage.DebugDetails),
-		clearOpen:     mgo.NewSignal(false),
+		opts:               opts,
+		client:             newAPIClient(opts.BaseURL, opts.Token),
+		page:               mgo.NewSignal(pageOverview),
+		providerID:         mgo.NewSignal(""),
+		providerTab:        mgo.NewSignal(0),
+		stateRev:           mgo.NewSignal(0),
+		providerEditRev:    mgo.NewSignal(0),
+		providerDeleteOpen: mgo.NewSignal(false),
+		usageRev:           mgo.NewSignal(0),
+		usageRange:         mgo.NewSignal(1),
+		logsRev:            mgo.NewSignal(0),
+		modelsRev:          mgo.NewSignal(0),
+		config:             cfg,
+		configRev:          mgo.NewSignal(0),
+		themeMode:          cfg.UI.Theme,
+		themeSeg:           mgo.NewSignal(themeIndex(cfg.UI.Theme)),
+		themeRev:           mgo.NewSignal(0),
+		hostEdit:           mgo.NewSignal(cfg.Server.Host),
+		portEdit:           mgo.NewSignal(float64(cfg.Server.Port)),
+		apiKeyEdit:         mgo.NewSignal(""),
+		usageEnabled:       mgo.NewSignal(cfg.Usage.Enabled),
+		retentionEdit:      mgo.NewSignal(float64(cfg.Usage.RetentionDays)),
+		debugDetails:       mgo.NewSignal(cfg.Usage.DebugDetails),
+		clearOpen:          mgo.NewSignal(false),
 	}
 	return a
 }
@@ -288,6 +297,12 @@ func (a *App) refreshState() {
 
 // navigate 切换主页面；统计/日志进入时拉取最新数据（状态由 2s 轮询刷新）。
 func (a *App) navigate(page string) {
+	if page != pageProviderEdit && a.blockProviderEditWhileSaving() {
+		return
+	}
+	if page != pageProviderEdit {
+		a.clearProviderEdit()
+	}
 	if page != pageProvider && a.page.Peek() == pageProvider {
 		a.resetProviderModels()
 	}
@@ -301,6 +316,10 @@ func (a *App) navigate(page string) {
 }
 
 func (a *App) openProvider(id string) {
+	if a.blockProviderEditWhileSaving() {
+		return
+	}
+	a.clearProviderEdit()
 	a.resetProviderModels()
 	a.providerID.Set(id)
 	a.providerTab.Set(0)

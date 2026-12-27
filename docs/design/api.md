@@ -16,8 +16,12 @@
 | --- | --- | --- | --- |
 | GET | `/api/state` | — | `StateView`（UI 2s 轮询） |
 | GET | `/api/config` | — | 主配置（`apiKey` 脱敏） |
-| PUT | `/api/config` | 主配置 JSON（部分字段） | 按当前热生效矩阵应用并返回最新配置。当前实现应用 `server`、`usage` 与 `ui.theme`：`server.host/port` 只校验并原子持久化，运行中不重绑监听、保存时不尝试 bind，需重启生效；`/api/state` 的 `gateway.host/port` 始终报告当前实际绑定地址。`usage.retentionDays` 写入 Store 内存值，下一次 Reload/跨日维护生效；`ui.theme` 仅接受 `system|light|dark`，非法值 400 且不改配置。`ui.autoCheckUpdates` 是保留字段（PUT 忽略；实际自动检查偏好由 MyGo updater 插件的 `updater.json` 管理，见 [软件更新](updates.md) §9）；`providers`/`models` 由各自管理端点负责（当前只读模型列表已实现，其余管理写端点仍为后续），本端点静默忽略并返回当前实际值，不会把脱敏的 `"****"` 写回真实 key |
+| PUT | `/api/config` | 主配置 JSON（部分字段） | 按当前热生效矩阵应用并返回最新配置。当前实现应用 `server`、`usage` 与 `ui.theme`：`server.host/port` 只校验并原子持久化，运行中不重绑监听、保存时不尝试 bind，需重启生效；`/api/state` 的 `gateway.host/port` 始终报告当前实际绑定地址。`usage.retentionDays` 写入 Store 内存值，下一次 Reload/跨日维护生效；`ui.theme` 仅接受 `system|light|dark`，非法值 400 且不改配置。`ui.autoCheckUpdates` 是保留字段（PUT 忽略；实际自动检查偏好由 MyGo updater 插件的 `updater.json` 管理，见 [软件更新](updates.md) §9）；`providers`/`models` 由各自管理端点负责（已实现只读模型列表与配置声明型实例的 `/api/providers` 新增/编辑/删除/`definition`；内置 Provider 启停、模型刷新/别名写等其余端点仍未实现），本端点静默忽略并返回当前实际值，不会把脱敏的 `"****"` 写回真实 key |
 | GET | `/api/providers` | — | `[]ProviderView` |
+| POST | `/api/providers` | `{"id","type","enabled","config":{baseURL,apiKey,auth,models}}` | **2026-12-27 已实现**：新增配置声明型 Provider（`type` 为 `openai-completions`/`anthropic-messages`/`responses`）；完整校验后原子写配置并即时替换运行时实例，201 `{"id":"..."}`；非法定义 400 `invalid_request` |
+| GET | `/api/providers/{id}/definition` | — | **2026-12-27 已实现**：仅配置声明型实例；返回 `{id,type,enabled,config,hasApiKey}`，`config.apiKey` 非空固定 `"****"`；内置/不存在分别 400 `unsupported`/404 |
+| PUT | `/api/providers/{id}` | 同 POST（路径 ID 为准，不可改名） | **2026-12-27 已实现**：API Key 留空/`""`/`"****"` 保留原值，`"__clear__"` 清空；验证并立刻重建实例，200 `{"id":"..."}` |
+| DELETE | `/api/providers/{id}` | — | **2026-12-27 已实现**：删除配置声明型实例与 `models.<id>` 策略，立即撤销路由，200 `{"id":"...","deleted":true}`；内置保护 400 `unsupported` |
 | PATCH | `/api/providers/{id}` | `{"enabled":bool}` | 最新 `ProviderView`；禁用走 10s draining，先返回 `stopping:true` |
 | GET | `/api/providers/{id}/models` | — | 已实现（只读）；调用 `Service.Catalog` 返回当前可见目录（已应用禁用/别名过滤）、禁用/别名策略、来源与读取时间；未知 provider 走既有 404；受鉴权中间件保护 |
 | PATCH | `/api/providers/{id}/models` | `{"disabled":[...],"aliases":{...}}` | 校验别名循环/冲突后原子写入并即时生效，返回最新 `ProviderModelsView` |
@@ -36,6 +40,15 @@
 | GET | `/api/updates` | — | `UpdatesView`（M4 启用） |
 | POST | `/api/updates/check` | — | 触发一次更新检查，返回 `UpdatesView`（M4 启用） |
 | GET | `/healthz` | — | `200 {"status":"ok","version":"<semver>","time":"<RFC3339>"}`，仅进程存活即 200，鉴权策略同上 |
+
+2026-12-27 实现注记：`/api/state` 的 Provider 项对配置声明型实例多一个 `"custom":true` 标记（内置实例省略）；
+数据面与管理模型路由改为 `/:provider/v1/*`、`/api/providers/:id/models` 动态参数路由，但会先按已注册
+Provider 列表检查，未知 ID 仍返回与 `NoRoute` 相同的 404 `unknown route`（`providers` 列出当前可用 ID）。
+`POST /api/providers` 与 `PUT /api/providers/{id}` 请求体上限 1 MiB，超限返回 413 `invalid_request`
+（与 `/api/config` 一致）；管理 API 始终使用网关令牌，不能用新建 Provider 的上游 `config.apiKey` 代替。
+保存或删除自定义实例后，旧运行时实例退出路由表并保留 10s 宽限期再关闭，以便在途请求完成。
+`/api/config` 的 provider 写语义没有改变；配置声明型实例的界面化修改走上述 `/api/providers` 端点。
+`GET /api/providers` 等表中其余未标“已实现”的端点仍未实现；当前 Provider 列表由 `/api/state` 提供。
 
 ## 3. 主要数据结构
 
@@ -71,6 +84,7 @@ type ProviderView struct {
 	Candidates  []discovery.Candidate `json:"candidates"`  // 含 Paths，不含 token
 	Status      core.Status           `json:"status"`
 	Stopping    bool                  `json:"stopping"`
+	Custom      bool                  `json:"custom,omitempty"` // 配置声明型 Provider（可从界面编辑/删除）
 }
 
 type ProviderModelsView struct {

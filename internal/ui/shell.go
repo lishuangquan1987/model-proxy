@@ -157,6 +157,7 @@ func (a *App) sidebar(t *mgo.Theme) {
 				a.providerRow(p, t)
 			}
 		})
+		ant.Button("添加 Provider", ant.ButtonText(), ant.Block(), ant.OnClick(a.startCreateProvider))
 		mgo.Box().Style(style.Grow(1))
 		mgo.Divider()
 		a.navButton(pageSettings, "设置", ant.Setting, t)
@@ -221,6 +222,8 @@ func (a *App) pageView(page string, t *mgo.Theme) {
 					a.logsPage(t)
 				case pageSettings:
 					a.settingsPage(t)
+				case pageProviderEdit:
+					a.providerEditPage(t)
 				default:
 					a.overviewPage(t)
 				}

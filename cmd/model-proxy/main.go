@@ -21,6 +21,7 @@ import (
 
 	"github.com/lishuangquan/model-proxy/internal/core"
 	"github.com/lishuangquan/model-proxy/internal/gateway"
+	"github.com/lishuangquan/model-proxy/internal/provideradmin"
 	"github.com/lishuangquan/model-proxy/internal/providers"
 	"github.com/lishuangquan/model-proxy/internal/providers/claudecode"
 	"github.com/lishuangquan/model-proxy/internal/providers/codex"
@@ -120,6 +121,7 @@ type appRuntime struct {
 	warmCancel context.CancelFunc
 	warmWG     *sync.WaitGroup
 	active     *activeRequests
+	admin      *provideradmin.Manager
 }
 
 // activeRequests tracks in-flight HTTP handlers so a forced shutdown can wait for them
@@ -375,7 +377,8 @@ func setupRuntime(opts cliOptions) (*appRuntime, error) {
 	}
 
 	svc := gateway.NewService(cfg, store, prov)
-	router := server.NewRouterWithAddress(cfg, store, svc, providerIDs, normalizedHost, listenPort)
+	admin := provideradmin.NewManager(cfg, svc, client, opts.dataDir, builtinIDs, drivers, prov)
+	router := server.NewRouterWithAddressAndAdmin(cfg, store, svc, providerIDs, normalizedHost, listenPort, admin)
 	active := &activeRequests{}
 	srv := &http.Server{
 		Addr:    addr,
@@ -405,6 +408,7 @@ func setupRuntime(opts cliOptions) (*appRuntime, error) {
 		warmCancel: warmCancel,
 		warmWG:     warmWG,
 		active:     active,
+		admin:      admin,
 	}, nil
 }
 
@@ -465,7 +469,14 @@ func (rt *appRuntime) closeProvidersIfSafe(handlersDone, warmDone bool) {
 		slog.Warn("provider warmup workers did not stop within timeout; skipping provider close")
 		return
 	}
-	closeProviders(rt.prov)
+	closeProviders(rt.providersToClose())
+}
+
+func (rt *appRuntime) providersToClose() map[string]core.Provider {
+	if rt.admin != nil {
+		return rt.admin.Snapshot()
+	}
+	return rt.prov
 }
 
 func waitGroupTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
