@@ -588,11 +588,15 @@ func loadAuthFromSources(ctx context.Context, snap authLoadSnapshot, path string
 }
 
 // commitLoaded 在提交锁内核对 generation 与配置，再替换内存；仅实质凭据变化才递增 generation。
+// 已关闭的 store 不再提交迟到的 Load 结果（关闭后仍可能有一个在途 Load 完成）。
 func (s *AuthStore) commitLoaded(snap authLoadSnapshot, result *loadedAuthResult) bool {
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
 	if s.generation != snap.generation || s.authFile != snap.authFile || s.cacheDir != snap.cacheDir || s.electronBin != snap.electronBin {
 		return false
 	}
@@ -612,6 +616,10 @@ func (s *AuthStore) commitLoaded(snap authLoadSnapshot, result *loadedAuthResult
 func (s *AuthStore) Load(ctx context.Context) (*Auth, error) {
 	for attempt := 0; attempt < 3; attempt++ {
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, &core.Error{Code: core.CodeProviderDisabled, Message: "provider closed"}
+		}
 		fresh := s.cache != nil && s.cache.AccessToken != "" && time.Now().UnixMilli() < s.cache.ExpiresAt-5*60*1000
 		// 手动注入且未配置 authFile 的 fresh 缓存没有来源文件可核对，保持计划中的快速路径
 		// （Task 7 测试这样注入）。显式 authFile 仍必须按 override 优先级重新读取。

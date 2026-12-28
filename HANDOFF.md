@@ -866,3 +866,7 @@ git diff --check
 
 ### 22.4 变更文件
 `internal/providers/workbuddy/{auth.go,provider.go,upstream.go,close_refresh_test.go,upstream_task7_test.go}`、`internal/provideradmin/{manager.go,manager_test.go}`、`internal/server/{server.go,server_test.go}`、`docs/design/api.md`、`HANDOFF.md`。
+
+### 22.5 复审复核跟进（b7dff05 → 后续提交）
+- final-review-core 复核 b7dff05 通过（provideradmin 大小写变体模型扩展保留修复确认关闭，指定用例 `-count=10` 与全包通过）。
+- final-review-runtime 复核 b7dff05：原 P2（刷新提交）与 2 项 P3（重叠 secret、internal 文案）均确认关闭；指出 1 项新 P3：`AuthStore.commitLoaded` 无 `closed` 门控，关闭后迟到的 `Load` 可能写回凭据。已修：`commitLoaded` 在持有 `commitMu`/`mu` 后先判 `closed` 返回 false；`Load` 循环顶部 closed 直接返回 `provider_disabled`；新增 `TestClosedAuthStoreRejectsLateLoadCommit`。全包 `workbuddy` 测试通过，`go vet` 与 `gofmt`（LF 规范化）通过。

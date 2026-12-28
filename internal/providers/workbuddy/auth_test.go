@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lishuangquan/model-proxy/internal/core"
 )
 
 type authTestEnv struct {
@@ -1343,6 +1345,39 @@ func TestRefreshWithoutRefreshToken(t *testing.T) {
 	store := &AuthStore{cache: &Auth{AccessToken: "synthetic-access"}}
 	if _, err := store.Refresh(context.Background()); err == nil {
 		t.Fatal("Refresh without refreshToken should fail")
+	}
+}
+
+// Close 之后迟到的 Load 不得提交凭据（commitLoaded 门控），Load/Refresh 直接返回 provider_disabled。
+func TestClosedAuthStoreRejectsLateLoadCommit(t *testing.T) {
+	store := &AuthStore{cache: &Auth{AccessToken: "old-access", RefreshToken: "old-refresh"}}
+	snap := authLoadSnapshot{cache: store.cache}
+	result := &loadedAuthResult{auth: &Auth{AccessToken: "late-access", RefreshToken: "late-refresh"}}
+	store.Close()
+	if store.commitLoaded(snap, result) {
+		t.Fatal("commitLoaded succeeded after Close")
+	}
+	store.mu.Lock()
+	got := store.cache
+	store.mu.Unlock()
+	if got == nil || got.AccessToken != "old-access" {
+		t.Fatalf("cache changed after closed commitLoaded: %+v", got)
+	}
+	if _, err := store.Load(context.Background()); err == nil {
+		t.Fatal("Load on closed store should fail")
+	} else {
+		var ce *core.Error
+		if !errors.As(err, &ce) || ce.Code != core.CodeProviderDisabled {
+			t.Fatalf("Load on closed store = %v, want provider_disabled", err)
+		}
+	}
+	if _, err := store.Refresh(context.Background()); err == nil {
+		t.Fatal("Refresh on closed store should fail")
+	} else {
+		var ce *core.Error
+		if !errors.As(err, &ce) || ce.Code != core.CodeProviderDisabled {
+			t.Fatalf("Refresh on closed store = %v, want provider_disabled", err)
+		}
 	}
 }
 
