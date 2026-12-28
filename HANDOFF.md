@@ -843,3 +843,26 @@ git diff --check
 ### 21.4 第二轮复审（待进行）
 - 下一步：对修复后的区域启动新一轮无上下文独立只读审查（重点：gateway 别名语义、provideradmin 写回/大小写/保留 ID、workbuddy 生命周期、updates 代理/probeSpeed、UI 草稿与 hasRouteAPIKey、usage 代码路径、server flush/鉴权），逐条核实并处理；复审通过后提交推送。
 - 已知残留（未在本次修复，沿 HANDOFF §19.7/§19.8/§20.4 留档）：10s 宽限仍不主动 cancel 在途流、内置 Provider 启停/模型策略编辑未实现、退休实例不在 shutdown Snapshot、`/api/state` DynamicIDs 与 cfg.Get 非同锁、`usage.retentionDays` Store 写入窄并发窗、provider panic 记 ok/200、`-race` 不可用、真实 CUA/E2E 未做等。
+
+## 22. 第三轮续作交接（2026-12-28：独立终审与复审问题修复）
+
+> 状态：对提交 `8ddf35a` 启动两位新的独立只读终审者（task-14/task-15）：final-review-core 通过（无 P0/P1，3 项 P3 经核实 2 项不成立、1 项为极端手写配置下的模型扩展保留边界，已修）；final-review-runtime 初判不通过（1 项 P2 + 2 项 P3，均已核实属实并修复）。
+
+### 22.1 终审发现与修复
+- **P2 WorkBuddy 关闭后的刷新仍提交凭据**（`auth.go`/`provider.go`）：`Close` 只置 Provider 的 `closed`/取消 Provider 级 lifecycleCtx，但 `AuthStore.runRefreshFlight` 用 `context.WithoutCancel(callerCtx)` 独立执行，`commitRefresh` 无关闭门控，刷新结果仍写缓存/内存。修复：`AuthStore` 增加 `closed` + `lifecycleCtx/lifecycleCancel`；`Provider.New` 把 Provider 生命周期 context 注入 auth store；`AuthStore.Close`（持 `commitMu` 置位）取消在途刷新并拒绝后续提交（两处提交门控均检查 `closed`，返回 `provider_disabled`）；`AuthStore.Refresh`/`Provider.Refresh` 关闭后直接返回 `provider_disabled` 不再发新请求；`provider.Close` 调用 `auth.Close`。`close_refresh_test.go` 重写：用 `New(...)` 构造、断言刷新请求被取消（服务端 `r.Context().Done`）、2s 内结束、无凭据提交、关闭后 Refresh 返回 `provider_disabled` 且零新请求。
+- **P3 裸 token 脱敏重叠/短串**（`upstream.go` `sanitizeSummary`）：`ReplaceAll` 顺序依赖 secrets 顺序，`{"token","token-extra"}` 会留下 `-extra` 后缀。修复：按 secret 长度降序稳定排序后替换（长串优先），补前缀重叠回归测试。
+- **P3 internal 500 文案**（`server.go` `normalizeCoreError`）：`core.Error{Code: CodeInternal}` 与未知码此前仍透传 message；现管理 API 所有 internal/未知码 500 统一固定 `internal server error`，补测试 `TestInternalCoreErrorUsesFixedMessage` 与文档 api.md。
+- **P3 手写大小写变体旧模型/旧 models 键导致扩展字段丢失**（`provideradmin/manager.go`）：`mergeModelExtras` 取旧模型 id 现大小写不敏感（精确 `id` 优先，否则按排序取首个变体）；`encodeDefinition` 对 `models` 大小写变体确定选择（精确小写优先，其余排序取首个）并清理变体；补 `TestEncodeDefinitionKeepsModelExtrasWithCaseVariantKeys`。
+
+### 22.2 已核实不成立的终审意见（说明理由）
+- `ValidListenHost("fe80::1%eth0 ")` 返回 true：函数首行 `strings.TrimSpace` 规范化了首尾空白，PUT/CLI 保存的也是 trim 后的值；内部空白会被拒，不是缺陷。
+- `foldField` 多字节 Unicode 大小写变体/`DecodeDefinition` 的 `Config` 错误：以 `{"TYPE":...}`、`{"Type":...,"CONFIG":...}` 等实测 `DecodeDefinition` 返回正确的 type 与 config；多非小写变体并存返回歧义错误（已有测试）；未复现。
+- `provideradmin` 歧义配置（`TYPE`+`Type`）`Update` 仍成功：实测 `Update` 返回 `ambiguous case-variant keys "TYPE" and "Type"` 错误；`Definition` 同样报错；`DynamicIDs`/`IsCustom` 视为非自定义（未认领），不破坏运行实例。
+
+### 22.3 验证
+- `go build ./...`、`go vet ./...` 通过；`gofmt -l`（LF 规范化全部 Go 文件）clean；受影响包 `provideradmin`、`workbuddy`、`server`、`gateway`、`providers` `go test -count=1` 全通过；workbuddy 4.7s / provideradmin 2.5s / server 3.4s。
+- 全量回归 `go test ./... -count=1 -timeout 15m` 通过（本轮修复后）。
+- 未运行：`-race`（环境 cgo 限制）；真实桌面 CUA/E2E、真实上游未做。
+
+### 22.4 变更文件
+`internal/providers/workbuddy/{auth.go,provider.go,upstream.go,close_refresh_test.go,upstream_task7_test.go}`、`internal/provideradmin/{manager.go,manager_test.go}`、`internal/server/{server.go,server_test.go}`、`docs/design/api.md`、`HANDOFF.md`。

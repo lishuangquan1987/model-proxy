@@ -832,6 +832,13 @@ func TestTask7ChatUpstreamHTTPErrorMappingAndSanitization(t *testing.T) {
 	if !strings.Contains(bare.Message, "invalid token") {
 		t.Fatalf("non-secret context removed from error summary: %q", bare.Message)
 	}
+	// 一个 token 是另一个 token 的前缀时，长串必须优先替换，不能把长串的剩余部分留在摘要里。
+	for _, secrets := range [][]string{{"token", "token-extra"}, {"token-extra", "token"}} {
+		got := sanitizeSummary("echo token-extra done", secrets...)
+		if strings.Contains(got, "-extra") {
+			t.Fatalf("secrets %v: prefix token leaked the suffix: %q", secrets, got)
+		}
+	}
 }
 
 func TestTask7ChatReadsOnlyFourKiBErrorBody(t *testing.T) {

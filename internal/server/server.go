@@ -786,18 +786,20 @@ func protocolErrorType(code core.ErrorCode) string {
 }
 
 // normalizeCoreError 把非 core.Error 与表外错误码收敛为 internal，避免泄露底层实现。
+// 所有 internal 500 对外统一使用固定文案，不把底层错误文本（可能含本机路径）回显给客户端。
 func normalizeCoreError(err error) *core.Error {
 	var ce *core.Error
 	if !errors.As(err, &ce) || ce == nil {
-		// 非 core.Error 的原始文本可能包含本机路径等内部细节，对外只给固定文案。
 		return &core.Error{Code: core.CodeInternal, Message: "internal server error"}
 	}
 	switch ce.Code {
+	case core.CodeInternal:
+		return &core.Error{Code: core.CodeInternal, Message: "internal server error"}
 	case core.CodeInvalidRequest, core.CodeUnsupported, core.CodeNotFound, core.CodeProviderDisabled,
-		core.CodeNeedsLogin, core.CodePermission, core.CodeRateLimited, core.CodeUpstreamUnavailable, core.CodeInternal:
+		core.CodeNeedsLogin, core.CodePermission, core.CodeRateLimited, core.CodeUpstreamUnavailable:
 		return ce
 	default:
-		return &core.Error{Code: core.CodeInternal, Message: ce.Message}
+		return &core.Error{Code: core.CodeInternal, Message: "internal server error"}
 	}
 }
 

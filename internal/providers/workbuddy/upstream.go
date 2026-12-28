@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -120,8 +121,11 @@ var (
 
 func sanitizeSummary(s string, secrets ...string) string {
 	// 上游错误正文可能原样回显当前凭据（未带 Bearer/字段名等标记），先按本轮实际使用的
-	// access/refresh token 精确替换，再做通用模式脱敏。
-	for _, secret := range secrets {
+	// access/refresh token 精确替换，再做通用模式脱敏。长串优先，避免一个 token 是另一个
+	// token 前缀时先替换短串而让长串的剩余部分泄漏出来。
+	ordered := append([]string(nil), secrets...)
+	sort.SliceStable(ordered, func(i, j int) bool { return len(ordered[i]) > len(ordered[j]) })
+	for _, secret := range ordered {
 		if secret != "" {
 			s = strings.ReplaceAll(s, secret, "***")
 		}

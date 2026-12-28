@@ -372,6 +372,28 @@ func TestManagerReadsAndUpdatesCaseVariantDefinition(t *testing.T) {
 	}
 }
 
+func TestEncodeDefinitionKeepsModelExtrasWithCaseVariantKeys(t *testing.T) {
+	def := validDefinition("manual")
+	def.Config.APIKey = ""
+	existing := json.RawMessage(`{
+		"type": "openai-completions", "enabled": true,
+		"config": {
+			"baseURL": "https://old.example.test/v1",
+			"MODELS": [{"ID": "m1", "vendorExtra": "keep-me"}]
+		}
+	}`)
+	raw, err := encodeDefinition(def, existing)
+	if err != nil {
+		t.Fatalf("encodeDefinition: %v", err)
+	}
+	if !strings.Contains(string(raw), `"vendorExtra":"keep-me"`) {
+		t.Fatalf("extras lost for uppercase legacy model key: %s", raw)
+	}
+	if strings.Contains(string(raw), `"MODELS"`) || strings.Contains(string(raw), `"ID":"m1"`) {
+		t.Fatalf("case-variant known keys leaked into written config: %s", raw)
+	}
+}
+
 func TestDefinitionAlwaysIncludesHasAPIKeyFalse(t *testing.T) {
 	m, _, _, _ := testManager(t)
 	def := validDefinition("nokey")

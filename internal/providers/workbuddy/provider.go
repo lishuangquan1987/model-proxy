@@ -130,6 +130,8 @@ func New(deps providers.Deps, raw json.RawMessage) (core.Provider, error) {
 	auth.setConfig(cfg.AuthFile, cfg.ElectronBin)
 	catalog := &CatalogStore{client: client, cacheDir: deps.DataDir}
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
+	auth.lifecycleCtx = lifecycleCtx
+	auth.lifecycleCancel = lifecycleCancel
 	return &Provider{
 		meta:            core.Meta{ID: Kind.ID, Name: Kind.Name, Description: Kind.Description},
 		client:          client,
@@ -411,6 +413,9 @@ func (p *Provider) Refresh(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if p.isClosed() {
+		return &core.Error{Code: core.CodeProviderDisabled, Message: "provider closed"}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -507,6 +512,10 @@ func (p *Provider) Close() error {
 	p.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if p.auth != nil {
+		// 关闭凭据 store：取消在途 token 刷新，并拒绝之后提交（避免退休实例写 auth-cache）。
+		p.auth.Close()
 	}
 	if p.locator != nil {
 		p.locator.Close()

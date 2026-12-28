@@ -1659,6 +1659,24 @@ func TestUsageReload(t *testing.T) {
 	})
 }
 
+// core.Error 的 CodeInternal 消息同样不应回显内部细节；管理 API 统一固定文案。
+func TestInternalCoreErrorUsesFixedMessage(t *testing.T) {
+	env := newTestEnv(t)
+	env.svc.catalogErr = &core.Error{Code: core.CodeInternal, Message: "private internal detail"}
+	w := serve(env.router, http.MethodGet, "/workbuddy/v1/models", "", "", nil)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d; body = %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "private internal detail") {
+		t.Fatalf("internal core message leaked: %s", w.Body.String())
+	}
+	env.svc.catalogErr = &core.Error{Code: core.ErrorCode("unknown-code"), Message: "unknown internal detail"}
+	w = serve(env.router, http.MethodGet, "/workbuddy/v1/models", "", "", nil)
+	if strings.Contains(w.Body.String(), "unknown internal detail") {
+		t.Fatalf("unknown-code internal message leaked: %s", w.Body.String())
+	}
+}
+
 func TestModelsShapes(t *testing.T) {
 	env := newTestEnv(t)
 	env.svc.catalog = core.Catalog{

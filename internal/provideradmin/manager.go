@@ -490,12 +490,28 @@ func encodeDefinition(def Definition, existing json.RawMessage) (json.RawMessage
 			if err := json.Unmarshal(oldCfg, &cfgMap); err != nil {
 				cfgMap = make(map[string]json.RawMessage)
 			}
-			for key, value := range cfgMap {
+			// 已知字段写回前清理同名大小写变体；models 的旧值用于按模型 id 保留扩展字段，
+			// 需要确定性选择：精确小写键优先，否则取排序后的第一个大小写变体。
+			modelKeys := make([]string, 0, 2)
+			for key := range cfgMap {
 				switch strings.ToLower(key) {
 				case "baseurl", "apikey", "auth":
 					delete(cfgMap, key)
 				case "models":
-					oldModelsRaw = value
+					modelKeys = append(modelKeys, key)
+				}
+			}
+			if len(modelKeys) > 0 {
+				sort.Strings(modelKeys)
+				chosen := modelKeys[0]
+				for _, key := range modelKeys {
+					if key == "models" {
+						chosen = key
+						break
+					}
+				}
+				oldModelsRaw = cfgMap[chosen]
+				for _, key := range modelKeys {
 					delete(cfgMap, key)
 				}
 			}
@@ -550,11 +566,28 @@ func mergeModelExtras(newModels, oldModels json.RawMessage) (json.RawMessage, er
 	}
 	oldByID := make(map[string]map[string]json.RawMessage, len(oldList))
 	for _, m := range oldList {
-		var id string
-		if rawID, ok := m["id"]; ok {
-			if err := json.Unmarshal(rawID, &id); err == nil && id != "" {
-				oldByID[id] = m
+		// 旧模型对象可能是手工写的（键名不区分大小写，如 {"ID":"m1"}），按大小写不敏感取
+		// id，否则会找不到旧模型而丢失其扩展字段。精确 id 优先，其余变体按排序取第一个。
+		rawID, ok := m["id"]
+		if !ok {
+			var idKeys []string
+			for key := range m {
+				if strings.EqualFold(key, "id") {
+					idKeys = append(idKeys, key)
+				}
 			}
+			if len(idKeys) == 0 {
+				continue
+			}
+			sort.Strings(idKeys)
+			rawID = m[idKeys[0]]
+		}
+		var id string
+		if err := json.Unmarshal(rawID, &id); err != nil {
+			continue
+		}
+		if id != "" {
+			oldByID[id] = m
 		}
 	}
 	known := map[string]struct{}{

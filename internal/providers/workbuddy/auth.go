@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lishuangquan/model-proxy/internal/core"
 )
 
 const (
@@ -66,6 +68,12 @@ type AuthStore struct {
 
 	refreshFlight  *refreshFlight
 	refreshTimeout time.Duration
+
+	// closed 由 Close 置位（受 mu 保护）：关闭后不再接受新的刷新，也不提交在途刷新结果。
+	closed bool
+	// lifecycleCtx/lifecycleCancel 取消在途刷新请求；nil 时（测试/旧构造）沿用旧语义。
+	lifecycleCtx    context.Context
+	lifecycleCancel context.CancelFunc
 }
 
 type refreshFlight struct {
@@ -872,6 +880,12 @@ func (s *AuthStore) commitRefresh(flight *refreshFlight, next *Auth, baseGen uin
 	defer s.commitMu.Unlock()
 
 	s.mu.Lock()
+	if s.closed {
+		// 所属 Provider 已关闭（退休/退出）：丢弃在途刷新结果，不写缓存也不提交内存。
+		s.finishRefreshLocked(flight, nil, &core.Error{Code: core.CodeProviderDisabled, Message: "provider closed"})
+		s.mu.Unlock()
+		return
+	}
 	if s.generation != baseGen || !authSubstantivelyEqual(s.cache, baseAuth) || s.authFile != baseAuthFile || s.cacheDir != cacheDir || s.electronBin != baseElectronBin {
 		s.finishRefreshLocked(flight, nil, errRefreshCredentialChanged)
 		s.mu.Unlock()
@@ -887,6 +901,11 @@ func (s *AuthStore) commitRefresh(flight *refreshFlight, next *Auth, baseGen uin
 	}
 
 	s.mu.Lock()
+	if s.closed {
+		s.finishRefreshLocked(flight, nil, &core.Error{Code: core.CodeProviderDisabled, Message: "provider closed"})
+		s.mu.Unlock()
+		return
+	}
 	if s.generation != baseGen || !authSubstantivelyEqual(s.cache, baseAuth) || s.authFile != baseAuthFile || s.cacheDir != cacheDir || s.electronBin != baseElectronBin {
 		s.finishRefreshLocked(flight, nil, errRefreshCredentialChanged)
 		s.mu.Unlock()
@@ -900,7 +919,12 @@ func (s *AuthStore) commitRefresh(flight *refreshFlight, next *Auth, baseGen uin
 
 func (s *AuthStore) runRefreshFlight(flight *refreshFlight, callerCtx context.Context, auth *Auth, baseGen uint64, baseAuthFile, cacheDir, baseElectronBin, baseURL, appVersion, cliVersion string, client *http.Client, timeout time.Duration) {
 	// 共享 flight 不绑定首个调用者的取消/截止时间；使用独立 10s 超时，单个调用者的 ctx 只取消自己的等待。
-	flightCtx, cancel := context.WithTimeout(context.WithoutCancel(callerCtx), timeout)
+	// 若 store 已随 Provider 关闭（lifecycleCtx 已取消），可在途刷新随之中断。
+	base := context.WithoutCancel(callerCtx)
+	if s.lifecycleCtx != nil {
+		base = s.lifecycleCtx
+	}
+	flightCtx, cancel := context.WithTimeout(base, timeout)
 	defer cancel()
 	next, err := s.performRefresh(flightCtx, auth, client, baseURL, appVersion, cliVersion)
 	if err != nil {
@@ -910,6 +934,26 @@ func (s *AuthStore) runRefreshFlight(flight *refreshFlight, callerCtx context.Co
 		return
 	}
 	s.commitRefresh(flight, next, baseGen, auth, baseAuthFile, cacheDir, baseElectronBin)
+}
+
+// Close 幂等关闭 store：取消在途刷新请求，之后不再接受新的刷新，并拒绝提交在途刷新结果。
+// 持有提交锁再置位，保证 Close 返回时不会再有提交线程正在写缓存。
+func (s *AuthStore) Close() {
+	s.commitMu.Lock()
+	s.mu.Lock()
+	s.closed = true
+	cancel := s.lifecycleCancel
+	s.mu.Unlock()
+	s.commitMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *AuthStore) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
 }
 
 // Refresh 用当前 refreshToken 换取新令牌，只写自有 auth-cache，绝不回写桌面端文件。
@@ -922,6 +966,10 @@ func (s *AuthStore) Refresh(ctx context.Context) (*Auth, error) {
 			return nil, err
 		}
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, &core.Error{Code: core.CodeProviderDisabled, Message: "provider closed"}
+		}
 		if s.refreshFlight != nil {
 			flight := s.refreshFlight
 			s.mu.Unlock()
